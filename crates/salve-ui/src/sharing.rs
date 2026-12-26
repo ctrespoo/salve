@@ -57,25 +57,20 @@ impl Salve {
             CallQuality::Unknown => "—",
         };
         let mut d = col()
-            .gap_3()
+            .gap_1()
             .child(self.hint(format!("{} · {quality}", t.quality)))
             .child(self.hint(self.encryption(if c.encrypted {
                 Encryption::Encrypted
             } else {
                 Encryption::NotEncrypted
             })))
-            .child(self.btn(
-                "headphones",
-                if self.deafened { t.listen } else { t.deafen },
-                send(Command::SetDeafened(!self.deafened)),
-            ))
-            .child(self.btn("settings", t.devices, |s, w, cx| {
+            .child(self.menu("settings", t.devices, |s, w, cx| {
                 s.close(w, cx);
                 s.page(Page::Settings(Tab::Devices), w, cx)
             }));
         for (i, v) in c.participants.iter().enumerate().filter(|(_, v)| !v.me) {
             d = d.child(
-                self.btn(
+                self.menu(
                     "volume-2",
                     v.person.name.to_string(),
                     show(Dialog::Volume(v.person.id.clone(), v.device.clone())),
@@ -83,7 +78,7 @@ impl Salve {
                 .id(("person", i)),
             );
             if let Some(share) = &v.share {
-                d = d.child(self.btn(
+                d = d.child(self.menu(
                     "monitor-play",
                     format!("{} · {}", t.watch, v.person.name),
                     submit(Command::Watch(share.track.clone())),
@@ -100,7 +95,23 @@ impl Salve {
         else {
             return self.hint(self.t.missing);
         };
-        let mut d = col().gap_4();
+        let mut d = col()
+            .gap_3()
+            .child(self.menu("user", self.t.person_profile, show(Dialog::Person(v.person.clone()))))
+            .when_else(
+                self.account().is_some_and(|a| a.user_id == *user),
+                |d| {
+                    d.child(bold(self.t.other_device, 14., self.p.accent))
+                        .when(v.volume_percent == 0, |d| d.child(self.hint(self.t.echo_hint)))
+                },
+                |d| {
+                    d.child(self.menu(
+                        "message-circle",
+                        self.t.message,
+                        submit(Command::StartDirect(user.clone())),
+                    ))
+                },
+            );
         let control = |name: &str, value: u16, track: Option<TrackId>| {
             let cmd = |percent| {
                 if let Some(track) = &track {
@@ -111,12 +122,23 @@ impl Salve {
             };
             row()
                 .gap_2()
-                .child(self.hint(name.to_string()).flex_1())
+                .child(self.hint(name.to_string()).flex_1().min_w_0().truncate())
                 .child(self.tool("minus", name.to_string(), send(cmd(value.saturating_sub(10)))))
                 .child(format!("{value}%"))
                 .child(self.tool("plus", name.to_string(), send(cmd((value + 10).min(200)))))
         };
-        d = d.child(control(&v.person.name, v.volume_percent, None));
+        d = d.child(control(
+            if self.account().is_some_and(|a| a.user_id == *user) { self.t.mic } else { &v.person.name },
+            v.volume_percent,
+            None,
+        ));
+        if self
+            .call
+            .as_ref()
+            .is_some_and(|c| c.participants.iter().filter(|p| !p.me && p.person.id == *user).count() > 1)
+        {
+            d = d.child(self.hint(self.t.people_volume))
+        }
         if let Some(share) = &v.share
             && share.has_audio
         {

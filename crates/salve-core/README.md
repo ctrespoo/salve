@@ -33,7 +33,11 @@ no navegador. As cascas só chamam `salve_core::start(Config)` e recebem um `sal
 - O provedor precisa de sliding sync (MSC4186); sem ele a entrada falha com `ProviderUnsupported`.
 - Não há login por SSO legado. Quando o cadastro só existe numa página externa, o núcleo informa apenas
   o endereço do provedor.
-- A presença das pessoas é sempre desconhecida.
+- Presença só das conversas privadas e dos membros de salas observadas (até 50 por sala), consultada a
+  cada 25 s; fica desconhecida quando o provedor a desliga.
+- A busca percorre o histórico no aparelho: até 800 eventos por pedido, continuando por `from`.
+- A linha do tempo em foco não recebe mensagens novas; ao alcançar o presente ou ao enviar, o núcleo
+  volta para a ao vivo. Os `MessageId` mudam nessa troca: ancore por `EventId`.
 - Chamadas sem `Config::calls` respondem `CallsUnavailable`.
 - MatrixRTC só no modo compatível com o Element Call (estado `org.matrix.msc3401.call.member`,
   `/sfu/get`, identidade `@pessoa:servidor:APARELHO`). Não há eventos `sticky` (MSC4354) nem SFU que
@@ -51,7 +55,7 @@ no navegador. As cascas só chamam `salve_core::start(Config)` e recebem um `sal
 ## Testes
 
 `cargo test -p salve-core --lib --test provider` roda sem infraestrutura. Os demais (`scenario`,
-`extras`, `offline`, `browser_login`; ignorados por padrão) usam o ambiente local de
+`chat`, `extras`, `offline`, `browser_login`; ignorados por padrão) usam o ambiente local de
 [`infra/dev`](../../infra/dev/README.md). Navegador:
 
 ```sh

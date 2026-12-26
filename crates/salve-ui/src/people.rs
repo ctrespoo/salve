@@ -85,20 +85,23 @@ impl Salve {
         }
         d
     }
+    pub(super) fn join_address(&mut self, w: &mut Window, cx: &mut Cx) {
+        let address = self.text(Field::Topic, cx);
+        if address.is_empty() {
+            self.form.required = true;
+            return;
+        }
+        if !self.visit_link(&address, w, cx) {
+            self.close(w, cx);
+            self.send(Command::JoinByAddress(address))
+        }
+    }
     pub(super) fn community_form(&self) -> Div {
         let t = self.t;
         col()
             .gap_3()
             .child(self.field(Field::Topic, "link", t.join_by))
-            .child(self.btn("arrow-right", t.join, |s, w, cx| {
-                let address = s.text(Field::Topic, cx);
-                if address.is_empty() {
-                    s.form.required = true;
-                    return;
-                }
-                s.close(w, cx);
-                s.send(Command::JoinByAddress(address))
-            }))
+            .child(self.btn("arrow-right", t.join, Self::join_address))
             .child(self.divider(t.or, self.p.sub))
             .child(self.field(Field::Name, "users", t.name))
             .child(self.btn(
@@ -121,7 +124,7 @@ impl Salve {
                 s.send(cmd)
             }))
     }
-    pub(super) fn room_form(&self, id: &RoomId, channel: bool, category: bool) -> Div {
+    pub(super) fn room_form(&self, id: &RoomId, category: bool) -> Div {
         let t = self.t;
         let room = id.clone();
         let mut d = col().gap_3().child(self.hint(self.name(id).to_owned())).child(self.field(
@@ -129,7 +132,7 @@ impl Salve {
             "pencil",
             t.name,
         ));
-        if channel {
+        if !category {
             d = d.child(
                 row().gap_2().flex_wrap().children(
                     [
@@ -157,10 +160,6 @@ impl Salve {
                     }),
                 ))
             }
-        } else if !category {
-            d = d.child(self.field(Field::Topic, "type", t.topic))
-        }
-        if !category {
             d = d.child(self.section(t.access)).child(
                 row().flex_wrap().gap_2().children(
                     [
@@ -170,16 +169,14 @@ impl Salve {
                     ]
                     .into_iter()
                     .map(|(k, l)| {
-                        self.choice(
-                            l,
-                            self.form.access.or(channel.then_some(Access::Community)) == Some(k),
-                            move |s, _, _| s.form.access = Some(k),
-                        )
+                        self.choice(l, self.form.access.unwrap_or(Access::Community) == k, move |s, _, _| {
+                            s.form.access = Some(k)
+                        })
                     }),
                 ),
             )
         }
-        d.child(self.footer(if channel || category { t.create } else { t.save }, move |s, w, cx| {
+        d.child(self.footer(t.create, move |s, w, cx| {
             let name = s.text(Field::Name, cx);
             if name.is_empty() {
                 s.form.required = true;
@@ -187,23 +184,13 @@ impl Salve {
             }
             let cmd = if category {
                 Command::CreateCategory { community: room.clone(), name }
-            } else if channel {
+            } else {
                 Command::CreateChannel {
                     community: room.clone(),
                     category: s.form.category.clone(),
                     name,
                     kind: s.form.kind.unwrap_or(ChannelKind::Text),
                     access: s.form.access.unwrap_or(Access::Community),
-                }
-            } else {
-                Command::UpdateRoom {
-                    room: room.clone(),
-                    name: s.form.original.as_ref().filter(|(prev, _)| prev != &name).map(|_| name),
-                    topic: {
-                        let topic = s.text(Field::Topic, cx);
-                        s.form.original.as_ref().filter(|(_, prev)| prev != &topic).map(|_| topic)
-                    },
-                    access: s.form.access,
                 }
             };
             s.close(w, cx);
@@ -223,10 +210,40 @@ impl Salve {
     fn scope_hint(&self, id: &RoomId) -> &'static str {
         if self.space(id).is_some() { self.t.community_scope } else { self.t.per_room }
     }
+    fn bulk_channels(&mut self, id: &RoomId, mode: Option<NotifyMode>, w: &mut Window, cx: &mut Cx) {
+        self.close(w, cx);
+        if let Some(c) = self.communities.iter().find(|c| c.id == *id).cloned() {
+            for ch in c.categories.iter().flat_map(|k| k.channels.iter()) {
+                let Some(r) = self.room(&ch.id).filter(|r| r.membership == Membership::Joined) else {
+                    continue;
+                };
+                if let Some(mode) = mode {
+                    let current = r.notify;
+                    let target = if mode == NotifyMode::Muted {
+                        self.desk.quiet_modes.entry(ch.id.clone()).or_insert(current);
+                        mode
+                    } else {
+                        self.desk.quiet_modes.remove(&ch.id).unwrap_or(mode)
+                    };
+                    if current != target {
+                        self.send(Command::SetNotifications { room: ch.id.clone(), mode: target })
+                    }
+                } else {
+                    if r.marked_unread {
+                        self.send(Command::SetUnread { room: r.id.clone(), unread: false })
+                    }
+                    if r.unread > 0 || r.mentions > 0 {
+                        self.send(Command::MarkRead(r.id.clone()))
+                    }
+                }
+            }
+        }
+    }
     pub(super) fn room_menu(&self, id: &RoomId) -> Div {
         let t = self.t;
         let perm = self.permissions(id);
         let room = id.clone();
+        let quick = matches!(self.dialog, Some(Dialog::SpaceQuick(_)));
         let leave = if self.space(id).is_some() { t.leave_space } else { t.leave_room };
         if let Some(space) = self.space(id)
             && let Membership::Invited { by } = &space.membership
@@ -265,44 +282,116 @@ impl Salve {
                 .child(self.primary("check", t.join_space, submit(Command::Join(id.clone()))))
                 .child(self.btn("", t.decline, submit(Command::Leave(id.clone()))));
         }
-        let mut d = col().gap_3();
+        let mut d = col();
         if let Some(r) = self.room(id) {
-            d = d.child(self.hint(self.encryption(r.encryption)));
-            if let RoomKind::Direct { with, .. } = &r.kind {
-                d = d.child(self.hint(with.id.to_string())).child(self.btn(
-                    "shield-check",
-                    t.verify_user,
-                    submit(Command::StartVerification { with: VerificationTarget::User(with.id.clone()) }),
+            if matches!(r.membership, Membership::Invited { .. }) {
+                return d
+                    .child(self.menu("check", t.accept, submit(Command::Join(id.clone()))))
+                    .child(self.menu("x", t.decline, submit(Command::Leave(id.clone()))));
+            }
+            let muted = r.notify == NotifyMode::Muted;
+            let unread = r.unread > 0 || r.marked_unread;
+            if self.chat.as_ref() == Some(id) && self.small() {
+                d = d.child(self.menu("search", t.search, show(Dialog::Search))).child(self.menu(
+                    "pin",
+                    t.pins,
+                    |s, w, cx| s.toggle_pane(Pane::Pins, w, cx),
                 ))
             }
-            if !perm.join_call {
-                d = d.child(self.hint(t.no_calls))
+            if let RoomKind::Direct { with, .. } = &r.kind {
+                d = d.child(self.menu("user", t.person_profile, show(Dialog::Person(with.clone()))))
             }
-            d = d.child(self.btn("search", t.search, show(Dialog::Search))).child(self.btn(
-                if r.muted { "bell" } else { "bell-off" },
-                if r.muted { t.unmute } else { t.mute },
-                submit(Command::SetMuted { room: id.clone(), muted: !r.muted }),
-            ))
+            d = d
+                .child(self.menu(
+                    if unread { "check-check" } else { "message-circle-more" },
+                    if unread { t.mark_read } else { t.mark_unread },
+                    {
+                        let target = id.clone();
+                        move |s, w, cx| {
+                            s.close(w, cx);
+                            if unread {
+                                s.send(Command::MarkRead(target.clone()))
+                            }
+                            s.send(Command::SetUnread { room: target.clone(), unread: !unread })
+                        }
+                    },
+                ))
+                .child(self.menu(
+                    "heart",
+                    if r.favourite { t.unfavourite } else { t.favourite },
+                    submit(Command::SetFavourite { room: id.clone(), favourite: !r.favourite }),
+                ))
+                .child(self.menu(
+                    if muted { "bell" } else { "bell-off" },
+                    if muted { t.unmute } else { t.mute },
+                    submit(Command::SetNotifications {
+                        room: id.clone(),
+                        mode: if muted { NotifyMode::All } else { NotifyMode::Muted },
+                    }),
+                ))
+                .child(self.rule());
         }
-        if perm.manage_channels && self.space(id).is_some() {
-            d = d.child(self.btn("hash", t.new_channel, show(Dialog::Channel(id.clone())))).child(self.btn(
+        if let Some(c) = self.space(id) {
+            let mut channels = c
+                .categories
+                .iter()
+                .flat_map(|k| k.channels.iter())
+                .filter_map(|ch| self.room(&ch.id))
+                .filter(|r| r.membership == Membership::Joined)
+                .peekable();
+            if channels.peek().is_some() {
+                let muted = channels.all(|r| r.notify == NotifyMode::Muted);
+                let read = id.clone();
+                let mute = id.clone();
+                d = d
+                    .child(self.menu("check-check", t.mark_read, move |s, w, cx| {
+                        s.bulk_channels(&read, None, w, cx)
+                    }))
+                    .child(self.menu(
+                        if muted { "bell" } else { "bell-off" },
+                        if muted { t.unmute_channels } else { t.mute_channels },
+                        move |s, w, cx| {
+                            s.bulk_channels(
+                                &mute,
+                                Some(if muted { NotifyMode::All } else { NotifyMode::Muted }),
+                                w,
+                                cx,
+                            )
+                        },
+                    ))
+                    .child(self.rule());
+            }
+        }
+        if !quick && perm.manage_channels && self.space(id).is_some() {
+            d = d.child(self.menu("hash", t.new_channel, show(Dialog::Channel(id.clone())))).child(self.menu(
                 "plus",
                 t.new_category,
                 show(Dialog::Category(id.clone())),
             ))
         }
-        d.child(self.btn("users", t.members, move |s, w, cx| {
-            s.close(w, cx);
-            s.page(Page::Members(room.clone()), w, cx)
-        }))
-        .when(perm.invite, |d| {
-            d.child(self.btn("user-plus", t.invite_people, show(Dialog::Invite(id.clone()))))
+        let direct = self.room(id).is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. }));
+        d.when(!direct && !quick, |d| {
+            d.child(self.menu("users", t.members, move |s, w, cx| {
+                s.close(w, cx);
+                if s.chat.as_ref() == Some(&room) {
+                    s.toggle_pane(Pane::Members, w, cx)
+                } else {
+                    s.page(Page::Members(room.clone()), w, cx)
+                }
+            }))
         })
-        .when(perm.change_settings, |d| {
-            d.child(self.btn("settings", self.settings_title(id), show(Dialog::Settings(id.clone()))))
+        .when(perm.invite && !direct, |d| {
+            d.child(self.menu("user-plus", t.invite_people, show(Dialog::Invite(id.clone()))))
+        })
+        .when(!quick, |d| {
+            d.child(self.menu("settings", self.settings_title(id), show(Dialog::Settings(id.clone()))))
+        })
+        .child(self.rule())
+        .when(self.room(id).is_some(), |d| {
+            d.child(self.menu("shield-alert", t.report, show(Dialog::Report(id.clone(), None))))
         })
         .child(
-            self.btn(
+            self.menu(
                 "log-out",
                 leave,
                 show(Dialog::Confirm {
@@ -314,7 +403,7 @@ impl Salve {
             .text_color(rgb(self.p.bad)),
         )
     }
-    fn role(&self, r: Role) -> &'static str {
+    pub(super) fn role(&self, r: Role) -> &'static str {
         match r {
             Role::Admin => self.t.admin,
             Role::Moderator => self.t.mod_role,
@@ -331,7 +420,8 @@ impl Salve {
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| {
-                    self.role_filter.is_none_or(|r| v.role == r)
+                    (!self.desk.banned || v.state == MemberState::Banned)
+                        && self.role_filter.is_none_or(|r| v.role == r)
                         && (query.is_empty()
                             || v.person.id.as_str().to_lowercase().contains(&query)
                             || v.person.name.to_lowercase().contains(&query))
@@ -356,7 +446,11 @@ impl Salve {
         } else {
             list = list.child(self.hint(t.loading).p_5())
         }
-        let filter = self.role_filter.map(|r| self.role(r)).unwrap_or(t.roles);
+        let filter = if self.desk.banned {
+            t.banned
+        } else {
+            self.role_filter.map(|r| self.role(r)).unwrap_or(t.roles)
+        };
         fill()
             .child(
                 self.bar()
@@ -385,14 +479,7 @@ impl Salve {
                                     "search",
                                     "",
                                 )))
-                                .child(self.btn("chevron-down", filter, |s, _, _| {
-                                    s.role_filter = match s.role_filter {
-                                        None => Some(Role::Admin),
-                                        Some(Role::Admin) => Some(Role::Moderator),
-                                        Some(Role::Moderator) => Some(Role::Member),
-                                        Some(Role::Member) => None,
-                                    }
-                                })),
+                                .child(self.btn("chevron-down", filter, show(Dialog::RoleFilter))),
                         )
                         .child(list),
                 ),
@@ -420,11 +507,20 @@ impl Salve {
             .py_4()
             .border_b_1()
             .border_color(rgb(p.line))
-            .child(self.face(&v.person, 44.))
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                context_menu(self.weak.clone(), Dialog::Person(v.person.clone())),
+            )
             .child(
-                fill()
-                    .child(bold(v.person.name.to_string(), 16., p.fg).truncate())
-                    .child(self.hint(v.person.id.to_string()).truncate()),
+                self.person_button(&v.person, format!("member-{}", v.person.id))
+                    .child(self.face(&v.person, 44.)),
+            )
+            .child(
+                self.person_button(&v.person, format!("member-name-{}", v.person.id)).flex_1().child(
+                    fill()
+                        .child(bold(v.person.name.to_string(), 16., p.fg).truncate())
+                        .child(self.hint(v.person.id.to_string()).truncate()),
+                ),
             )
             .child(pill(name, fg, bg))
             .when(v.can_moderate, |d| {

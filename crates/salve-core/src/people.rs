@@ -1,20 +1,128 @@
 //! Encontrar pessoas e abrir conversas privadas e grupos, cifrados desde a criação.
 
 use crate::{
+    actor::Ctx,
     error::{self, Result},
     manage::{self, parse_user},
+    presence,
     session::Session,
 };
 use matrix_sdk::{
     RoomState,
     ruma::{
-        OwnedRoomId, OwnedUserId, UserId as SdkUserId,
+        MxcUri, OwnedRoomId, OwnedUserId, UserId as SdkUserId,
         api::client::room::create_room::{self, v3::RoomPreset},
-        events::room::{encryption::RoomEncryptionEventContent, member::MembershipState},
+        events::{
+            ignored_user_list::{IgnoredUser, IgnoredUserListEventContent},
+            room::{encryption::RoomEncryptionEventContent, member::MembershipState},
+        },
     },
 };
-use salve_api::{Outcome, Person, RoomId, UserId};
-use std::sync::Arc;
+use salve_api::{Event, Failure, FailureKind, Outcome, Person, Presence, Profile, RoomId, UserId};
+use std::{collections::BTreeSet, rc::Rc, sync::Arc};
+
+/// Pessoa a partir do perfil público, sem contexto de sala.
+async fn profile_of(session: &Session, user: &SdkUserId) -> Result<Person> {
+    let profile = session.client.account().fetch_user_profile_of(user).await.map_err(error::sdk)?;
+    let name = profile.get("displayname").and_then(|value| value.as_str());
+    let avatar = profile.get("avatar_url").and_then(|value| value.as_str());
+    Ok(Person {
+        id: UserId::new(user.as_str()),
+        name: name.unwrap_or_else(|| user.localpart()).into(),
+        avatar: session.avatar_id(avatar.map(<&MxcUri>::from)),
+    })
+}
+
+pub(crate) async fn load_profile(session: &Session, user: &UserId) -> Result<Outcome> {
+    let user = parse_user(user)?;
+    let person = profile_of(session, &user).await?;
+    let identity = session.client.encryption().get_user_identity(&user).await;
+    let mut shared = Vec::new();
+    for room in session.client.joined_rooms() {
+        if room.is_space() {
+            continue;
+        }
+        let member = room.get_member(&user).await.ok().flatten();
+        if member.is_some_and(|member| *member.membership() == MembershipState::Join) {
+            shared.push(RoomId::new(room.room_id().as_str()));
+        }
+    }
+    // Com a presença desligada o provedor responde "offline" para todos.
+    let supported = session.own_user().is_ok_and(|me| session.presence.get(me) != Presence::Unknown);
+    let presence = if supported { presence::fetch(&session.client, &user).await } else { Presence::Unknown };
+    Ok(Outcome::Profile(Profile {
+        person,
+        presence,
+        ignored: session.client.is_user_ignored(&user).await,
+        verified: identity.ok().flatten().is_some_and(|identity| identity.is_verified()),
+        shared_rooms: shared.into(),
+    }))
+}
+
+pub(crate) async fn set_ignored(session: &Rc<Session>, user: &UserId, ignored: bool) -> Result<Outcome> {
+    let user = parse_user(user)?;
+    if ignored && session.own_user()? == user {
+        return Err(Failure::new(FailureKind::PermissionDenied, "não dá para ignorar a própria conta"));
+    }
+    // `ignore_user` do SDK parte da lista gravada, que só muda com o eco do servidor: dois pedidos
+    // seguidos perderiam o primeiro.
+    let order = session.ignoring.lock().await;
+    let mut list = session.ignored.borrow().clone();
+    if ignored {
+        list.insert(user);
+    } else {
+        list.remove(&user);
+    }
+    let users = list.iter().map(|user| (user.clone(), IgnoredUser::new())).collect();
+    let content = IgnoredUserListEventContent::new(users);
+    session.client.account().set_account_data(content).await.map_err(error::sdk)?;
+    apply_ignored(session, list).await;
+    drop(order);
+    Ok(Outcome::Done)
+}
+
+async fn apply_ignored(session: &Rc<Session>, list: BTreeSet<OwnedUserId>) {
+    if *session.ignored.borrow() == list {
+        return;
+    }
+    session.ignored.replace(list);
+    session.timelines.refresh();
+    let _ = session.rooms_dirty.unbounded_send(None);
+    publish_ignored(session).await;
+}
+
+async fn publish_ignored(session: &Session) {
+    let users = session.ignored.borrow().clone();
+    let mut people = Vec::with_capacity(users.len());
+    for user in users {
+        let person = profile_of(session, &user).await.unwrap_or_else(|_| Person {
+            id: UserId::new(user.as_str()),
+            name: user.localpart().into(),
+            avatar: None,
+        });
+        people.push(person);
+    }
+    session.emit(Event::Ignored(people.into()));
+}
+
+/// Publica quem a conta ignora, inclusive mudanças feitas em outro aparelho.
+pub(crate) async fn watch_ignored(ctx: &Ctx, session: &Rc<Session>) {
+    let mut changes = session.client.subscribe_to_ignore_user_list_changes();
+    let stored = session.client.account().account_data::<IgnoredUserListEventContent>().await;
+    let stored = stored.ok().flatten().and_then(|raw| raw.deserialize().ok());
+    let stored: BTreeSet<OwnedUserId> =
+        stored.map(|list| list.ignored_users.into_keys().collect()).unwrap_or_default();
+    session.ignored.replace(stored);
+    let owner = Rc::clone(session);
+    session.spawn(ctx, async move {
+        publish_ignored(&owner).await;
+        while let Some(list) = changes.next().await {
+            apply_ignored(&owner, list.into_iter().collect()).await;
+            // Só o eco do servidor: é com ele que o SDK esvazia as linhas do tempo.
+            owner.reload_timelines().await;
+        }
+    });
+}
 
 pub(crate) async fn find(session: &Session, query: &str) -> Result<Outcome> {
     let query = query.trim();

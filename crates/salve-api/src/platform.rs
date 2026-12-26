@@ -1,5 +1,5 @@
-use crate::{Failure, Recording, Upload};
-use std::{future::Future, pin::Pin, rc::Rc, sync::Arc};
+use crate::{Failure, MediaDeviceId, Recording, Upload};
+use std::{future::Future, path::PathBuf, pin::Pin, rc::Rc, sync::Arc};
 
 /// Futuro que roda na thread da interface.
 pub type LocalFuture<T> = Pin<Box<dyn Future<Output = T>>>;
@@ -19,11 +19,15 @@ pub trait Platform {
 
     /// Lista vazia quando a pessoa cancela. Chame dentro do gesto que abriu o seletor.
     fn pick_files(&self, filter: FileFilter, multiple: bool) -> LocalFuture<Result<Vec<Upload>, Failure>>;
+    /// Arquivos soltos na janela ou colados como caminhos. Só no Windows.
+    fn read_files(&self, paths: Vec<PathBuf>) -> LocalFuture<Result<Vec<Upload>, Failure>>;
     fn save_file(&self, file: Upload) -> LocalFuture<Result<(), Failure>>;
 
     /// Toca um som do aplicativo. Um som repetido para com [`Platform::stop_sound`].
     fn play_sound(&self, sound: Sound);
     fn stop_sound(&self, sound: Sound);
+    /// Saída usada pelos sons e pelo reprodutor. `None` segue o padrão do sistema.
+    fn set_output_device(&self, device: Option<&MediaDeviceId>);
 
     /// Reproduz mídia recebida (voz, vídeo). Um por vez.
     fn player(&self) -> Rc<dyn Player>;
@@ -71,12 +75,24 @@ pub enum Sound {
     MicrophoneOff,
     ShareStarted,
     ShareEnded,
+    /// Deixou de ouvir a chamada.
+    Deafened,
+    Undeafened,
+    /// A conexão da chamada caiu.
+    Disconnected,
 }
 
 pub trait Recorder {
     /// Amplitude atual, de 0 a 1.
     fn level(&self) -> f32;
+    /// Sem contar as pausas.
     fn elapsed_ms(&self) -> u64;
+    fn paused(&self) -> bool;
+    fn pause(&self);
+    /// Continua a mesma gravação.
+    fn resume(&self);
+    /// O que foi gravado até agora, para ouvir antes de enviar. Chame em pausa.
+    fn preview(&self) -> LocalFuture<Result<Recording, Failure>>;
     fn finish(self: Box<Self>) -> LocalFuture<Result<Recording, Failure>>;
     fn cancel(self: Box<Self>);
 }
@@ -87,6 +103,8 @@ pub trait Player {
     /// Mostra o vídeo em um reprodutor da plataforma.
     fn open_video(&self, id: &str, mime: &str, bytes: Arc<[u8]>);
     fn pause(&self);
+    /// 1.0 é a velocidade original. Vale para o que toca agora e depois, sem mudar o tom.
+    fn set_speed(&self, speed: f32);
     fn status(&self) -> Option<PlayerStatus>;
 }
 

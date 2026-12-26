@@ -8,6 +8,8 @@
 //
 // Abre uma janela de teste (a transmitida) e um Edge sem interface. Variáveis: SALVE_E2E
 // (provedor), CARGO_TARGET_DIR, SALVE_PLAYWRIGHT (pasta do pacote playwright-core), VERBOSE.
+// SALVE_TLS=1 passa tudo por https:// e wss:// (`infra/dev/tls-proxy.mjs`) em um provedor sem eventos
+// adiados, e prova também a desistência, a reconexão, a sobra de uma queda e o segundo aparelho.
 // SALVE_SFU (livekit-server.exe) e SALVE_SFU_CONFIG rodam o SFU na máquina em vez do contêiner, para
 // testar também a queda dele. Use-os se o wslc não entregar a mídia pelas portas publicadas: tire
 // as portas do contêiner do LiveKit (ele continua atendendo o lk-jwt-service) e use a configuração
@@ -22,7 +24,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const here = (path) => fileURLToPath(new URL(path, import.meta.url));
 const root = here('../../../../');
 const target = process.env.CARGO_TARGET_DIR ?? join(root, 'target');
-const server = process.env.SALVE_E2E ?? 'localhost:18008';
+const proxy = process.env.SALVE_TLS
+  ? await (await import('../../../../infra/dev/tls-proxy.mjs')).startProxy()
+  : null;
+if (proxy) process.env.SSL_CERT_FILE = proxy.ca;
+const server = proxy ? 'localhost:18108' : (process.env.SALVE_E2E ?? 'localhost:18008');
 const playwright = process.env.SALVE_PLAYWRIGHT ?? join(root, 'crates/salve-calls/tests/interop/node_modules/playwright-core');
 const { chromium } = (await import(pathToFileURL(join(playwright, 'index.js')))).default;
 const bindgen = process.env.WASM_BINDGEN ?? join(root, '.tools/wasm-bindgen-0.2.131/bin/wasm-bindgen.exe');
@@ -110,7 +116,7 @@ class Native extends Client {
 
 class Web extends Client {
   async start(browser, origin) {
-    this.page = await browser.newPage({ viewport: { width: 1000, height: 600 } });
+    this.page = await browser.newPage({ viewport: { width: 1000, height: 600 }, ignoreHTTPSErrors: !!proxy });
     await this.page.exposeFunction('emit', (line) => this.receive(line));
     this.page.on('console', (message) => (process.env.VERBOSE || message.type() === 'error') && console.log(`[web] ${message.text().slice(0, 300)}`));
     this.page.on('pageerror', (error) => console.log(`[web] PAGEERROR ${error.message}`));
@@ -207,6 +213,9 @@ try {
     await client.wait((e) => e.e === 'connection' && e.state === 'Online', 60000);
   }
 
+  // Quem roda o teste não precisa ouvir o tom da Web alto.
+  for (const client of [alice, bob, carol]) await client.run(`volume ${wendy.id} 10`);
+
   console.log('--- grupo cifrado');
   const { room } = await alice.run(`group turma ${bob.id} ${carol.id} ${wendy.id}`);
   const sees = (client, test) => client.until(() => test(client.last('rooms')?.rooms.find((r) => r.id === room)));
@@ -286,7 +295,7 @@ try {
   for (const client of [alice, carol, wendy]) check(`${client.name}: chamada continua sem bob`, await inCall(client, [alice, carol, wendy]), participants(client));
   await sleep(5000);
   for (const client of [carol, wendy]) check(`${client.name}: mídia segue após a rotação`, magenta((await frames(client, alice, 'screen'))?.rgb), {});
-  check('alice: ainda decifra a Web', !!(await frames(alice, wendy, 'camera')), {});
+  check('alice: ainda decifra a Web', !!(await frames(alice, wendy, 'camera')), person(alice, wendy));
   await bob.run(`call ${room} off off off`);
   check('bob: de volta', await inCall(bob, all), bob.call);
   check('bob: volta sem assistir nem transmitir', bob.call.watching === null && bob.call.share === 'off', bob.call);
@@ -312,8 +321,20 @@ try {
   console.log('--- quedas e fechamento');
   const before = Date.now();
   carol.process.kill();
-  const gone = await alice.until(() => !person(alice, carol), 40000);
-  check('aparelho que caiu sai pela saída adiada', gone, { seconds: (Date.now() - before) / 1000 });
+  if (proxy) {
+    // Sem eventos adiados a sobra fica até o aplicativo reabrir ou a participação vencer.
+    await sleep(3000);
+    check('a sobra da queda segue na sala', !!person(alice, carol), participants(alice));
+    const opened = Date.now();
+    carol.events = [];
+    await carol.start();
+    const swept = await alice.until(() => !person(alice, carol), 40000);
+    check('reabrir remove a sobra da queda', swept, { seconds: (Date.now() - opened) / 1000 });
+    await carol.send('quit');
+  } else {
+    const gone = await alice.until(() => !person(alice, carol), 40000);
+    check('aparelho que caiu sai pela saída adiada', gone, { seconds: (Date.now() - before) / 1000 });
+  }
   const closing = Date.now();
   await bob.send('quit');
   const clean = await alice.until(() => !person(alice, bob), 40000);
@@ -417,6 +438,91 @@ try {
   check('a saída em andamento não se perde', removed && delay < 3.5, { seconds: delay });
   await alice.run('leave');
 
+  console.log('--- microfone e deixar de ouvir (Web, microfone falso)');
+  await alice.run(`call ${room} off off off`);
+  await wendy.run(`call ${room} off on off`);
+  await inCall(alice, [alice, wendy]);
+  const mine = (client) => client.call?.participants?.find((p) => p.me);
+  const state = async (mic, deafened) =>
+    (await wendy.until(() => wendy.call?.mic === mic && wendy.call.deafened === deafened && mine(wendy)?.mic === mic)) &&
+    (await alice.until(() => person(alice, wendy)?.mic === mic));
+  check('entra com o microfone', await state(true, false), wendy.call);
+  await wendy.run('deafen on');
+  check('deixar de ouvir para o microfone', await state(false, true), wendy.call);
+  await wendy.run('deafen off');
+  check('voltar a ouvir religa o microfone', await state(true, false), wendy.call);
+  await wendy.run('mic off');
+  await wendy.run('deafen on');
+  await wendy.run('deafen off');
+  check('quem já estava mudo continua mudo', await state(false, false), wendy.call);
+  await wendy.run('deafen on');
+  await wendy.run('mic on');
+  check('ligar o microfone volta a ouvir', await state(true, false), wendy.call);
+
+  console.log('--- outro aparelho da mesma conta');
+  const second = new Native('alice2');
+  await second.start();
+  await second.run(`login ${alice.user}`);
+  await second.wait((e) => e.e === 'session', 60000);
+  await second.wait((e) => e.e === 'connection' && e.state === 'Online', 60000);
+  await second.until(() => second.last('rooms')?.rooms.some((r) => r.id === room), 60000);
+  await second.run(`volume ${wendy.id} 10`);
+  await second.run(`call ${room} off off off`);
+  const twin = (client) => client.call?.participants?.find((p) => p.name === alice.user && !p.me);
+  check('o outro aparelho começa sem volume', await alice.until(() => twin(alice)?.volume === 0) && (await second.until(() => twin(second)?.volume === 0)), [twin(alice), twin(second)]);
+  await second.run('leave');
+  second.process.stdin.write('quit\n');
+
+  console.log('--- transmissão aparece no retrato da sala');
+  const shared = await findWindow();
+  await alice.run(`share ${shared}`);
+  const sharing = () => alice.last('rooms')?.rooms.find((r) => r.id === room);
+  check('retrato da sala diz quem transmite', await alice.until(() => sharing()?.sharing.includes(true)), sharing());
+  await alice.run('stopshare');
+  check('e deixa de dizer quando para', await alice.until(() => !sharing()?.sharing.includes(true)), sharing());
+
+  if (proxy) {
+    console.log('--- o SFU some durante a chamada e volta');
+    let mark = alice.mark();
+    proxy.setSfu(false);
+    check('queda percebida', !!(await alice.wait((e) => e.e === 'call' && e.phase === 'Reconnecting', 60000, mark)), alice.call);
+    await sleep(15000);
+    proxy.setSfu(true);
+    check('volta sozinha', await alice.until(() => alice.call?.phase === 'Connected', 90000), alice.call);
+    await alice.run('leave');
+    await wendy.run('leave');
+
+    console.log('--- primeira conexão que não vem');
+    proxy.setSfu(false);
+    mark = alice.mark();
+    const asked = Date.now();
+    await alice.run(`call ${room} off off off`);
+    const failed = await alice.wait((e) => e.e === 'failed', 60000, mark);
+    const seconds = (Date.now() - asked) / 1000;
+    check('desiste em cerca de 30 s', !!failed && seconds < 40, { seconds, failed });
+    const phases = alice.events.slice(mark).filter((e) => e.e === 'call').map((e) => e.phase ?? null);
+    check('antes de conectar é só Connecting, e termina sem chamada', phases.includes('Connecting') && !phases.includes('Reconnecting') && alice.call.room === null, phases);
+    check('a participação é removida', await alice.until(() => sharing()?.call.length === 0), sharing());
+
+    console.log('--- chamada que já conectou insiste mais');
+    proxy.setSfu(true);
+    await alice.run(`call ${room} off off off`);
+    await alice.until(() => alice.call?.phase === 'Connected', 60000);
+    mark = alice.mark();
+    const down = Date.now();
+    proxy.setSfu(false);
+    const gaveUp = await alice.wait((e) => e.e === 'failed', 240000, mark);
+    const lasted = (Date.now() - down) / 1000;
+    check('desiste só depois de uns dois minutos', !!gaveUp && lasted > 100, { seconds: lasted, gaveUp });
+    proxy.setSfu(true);
+    check('eventos adiados recusados e tokens por https', proxy.delayedRefused > 0 && proxy.tokens > 0 && proxy.sfuConnections > 0, {
+      delayedRefused: proxy.delayedRefused, tokens: proxy.tokens, wss: proxy.sfuConnections,
+    });
+  } else {
+    await alice.run('leave');
+    await wendy.run('leave');
+  }
+
   console.log('--- sair da conta durante a chamada');
   await alice.run(`call ${room} off off off`);
   await wendy.run(`call ${room} off off off`);
@@ -433,6 +539,7 @@ try {
   await browser?.close();
   for (const child of children) child.kill();
   http.close();
+  proxy?.close();
   console.log(`${failures ? 'FALHOU' : 'OK'}: ${failures} falha(s)`);
   process.exit(failures ? 1 : 0);
 }

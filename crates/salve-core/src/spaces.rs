@@ -356,6 +356,7 @@ async fn community(session: &Session, room: &SdkRoom, categories: Vec<Category>)
         topic: room.topic().map(Into::into),
         avatar: session.avatar_id(room.avatar_url().as_deref()),
         membership: rooms::membership(session, room).await,
+        access: rooms::access(room),
         member_count: u32::try_from(room.joined_members_count()).unwrap_or(u32::MAX),
         permissions,
         categories: categories.into(),

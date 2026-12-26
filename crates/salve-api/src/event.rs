@@ -24,6 +24,13 @@ pub enum Event {
         room: RoomId,
         reason: NotAnswered,
     },
+    /// Não foi possível entrar, ou a chamada caiu de vez. Vem junto de `Call(None)`.
+    CallFailed {
+        room: RoomId,
+        failure: Failure,
+    },
+    /// Pessoas que esta conta ignora.
+    Ignored(Arc<[Person]>),
     /// `None` quando para de tocar.
     IncomingCall(Option<IncomingCall>),
     SharePicker(SharePicker),
@@ -43,6 +50,8 @@ pub enum Outcome {
     RecoveryKey(Secret),
     Link(Arc<str>),
     Media(Arc<[u8]>),
+    Messages(FoundMessages),
+    Profile(Profile),
 }
 
 #[derive(Clone, Debug, PartialEq)]

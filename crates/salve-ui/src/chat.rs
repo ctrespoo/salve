@@ -1,11 +1,21 @@
 use super::*;
 use gpui_kit::TestSupportExt as _;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum Pick {
     Attachment,
+    Room(RoomId),
     Avatar,
     Community,
+}
+fn file_size(bytes: usize) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.)
+    } else if bytes >= 1000 {
+        format!("{} kB", bytes.div_ceil(1000))
+    } else {
+        format!("{bytes} B")
+    }
 }
 pub(super) fn duration(ms: u64) -> String {
     format!("{}:{:02}", ms / 60000, ms / 1000 % 60)
@@ -49,10 +59,14 @@ impl Salve {
             text: self.composer.read(cx).value(),
             mode: self.compose.clone(),
             file: self.attachment.clone(),
+            extra: self.desk.extra.clone(),
+            tagged: self.desk.tagged.clone(),
         }
     }
     pub(super) fn restore(&mut self, draft: Draft, w: &mut Window, cx: &mut Cx) {
         self.compose = draft.mode;
+        self.desk.extra = draft.extra;
+        self.desk.tagged = draft.tagged;
         self.set_attachment(draft.file, cx);
         self.composer.update(cx, |i, cx| i.set_value(draft.text.to_string(), w, cx));
     }
@@ -78,6 +92,7 @@ impl Salve {
 impl Salve {
     pub(super) fn chat_visible(&self) -> bool {
         !self.drawer
+            && !(self.small() && self.desk.pane.is_some() && self.page == Page::Chat)
             && self.dialog.is_none()
             && (self.page == Page::Chat || self.page == Page::Call && self.side_chat && !self.expanded)
     }
@@ -184,20 +199,37 @@ impl Salve {
             self.send(Command::SetTyping { room: room.clone(), typing: false })
         }
     }
+    fn current_message_id(&self, target: &Message) -> MessageId {
+        self.timeline
+            .as_ref()
+            .and_then(|t| {
+                t.items.iter().find_map(|v| match v {
+                    TimelineItem::Message(m) if messages::same_message(m, target) => Some(&m.id),
+                    _ => None,
+                })
+            })
+            .unwrap_or(&target.id)
+            .clone()
+    }
     pub(super) fn post(&mut self, w: &mut Window, cx: &mut Cx) {
         let Some(r) = self.current().filter(|r| r.permissions.send) else { return };
         let room = r.id.clone();
-        let draft = self.draft(cx);
+        let mut draft = self.draft(cx);
         let value = &draft.text;
         let text: Arc<str> = value.trim().into();
-        let reply_to = self.compose.reply_id().cloned();
-        let cmd = if let Some(rec) = self.recorder.take() {
+        let reply_to =
+            if let Compose::Reply(m) = &self.compose { Some(self.current_message_id(m)) } else { None };
+        let cmd = if self.desk.recording == self.chat
+            && let Some(rec) = self.recorder.take()
+        {
+            self.stop_preview();
+            self.desk.recording = None;
             let finish = rec.finish();
             cx.spawn(async move |this, cx| {
                 let result = finish.await;
                 let _ = this.update(cx, |s, cx| {
                     match result {
-                        Ok(recording) => s.send(Command::SendVoice { room, recording, reply_to }),
+                        Ok(recording) => s.send_recording(room, recording, reply_to),
                         Err(e) => s.error = Some(e.kind),
                     }
                     cx.notify()
@@ -216,12 +248,27 @@ impl Salve {
         } else if text.is_empty() {
             return;
         } else if let Compose::Edit(m, _) = &self.compose {
-            Command::EditMessage { room: room.clone(), message: m.id.clone(), text }
+            Command::EditMessage {
+                room: room.clone(),
+                message: self.current_message_id(m),
+                mentions: self.mentions(&text),
+                text,
+            }
         } else {
-            Command::SendText { room: room.clone(), text, reply_to }
+            Command::SendText { room: room.clone(), mentions: self.mentions(&text), text, reply_to }
         };
-        self.request(cmd, Pending::Post(room, draft));
+        let extra = std::mem::take(&mut draft.extra);
+        self.request(cmd, Pending::Post(room.clone(), draft));
+        for file in extra {
+            self.request(
+                Command::SendFile { room: room.clone(), file: file.clone(), caption: None, reply_to: None },
+                Pending::Post(room.clone(), Draft { file: Some(file), ..Default::default() }),
+            )
+        }
         self.stop_typing();
+        if !matches!(self.compose, Compose::Edit(..)) {
+            self.follow_send()
+        }
         let prior = match std::mem::take(&mut self.compose) {
             Compose::Edit(_, old) => *old,
             _ => Draft::default(),
@@ -229,29 +276,38 @@ impl Salve {
         self.error = None;
         self.restore(prior, w, cx);
         self.composer.update(cx, |i, cx| i.focus(w, cx));
-        self.history.scroll_to_end()
     }
     pub(super) fn pick(&self, kind: Pick, cx: &mut Cx) {
         let filter = match kind {
             Pick::Attachment => FileFilter::Any,
-            Pick::Avatar | Pick::Community => FileFilter::Images,
+            Pick::Avatar | Pick::Room(_) | Pick::Community => FileFilter::Images,
         };
-        let task = self.platform.pick_files(filter, false);
+        let task = self.platform.pick_files(filter, matches!(kind, Pick::Attachment));
         let room = self.chat.clone();
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |s, cx| {
                 match res {
+                    Ok(files) if matches!(kind, Pick::Attachment) => s.attach_files(room, files, cx),
                     Ok(mut files) => {
                         if let Some(file) = files.pop() {
                             match kind {
-                                Pick::Avatar => s.send(Command::SetAvatar(Some(file))),
-                                Pick::Community => s.form.photo = Some(file),
-                                Pick::Attachment => {
-                                    if room == s.chat && !matches!(s.compose, Compose::Edit(..)) {
-                                        s.set_attachment(Some(file), cx)
+                                Pick::Room(room) => {
+                                    if matches!(&s.dialog,Some(Dialog::Settings(id)) if id==&room) {
+                                        if let Some(old) = s.form.preview.take() {
+                                            old.remove_asset(cx);
+                                        }
+                                        s.form.preview =
+                                            ImageFormat::from_mime_type(&file.mime).map(|format| {
+                                                Arc::new(Image::from_bytes(format, file.bytes.to_vec()))
+                                            });
+                                        s.form.photo = Some(file);
+                                        s.form.remove_photo = false;
                                     }
                                 }
+                                Pick::Avatar => s.send(Command::SetAvatar(Some(file))),
+                                Pick::Community => s.form.photo = Some(file),
+                                Pick::Attachment => unreachable!(),
                             }
                         }
                     }
@@ -263,17 +319,21 @@ impl Salve {
         .detach()
     }
     fn record(&mut self, cx: &mut Cx) {
-        if self.recording_pending {
+        if self.recording_pending || self.recorder.is_some() || matches!(self.compose, Compose::Edit(..)) {
             return;
         }
         let task = self.platform.start_recording();
         let room = self.chat.clone();
+        self.desk.levels.clear();
         self.recording_pending = true;
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |s, cx| {
                 match res {
-                    Ok(rec) if room == s.chat && s.recording_pending => s.recorder = Some(rec),
+                    Ok(rec) if s.recording_pending => {
+                        s.desk.recording = room;
+                        s.recorder = Some(rec)
+                    }
                     Ok(rec) => rec.cancel(),
                     Err(e) => s.error = Some(e.kind),
                 }
@@ -284,23 +344,71 @@ impl Salve {
         .detach()
     }
     pub(super) fn cancel_recorder(&mut self) {
+        self.stop_preview();
+        self.desk.recording = None;
         self.recording_pending = false;
         if let Some(rec) = self.recorder.take() {
             rec.cancel()
         }
     }
-    pub(super) fn find_message(&mut self, w: &mut Window, cx: &mut Cx) {
-        let q = self.value(Field::History, cx).to_lowercase();
-        if let Some(index) = self.timeline.as_ref().and_then(|t| {
-            t.items.iter().rposition(
-                |i| matches!(i,TimelineItem::Message(m) if self.summary(m).to_lowercase().contains(&q)),
-            )
-        }) {
-            self.close(w, cx);
-            self.history.scroll_to_reveal_item(index + 1)
-        } else {
-            self.error = Some(FailureKind::NotFound)
+    pub(super) fn find_message(&mut self, _: &mut Window, cx: &mut Cx) {
+        self.search_page(false, cx)
+    }
+    pub(super) fn beginning(&self, r: &Room) -> Div {
+        let t = self.t;
+        let empty = self
+            .timeline
+            .as_ref()
+            .is_some_and(|tl| !tl.items.iter().any(|item| matches!(item, TimelineItem::Message(_))));
+        if let RoomKind::Direct { with, .. } = &r.kind
+            && !empty
+            && r.encryption != Encryption::NotEncrypted
+        {
+            return center()
+                .gap_3()
+                .py_2()
+                .child(self.person_button(with, "dm-start".into()).child(self.room_avatar(r, 36.)))
+                .child(self.hint(t.dm_start.replace("{}", &self.chat_title(r))).text_center());
         }
+        let compact = self.small()
+            || (empty
+                && self
+                    .timeline
+                    .as_ref()
+                    .is_some_and(|tl| tl.items.iter().any(|v| matches!(v, TimelineItem::Notice { .. }))));
+        col()
+            .items_center()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .when(compact, |d| {
+                d.child(
+                    center()
+                        .gap_3()
+                        .child(self.room_avatar(r, 40.))
+                        .child(self.title(self.chat_title(r), 21.).truncate()),
+                )
+            })
+            .when(!compact, |d| {
+                d.child(self.room_avatar(r, 60.)).child(self.title(self.chat_title(r), 24.).text_center())
+            })
+            .when(matches!(r.kind, RoomKind::Direct { .. }), |d| {
+                d.child(self.hint(t.dm_start.replace("{}", &self.chat_title(r))).text_center())
+            })
+            .when(!matches!(r.kind, RoomKind::Direct { .. }), |d| {
+                d.when_some(r.topic.as_deref().filter(|s| !s.trim().is_empty()), |d, topic| {
+                    d.child(self.hint(topic.to_string()).text_center())
+                })
+            })
+            .when(empty && (!r.permissions.invite || matches!(r.kind, RoomKind::Direct { .. })), |d| {
+                d.child(self.hint(t.first_message))
+            })
+            .when(r.permissions.invite && !matches!(r.kind, RoomKind::Direct { .. }), |d| {
+                d.child(self.menu("user-plus", t.invite_people, show(Dialog::Invite(r.id.clone()))))
+            })
+            .when(r.encryption == Encryption::NotEncrypted, |d| {
+                d.child(self.protection(&r.id).bg(rgb(self.p.panel)).rounded(px(14.)))
+            })
     }
     fn empty(&self) -> Div {
         let t = self.t;
@@ -361,15 +469,22 @@ impl Salve {
         let t = self.t;
         let direct = matches!(r.kind, RoomKind::Direct { .. });
         let id = r.id.clone();
-        let tight = self.small() || side;
+        let tight = self.small() || side || self.desk.pane.is_some() || self.width < 1100.;
+        let compact_tools = self.desk.pane.is_some() && self.width < 1200.;
         let mut head = self
             .bar()
+            .when(self.width < 410., |d| d.gap_1().px_2())
             .when(side, |d| d.px_4())
             .when(self.narrow() && !side, |d| {
                 d.child(self.tool("arrow-left", t.back, |s, _, _| s.drawer = true))
             })
             .when(matches!(r.kind, RoomKind::Group | RoomKind::Direct { .. }) && !side, |d| {
-                d.child(self.room_avatar(r, if tight { 32. } else { 44. }))
+                let avatar = self.room_avatar(r, if tight { 32. } else { 44. });
+                if let RoomKind::Direct { with, .. } = &r.kind {
+                    d.child(self.person_button(with, "dm-face".into()).child(avatar))
+                } else {
+                    d.child(avatar)
+                }
             });
         let mut title = fill().child(
             row()
@@ -379,6 +494,23 @@ impl Salve {
                         .truncate()
                         .min_w_0()
                         .id("chat-title")
+                        .when_some(
+                            match &r.kind {
+                                RoomKind::Direct { with, .. } => Some(with),
+                                _ => None,
+                            },
+                            |d, with| {
+                                d.cursor_pointer()
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Left,
+                                        context_menu(self.weak.clone(), Dialog::Person(with.clone())),
+                                    )
+                                    .on_mouse_down(
+                                        gpui_kit::MouseButton::Right,
+                                        context_menu(self.weak.clone(), Dialog::Person(with.clone())),
+                                    )
+                            },
+                        )
                         .when(self.dialog.is_none(), |d| {
                             d.tooltip({
                                 let name = self.chat_title(r);
@@ -390,11 +522,21 @@ impl Salve {
                 )
                 .when(r.encryption == Encryption::Encrypted && !side, |d| {
                     d.child(
-                        self.tool("lock-keyhole", t.protected, show(Dialog::Room(id.clone()))).size(px(24.)),
+                        self.tool("lock-keyhole", t.protected, show(Dialog::Protection(id.clone())))
+                            .size(px(24.)),
                     )
                 }),
         );
-        if let RoomKind::Direct { presence, .. } = r.kind {
+        if r.encryption == Encryption::NotEncrypted {
+            let status = if tight { t.no_encryption } else { t.unprotected };
+            title = title.child(
+                self.hit("unprotected", status, show(Dialog::Protection(id.clone())))
+                    .self_start()
+                    .gap_1()
+                    .child(icon("lock-keyhole-open", 14., p.accent))
+                    .child(bold(status, 12., p.accent).truncate()),
+            )
+        } else if let RoomKind::Direct { presence, .. } = r.kind {
             let status = match presence {
                 Presence::Online => t.online,
                 Presence::Away => t.away,
@@ -413,29 +555,51 @@ impl Salve {
         }
         head = head.child(title);
         if !side
+            && !compact_tools
             && self.call.is_none()
             && matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Group)
             && r.permissions.join_call
         {
             for cam in [false, true] {
-                head = head.child(self.tool(
-                    if cam { "video" } else { "phone" },
-                    if cam { t.video_call } else { t.call },
-                    send(Command::JoinCall { room: r.id.clone(), ring: true, microphone: true, camera: cam }),
-                ))
+                head = head.child(
+                    self.tool(
+                        if cam { "video" } else { "phone" },
+                        if cam { t.video_call } else { t.call },
+                        send(Command::JoinCall {
+                            room: r.id.clone(),
+                            ring: true,
+                            microphone: true,
+                            camera: cam,
+                        }),
+                    )
+                    .when(self.width < 410., |d| d.size(px(34.))),
+                )
             }
         }
-        if !direct && !tight {
-            let room = id.clone();
-            head = head.child(
-                self.tool("users", t.members, move |s, w, cx| s.page(Page::Members(room.clone()), w, cx)),
-            )
-        }
-        if !self.small() {
-            head = head.child(self.tool("search", t.search, show(Dialog::Search)))
+        if !side && !self.small() {
+            for (pane, ic, name) in [
+                (Pane::Pins, "pin", t.pins),
+                (Pane::Members, "users", t.members),
+                (Pane::Search, "search", t.search),
+            ] {
+                if pane == Pane::Members && direct {
+                    continue;
+                }
+                head = head.child(
+                    self.tool(ic, name, move |s, w, cx| s.toggle_pane(pane, w, cx))
+                        .id(format!("panel-open-{ic}"))
+                        .size(px(if tight { 32. } else { 40. }))
+                        .when(self.desk.pane == Some(pane), |d| d.bg(rgb(p.tint))),
+                )
+            }
         }
         head = head.child(self.tool("ellipsis", t.more, show(Dialog::Room(id.clone()))));
-        let mut area = fill().child(head);
+        let weak = self.weak.clone();
+        let mut area = fill()
+            .on_drop(move |files: &gpui_kit::ExternalPaths, _, cx| {
+                let _ = weak.update(cx, |s, cx| s.drop_files(files.paths().to_vec(), cx));
+            })
+            .child(head);
         if matches!(r.membership, Membership::Invited { .. }) {
             return area.child(
                 center()
@@ -452,7 +616,7 @@ impl Salve {
             tl.items.iter().all(|v| matches!(v, TimelineItem::Day { .. }))
                 && matches!(tl.history, History::Complete)
         }) {
-            area = area.child(center().flex_1().child(self.hint(t.no_history)))
+            area = area.child(center().flex_1().child(self.beginning(r)))
         } else {
             let items = list(self.history.clone(), move |i, _, cx| {
                 if let Some(s) = weak.upgrade() {
@@ -462,6 +626,44 @@ impl Salve {
             })
             .size_full();
             area = area.child(fill().overflow_hidden().child(items))
+        }
+        if let Some(tl) = &self.timeline
+            && tl.focus.is_some()
+        {
+            area = area.child(
+                row()
+                    .gap_2()
+                    .justify_center()
+                    .flex_wrap()
+                    .flex_none()
+                    .bg(rgb(p.bg))
+                    .border_t_1()
+                    .border_color(rgb(p.line))
+                    .pt_2()
+                    .when(!matches!(tl.newer, History::Complete), |d| match &tl.newer {
+                        History::Loading => d.child(self.hint(t.loading)),
+                        History::Failed(_) => {
+                            d.child(self.btn("refresh-cw", t.retry, send(Command::LoadNewer(id.clone()))))
+                        }
+                        _ => d.child(self.btn("chevron-down", t.newer, send(Command::LoadNewer(id.clone())))),
+                    })
+                    .child(self.primary("arrow-right", t.latest, |s, _, _| s.latest())),
+            )
+        } else if self.desk.scrolled {
+            area = area.child(
+                row().justify_center().flex_none().bg(rgb(p.bg)).pt_2().child(
+                    self.menu(
+                        "chevron-down",
+                        if self.desk.below > 0 {
+                            format!("{} · {}", t.latest, self.desk.below)
+                        } else {
+                            t.latest.to_owned()
+                        },
+                        |s, _, _| s.latest(),
+                    )
+                    .bg(rgb(p.tint)),
+                ),
+            )
         }
         if !side && let Some(card) = self.watch_card() {
             area = area.child(card)
@@ -539,10 +741,16 @@ impl Salve {
             )
         }
         if let Some(file) = &self.attachment {
-            let remove = self.tool("x", t.discard, |s, _, cx| s.set_attachment(None, cx)).id("discard-file");
+            let remove = self
+                .tool("x", t.discard, |s, _, cx| {
+                    let next = if s.desk.extra.is_empty() { None } else { Some(s.desk.extra.remove(0)) };
+                    s.set_attachment(next, cx)
+                })
+                .id("discard-file");
             let name = file.file_name.to_string();
+            let size = file_size(file.bytes.len());
             let card = if let Some(image) = &self.attachment_preview {
-                let h = if tight || self.height < 720. { 68. } else { 96. };
+                let h = if tight || self.height < 720. { 74. } else { 96. };
                 row()
                     .gap_2()
                     .p_2()
@@ -564,12 +772,16 @@ impl Salve {
                                     .child(self.upload_image(image)),
                             )
                             .child(
-                                fill().gap_1().child(bold(name, 15., p.fg).truncate()).child(
-                                    row()
-                                        .gap_1()
-                                        .child(icon("expand", 14., p.accent))
-                                        .child(label(t.preview, 13., p.accent).truncate()),
-                                ),
+                                fill()
+                                    .gap_1()
+                                    .child(bold(name, 15., p.fg).truncate())
+                                    .child(self.hint(size))
+                                    .child(
+                                        row()
+                                            .gap_1()
+                                            .child(icon("expand", 14., p.accent))
+                                            .child(label(t.preview, 13., p.accent).truncate()),
+                                    ),
                             ),
                     )
                     .child(remove)
@@ -578,9 +790,29 @@ impl Salve {
                     .gap_2()
                     .child(icon("paperclip", 16., p.sub))
                     .child(self.hint(name).flex_1().truncate())
+                    .child(self.hint(size))
                     .child(remove)
             };
             wrap = wrap.child(card);
+            if !self.desk.extra.is_empty() {
+                wrap = wrap.child(col().id("extra-files").max_h(px(105.)).overflow_y_scroll().children(
+                    self.desk.extra.iter().enumerate().map(|(i, file)| {
+                        row()
+                            .flex_none()
+                            .gap_2()
+                            .child(icon("paperclip", 16., p.sub))
+                            .child(self.hint(file.file_name.to_string()).truncate().flex_1())
+                            .child(self.hint(file_size(file.bytes.len())))
+                            .child(
+                                self.tool("x", t.discard, move |s, _, _| {
+                                    s.desk.extra.remove(i);
+                                })
+                                .size(px(32.))
+                                .id(("remove", i)),
+                            )
+                    }),
+                ))
+            }
         }
         let mut bar = row()
             .min_h(px(if tight { 52. } else { 64. }))
@@ -590,13 +822,25 @@ impl Salve {
             .px_2()
             .gap_1()
             .rounded(px(18.));
-        if let Some(rec) = &self.recorder {
+        if let Some(i) = self.desk.failed_voice.iter().position(|v| Some(&v.0) == self.chat.as_ref()) {
+            wrap = wrap.child(self.btn("refresh-cw", t.record_failed, move |s, _, _| {
+                let (id, rec, reply) = s.desk.failed_voice.remove(i);
+                s.send_recording(id, rec, reply)
+            }))
+        }
+        let recording = self.recorder.is_some() && self.desk.recording == self.chat;
+        if let Some(rec) = self.recorder.as_ref().filter(|_| recording) {
             bar = bar
                 .child(self.tool("trash-2", t.cancel, |s, _, _| s.cancel_recorder()))
-                .child(icon("mic", 16., p.bad))
+                .child(self.recording_tools())
                 .child(bold(duration(rec.elapsed_ms()), 14., p.fg))
                 .child(row().flex_1().gap_1().overflow_hidden().children((0..32).map(|i| {
-                    div().w(px(3.)).h(px(5. + rec.level() * ((i * 13 % 24) as f32))).bg(rgb(p.accent))
+                    let level = self.desk.levels.iter().rev().nth(31 - i).copied().unwrap_or(0.);
+                    div().w(px(3.)).rounded_full().h(px(4. + level * 23.)).bg(rgb(if level > 0. {
+                        p.accent
+                    } else {
+                        p.edge
+                    }))
                 })))
         } else {
             if !matches!(self.compose, Compose::Edit(..)) {
@@ -613,10 +857,18 @@ impl Salve {
                 )
                 .child(self.tool("smile", t.emoji, show(Dialog::Emoji)))
         }
-        let ready = self.recorder.is_some()
-            || self.attachment.is_some()
-            || !self.composer.read(cx).value().trim().is_empty();
-        wrap.child(
+        let ready =
+            recording || self.attachment.is_some() || !self.composer.read(cx).value().trim().is_empty();
+        if !ready && matches!(self.compose, Compose::Edit(..)) {
+            return wrap.child(bar);
+        }
+        if !ready && let Some(id) = &self.desk.recording {
+            let id = id.clone();
+            return wrap.child(bar.child(
+                self.tool("mic", t.recording, move |s, w, cx| s.choose_destination(id.clone(), w, cx)),
+            ));
+        }
+        wrap.children(self.suggestion_view(cx)).child(
             bar.child(
                 self.tinted_tool(
                     if ready { "send-horizontal" } else { "mic" },

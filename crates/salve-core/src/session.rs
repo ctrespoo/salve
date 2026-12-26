@@ -5,7 +5,9 @@ use crate::{
     actor::Ctx,
     error::{self, Result},
     media::MediaRegistry,
-    notify, rooms, security,
+    notify, people,
+    presence::{self, Presences},
+    rooms, search, security,
     timeline::Timelines,
 };
 use futures_channel::mpsc::{self, UnboundedSender};
@@ -25,7 +27,7 @@ use salve_api::{Account, Connection, DeviceId, Event, Failure, FailureKind, Medi
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -254,6 +256,11 @@ pub(crate) struct Session {
     pub(crate) directs: futures_util::lock::Mutex<HashMap<OwnedUserId, OwnedRoomId>>,
     /// Só mensagens a partir daqui geram aviso.
     pub(crate) started: MilliSecondsSinceUnixEpoch,
+    pub(crate) presence: Presences,
+    pub(crate) ignored: RefCell<BTreeSet<OwnedUserId>>,
+    /// Um pedido de ignorar por vez.
+    pub(crate) ignoring: futures_util::lock::Mutex<()>,
+    pub(crate) search_edits: RefCell<HashMap<OwnedRoomId, search::Edits>>,
 }
 
 impl Session {
@@ -288,6 +295,13 @@ impl Session {
     pub(crate) async fn shutdown(&self) {
         self.abort_tasks();
         self.sync.stop().await;
+        if self.online.get() {
+            presence::leave(&self.client).await;
+        }
+    }
+
+    pub(crate) fn is_ignored(&self, user: &matrix_sdk::ruma::UserId) -> bool {
+        self.ignored.borrow().contains(user)
     }
 
     pub(crate) async fn account(&self) -> Result<Account> {
@@ -363,6 +377,7 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
 
     let (rooms_dirty, rooms_changes) = mpsc::unbounded();
     let (security_dirty, security_changes) = mpsc::unbounded();
+    let (presence, pokes) = Presences::new();
     let session = Rc::new(Session {
         client,
         sync,
@@ -380,6 +395,10 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
         send_order: Default::default(),
         directs: Default::default(),
         started: MilliSecondsSinceUnixEpoch::now(),
+        presence,
+        ignored: RefCell::default(),
+        ignoring: Default::default(),
+        search_edits: RefCell::default(),
     });
     ctx.set_session(Rc::clone(&session));
     // Antes de qualquer pedido à rede: um token renovado aqui precisa ser salvo.
@@ -392,6 +411,8 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
     ctx.calls.attach(&session);
     security::watch(ctx, &session, security_changes);
     rooms::watch(ctx, &session, rooms_changes);
+    people::watch_ignored(ctx, &session).await;
+    presence::watch(ctx, &session, pokes);
     session.spawn(ctx, watch_session_changes(Rc::clone(ctx), Rc::clone(&session), session_changes));
     session.spawn(ctx, watch_send_queue(Rc::clone(&session)));
     session.spawn(ctx, watch_connection(Rc::clone(&session), fresh));

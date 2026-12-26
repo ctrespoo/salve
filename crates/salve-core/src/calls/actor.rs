@@ -3,11 +3,11 @@
 
 use super::devices::Selected;
 use super::{
-    Msg, Signal,
+    Msg, Sharing, Signal,
     keys::{self, MediaKey},
     membership::{self, Member, Own, Published, now_ms},
     ring::{self, Ring},
-    state::{Active, Announced, Link, Reply, Retry, Track},
+    state::{Active, Announced, Link, Reply, Retry, Track, default_volume},
     transport::{self, Token},
 };
 use crate::{
@@ -46,6 +46,8 @@ const MAX_LINKS: usize = 8;
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEY_RETRY_MS: i64 = 3_000;
 const MAX_VOLUME: u16 = 200;
+/// Quanto esperar pela chave antes de cada nova tentativa de troca.
+const MISSING_RETRY_MS: [i64; 2] = [5_000, 20_000];
 
 /// Resultado de uma tarefa. `generation` descarta o que é de uma chamada encerrada.
 pub(super) enum Done {
@@ -71,6 +73,10 @@ struct Actor {
     /// Volumes escolhidos, mantidos entre chamadas.
     volumes: HashMap<OwnedUserId, u16>,
     jobs: FuturesUnordered<Job>,
+    /// Salas em que esta abertura já entrou em chamada ou já limpou: nas outras, uma participação
+    /// deste aparelho é sobra de uma queda.
+    entered: HashSet<OwnedRoomId>,
+    sharing: Sharing,
     /// Saídas em andamento. Ficam fora de `jobs` para encerrar a conta não as descartar.
     departures: FuturesUnordered<LocalBoxFuture<'static, ()>>,
     /// Serializa as escritas da participação: a saída nunca passa na frente da entrada.
@@ -103,6 +109,7 @@ pub(super) async fn run(
     setup: CallSetup,
     secrets: Arc<dyn SecretStore>,
     events: UnboundedSender<Event>,
+    sharing: Sharing,
     mut inbox: UnboundedReceiver<Msg>,
     mut signals: UnboundedReceiver<Signal>,
 ) {
@@ -120,6 +127,8 @@ pub(super) async fn run(
         ringing: None,
         volumes: HashMap::new(),
         jobs: FuturesUnordered::new(),
+        entered: HashSet::new(),
+        sharing,
         departures: FuturesUnordered::new(),
         writes: Rc::default(),
         generation: 0,
@@ -163,22 +172,57 @@ impl Actor {
 
     /// Publica o retrato da chamada quando ele muda.
     fn publish(&mut self) {
-        let (Some(call), Some(session)) = (&mut self.call, &self.session) else { return };
+        let (Some(call), Some(session)) = (&mut self.call, &self.session) else {
+            return self.share_with_rooms(None);
+        };
         let (Some(user), Some(device)) = (session.client.user_id(), session.client.device_id()) else {
             return;
         };
         let snapshot = call.snapshot((&user.to_owned(), device.as_str()), &self.volumes);
-        if call.published.as_deref() != Some(&snapshot) {
-            let snapshot = Arc::new(snapshot);
-            call.published = Some(Arc::clone(&snapshot));
-            let _ = self.events.unbounded_send(Event::Call(Some(snapshot)));
+        if call.published.as_deref() == Some(&snapshot) {
+            return;
         }
+        let snapshot = Arc::new(snapshot);
+        call.published = Some(Arc::clone(&snapshot));
+        let _ = self.events.unbounded_send(Event::Call(Some(Arc::clone(&snapshot))));
+        let mut users = HashMap::new();
+        for participant in snapshot.participants.iter() {
+            let on = if participant.me {
+                matches!(snapshot.share, ShareState::On { .. })
+            } else {
+                participant.share.is_some()
+            };
+            *users.entry(participant.person.id.clone()).or_default() |= on;
+        }
+        self.share_with_rooms(Some((snapshot.room.clone(), users)));
+    }
+
+    fn share_with_rooms(&mut self, now: Option<(RoomId, HashMap<UserId, bool>)>) {
+        let mut sharing = self.sharing.borrow_mut();
+        if *sharing == now {
+            return;
+        }
+        let changed = [sharing.as_ref(), now.as_ref()];
+        if let Some(session) = &self.session {
+            for (room, _) in changed.into_iter().flatten() {
+                if let Ok(room) = OwnedRoomId::try_from(room.as_str()) {
+                    let _ = session.rooms_dirty.unbounded_send(Some(room));
+                }
+            }
+        }
+        *sharing = now;
     }
 
     async fn message(&mut self, message: Msg) {
         match message {
             Msg::Command(command, reply) => self.command(command, reply).await,
-            Msg::Attach(session) => self.session = Some(session),
+            Msg::Attach(session) => {
+                let rooms = session.client.joined_rooms();
+                self.session = Some(session);
+                for room in rooms.into_iter().filter(|room| room.has_active_room_call()) {
+                    self.sweep(&room).await;
+                }
+            }
             Msg::Detach(done) => {
                 self.cancel_pending();
                 self.stop_ringing();
@@ -188,6 +232,7 @@ impl Actor {
                 }
                 self.departures.clear();
                 self.jobs.clear();
+                self.entered.clear();
                 self.session = None;
                 let _ = done.send(());
             }
@@ -210,6 +255,10 @@ impl Actor {
             Signal::MembersChanged(room) => {
                 if self.call.as_ref().is_some_and(|call| call.room.room_id() == room) {
                     self.reconcile().await;
+                } else if let Some(room) =
+                    self.session.as_ref().and_then(|session| session.client.get_room(&room))
+                {
+                    self.sweep(&room).await;
                 }
                 self.check_ringing().await;
             }
@@ -246,11 +295,8 @@ impl Actor {
             }
             // Antes de conectar só fica o desejo: o aparelho não é aberto sem onde publicar.
             C::SetMicrophone(on) => self.in_call(|call, engine| {
-                call.microphone_wanted = on;
                 call.problem = None;
-                if !on || call.connected() {
-                    engine.set_microphone(on);
-                }
+                set_microphone(call, engine, on);
             }),
             C::SetCamera(on) => self.in_call(|call, engine| {
                 call.camera_wanted = on;
@@ -260,10 +306,7 @@ impl Actor {
                     engine.set_camera(on);
                 }
             }),
-            C::SetDeafened(deafened) => {
-                self.engine.set_deafened(deafened);
-                Ok(())
-            }
+            C::SetDeafened(deafened) => self.in_call(|call, engine| set_deafened(call, engine, deafened)),
             C::RefreshShareSources => {
                 self.engine.refresh_share_sources();
                 Ok(())
@@ -370,10 +413,9 @@ impl Actor {
         if let Some(call) = &mut self.call
             && call.room.room_id().as_str() == room.as_str()
         {
-            call.microphone_wanted = microphone;
+            set_microphone(call, &self.engine, microphone);
             call.camera_wanted = camera;
             if call.connected() {
-                self.engine.set_microphone(microphone);
                 self.engine.set_camera(camera);
             }
             self.cancel_pending();
@@ -434,6 +476,7 @@ impl Actor {
         let &Pending { generation, ring, microphone, camera, .. } = pending;
         let Lookup { session, room, user, device, encrypted, direct, me } = found;
         self.hang_up();
+        self.entered.insert(room.room_id().to_owned());
         if self.ringing.as_ref().is_some_and(|ring| ring.room.room_id() == room.room_id()) {
             self.stop_ringing();
         }
@@ -460,6 +503,10 @@ impl Actor {
             heartbeat_busy: false,
             restart_at: 0,
             joined_ts: None,
+            started_ms: now_ms(),
+            lost_since: None,
+            link_failure: None,
+            missing: HashMap::new(),
             focus: None,
             links: Default::default(),
             connected_at_ms: None,
@@ -473,6 +520,8 @@ impl Actor {
             keys_retry_at: 0,
             microphone: false,
             microphone_wanted: microphone,
+            deafened: false,
+            muted_by_deafen: false,
             camera: None,
             camera_wanted: camera,
             share: ShareState::Off,
@@ -553,9 +602,9 @@ impl Actor {
             }
             Done::Prepared { result: Err(failure), .. } => {
                 if let Some(reply) = call.join_reply.take() {
-                    let _ = reply.send(Err(failure));
+                    let _ = reply.send(Err(failure.clone()));
                 }
-                self.hang_up();
+                self.fail(failure);
             }
             Done::Token { service, result, .. } => {
                 let publish = call.focus.as_ref() == Some(&service);
@@ -570,6 +619,7 @@ impl Actor {
                         log::warn!("sem token para {service}: {failure}");
                         *link = Link::Waiting { at: now_ms() + retry.next_delay_ms() };
                         if publish {
+                            call.link_failure = Some(failure.clone());
                             call.problem = Some(failure);
                         }
                     }
@@ -632,11 +682,26 @@ impl Actor {
         let left = before.difference(&after).next().is_some();
         let arrived: Vec<String> = after.difference(&before).map(|(identity, _)| identity.clone()).collect();
         call.members = joined;
+        let me = session.client.user_id().map(ToOwned::to_owned);
         for member in &call.members {
-            if let Some(percent) = self.volumes.get(&member.user)
-                && arrived.contains(&member.identity())
+            let identity = member.identity();
+            if let Some(me) = &me
+                && arrived.contains(&identity)
             {
-                self.engine.set_participant_volume(&ParticipantId(member.identity().into()), *percent);
+                let default = default_volume(&member.user, me);
+                let percent = self.volumes.get(&member.user).copied().unwrap_or(default);
+                let participant = ParticipantId(identity.as_str().into());
+                // Sempre: o motor pode guardar o volume de uma entrada anterior desta chamada.
+                self.engine.set_participant_volume(&participant, percent);
+                if default != 100 && !call.share_volumes.contains_key(&identity) {
+                    self.engine.set_share_volume(&participant, default);
+                }
+            }
+        }
+        // Só quem saiu: a falta de chave pode ser avisada antes de a participação chegar.
+        for (identity, _) in before.difference(&after) {
+            if !after.iter().any(|(present, _)| present == identity) {
+                call.missing.remove(identity);
             }
         }
         if !call.members.is_empty() {
@@ -812,6 +877,14 @@ impl Actor {
         }
         let now = now_ms();
         let Some(call) = self.call.as_mut() else { return };
+        if call.gave_up(now) {
+            let failure = call.link_failure.take().unwrap_or_else(|| {
+                Failure::new(FailureKind::ConnectionLost, "não foi possível conectar à chamada")
+            });
+            return self.fail(failure);
+        }
+        self.retry_keys(now);
+        let Some(call) = self.call.as_mut() else { return };
         if call.activate_key_at.is_some_and(|at| at <= now)
             && let Some(key) = call.key
         {
@@ -873,6 +946,8 @@ impl Actor {
                 }
                 if call.focus.as_deref() == Some(service) {
                     call.connected_at_ms.get_or_insert_with(now_ms);
+                    call.lost_since = None;
+                    call.link_failure = None;
                     if call.problem.as_ref().is_some_and(|p| p.kind == FailureKind::ConnectionLost) {
                         call.problem = None;
                     }
@@ -906,11 +981,13 @@ impl Actor {
                 }
                 if call.focus.as_deref() == Some(&*connection.0) {
                     // O motor parou as capturas. Câmera e tela só voltam se a pessoa pedir.
+                    log::warn!("a conexão da chamada caiu: {failure}");
                     call.camera_wanted = false;
+                    call.link_failure = Some(failure.clone());
                     call.problem = Some(failure);
                 }
             }
-            EngineEvent::TrackPublished { connection, participant, track, source, muted, .. } => {
+            EngineEvent::TrackPublished { connection, participant, track, source, muted, encrypted } => {
                 // Anúncio atrasado de uma conexão que já não faz parte da chamada.
                 if !call.links.contains_key(&*connection.0) {
                     return;
@@ -925,8 +1002,22 @@ impl Actor {
                 {
                     self.engine.set_share_volume(&participant, *percent);
                 }
+                // A faixa pode chegar antes de a participação do outro aparelho desta conta.
+                let me = self.session.as_ref().and_then(|session| session.client.user_id());
+                if let Some(me) = me
+                    && identity.strip_prefix(me.as_str()).is_some_and(|rest| rest.starts_with(':'))
+                    && identity != call.identity
+                {
+                    let percent = self.volumes.get(me).copied().unwrap_or(0);
+                    self.engine.set_participant_volume(&participant, percent);
+                    let percent = call.share_volumes.get(&identity).copied().unwrap_or(0);
+                    self.engine.set_share_volume(&participant, percent);
+                }
+                if call.encrypted && !encrypted {
+                    log::warn!("{identity} envia sem cifra em uma sala cifrada");
+                }
                 let connection = connection.0.to_string();
-                call.tracks.insert(track, Track { connection, identity, source, muted });
+                call.tracks.insert(track, Track { connection, identity, source, muted, encrypted });
             }
             EngineEvent::TrackUnpublished { track, .. } => {
                 call.tracks.remove(&track);
@@ -945,7 +1036,18 @@ impl Actor {
             }
             EngineEvent::Quality(quality) => call.quality = quality,
             EngineEvent::MissingKey(participant) => {
-                log::debug!("sem a chave de {}", participant.0);
+                let identity = participant.0.to_string();
+                call.missing.entry(identity).or_default().since.get_or_insert_with(|| {
+                    log::info!("sem a chave de {}", participant.0);
+                    now_ms()
+                });
+            }
+            EngineEvent::KeyRecovered(participant) => {
+                // As tentativas já feitas ficam: na Web uma chave errada também "chega", e sem o limite
+                // a participação seria renovada sem parar.
+                if let Some(missing) = call.missing.get_mut(&*participant.0) {
+                    missing.since = None;
+                }
             }
             EngineEvent::Microphone(on) => call.microphone = on,
             EngineEvent::Camera(track) => call.camera = track,
@@ -954,7 +1056,10 @@ impl Actor {
                 // Uma captura recusada não é tentada de novo sozinha.
                 match failure.kind {
                     FailureKind::CameraDenied => call.camera_wanted = false,
-                    FailureKind::MicrophoneDenied => call.microphone_wanted = false,
+                    FailureKind::MicrophoneDenied => {
+                        call.microphone_wanted = false;
+                        call.muted_by_deafen = false;
+                    }
                     _ => {}
                 }
                 call.problem = Some(failure);
@@ -1063,6 +1168,73 @@ impl Actor {
         }
     }
 
+    /// Desiste da chamada: sai dela e avisa o motivo.
+    fn fail(&mut self, failure: Failure) {
+        let Some(room) = self.call.as_ref().map(|call| RoomId::new(call.room.room_id().as_str())) else {
+            return;
+        };
+        log::warn!("chamada encerrada: {failure}");
+        self.hang_up();
+        self.emit(Event::CallFailed { room, failure });
+    }
+
+    /// Envia de novo a própria chave a quem não mandou a dele e renova a participação com outra
+    /// entrada: é o que faz os outros clientes, inclusive o Element Call, reenviarem as chaves.
+    fn retry_keys(&mut self, now: i64) {
+        let Some(call) = self.call.as_mut() else { return };
+        let mut due = false;
+        for (identity, missing) in &mut call.missing {
+            let Some(since) = missing.since else { continue };
+            let wait = MISSING_RETRY_MS.get(missing.retries);
+            if wait.is_some_and(|wait| now - since >= *wait) {
+                missing.retries += 1;
+                call.delivered.remove(identity);
+                call.keys_retry_at = 0;
+                due = true;
+            }
+        }
+        if due {
+            let written = self.heartbeat(move |own, published| async move {
+                own.publish(Some(now), published.delay_id)
+                    .await
+                    .inspect_err(|failure| log::warn!("participação não renovada: {failure}"))
+                    .ok()
+            });
+            if written && let Some(call) = self.call.as_mut() {
+                call.joined_ts = Some(now);
+            }
+        }
+    }
+
+    /// Remove a participação que este aparelho deixou em uma sala antes de uma queda.
+    async fn sweep(&mut self, room: &matrix_sdk::Room) {
+        let Some(session) = &self.session else { return };
+        let id = room.room_id();
+        let pending = self.pending.as_ref().is_some_and(|pending| pending.room.as_str() == id.as_str());
+        if pending || self.entered.contains(id) {
+            return;
+        }
+        let client = session.client.clone();
+        let members = membership::read(room).await.unwrap_or_default();
+        let left_over = members.iter().any(|member| {
+            client.user_id() == Some(&*member.user) && client.device_id() == Some(&*member.device)
+        });
+        if !left_over {
+            return;
+        }
+        self.entered.insert(id.to_owned());
+        let own = match Own::new(client, room.clone(), String::new(), false) {
+            Ok(own) => own,
+            Err(failure) => return log::warn!("sobra de chamada não removida: {failure}"),
+        };
+        log::info!("removendo a participação que sobrou em {id}");
+        let writes = Rc::clone(&self.writes);
+        self.departures.push(Box::pin(async move {
+            let _order = writes.lock().await;
+            own.remove(None).await;
+        }));
+    }
+
     fn not_answered(&mut self, reason: NotAnswered) {
         let Some(room) = self.call.as_ref().map(|call| RoomId::new(call.room.room_id().as_str())) else {
             return;
@@ -1070,6 +1242,39 @@ impl Actor {
         self.hang_up();
         self.emit(Event::CallNotAnswered { room, reason });
     }
+}
+
+/// Ligar o microfone volta a ouvir; desligá-lo vale mesmo depois de voltar a ouvir.
+fn set_microphone(call: &mut Active, engine: &CallEngineHandle, on: bool) {
+    if on && call.deafened {
+        call.deafened = false;
+        engine.set_deafened(false);
+    }
+    call.muted_by_deafen = false;
+    call.microphone_wanted = on;
+    // Antes de conectar só fica o desejo: o aparelho não é aberto sem onde publicar.
+    if !on || call.connected() {
+        engine.set_microphone(on);
+    }
+}
+
+/// Deixar de ouvir também para de enviar o microfone; voltar desfaz só isso.
+fn set_deafened(call: &mut Active, engine: &CallEngineHandle, deafened: bool) {
+    if call.deafened == deafened {
+        return;
+    }
+    if deafened {
+        let muted = call.microphone_wanted;
+        if muted {
+            set_microphone(call, engine, false);
+        }
+        call.muted_by_deafen = muted;
+    } else if call.muted_by_deafen {
+        // `set_microphone` já volta a ouvir.
+        return set_microphone(call, engine, true);
+    }
+    call.deafened = deafened;
+    engine.set_deafened(deafened);
 }
 
 fn connect(engine: &CallEngineHandle, service: String, token: Token, publish: bool, encrypted: bool) {

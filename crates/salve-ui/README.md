@@ -24,6 +24,8 @@ As instâncias usam os pesos 600 e 800, com avanços reduzidos em 0,008 e 0,032 
 respectivamente. A fonte variável e a licença continuam embutidas. Durante o build,
 os SVGs da marca são rasterizados em 1× e 2× com quatro amostras por eixo.
 
+Os nomes, termos de busca e tons dos emojis vêm do pacote `emojibase-data` 18.0.0, em português e inglês, sob a [licença MIT](EMOJIBASE-LICENSE). O catálogo é local. As licenças aparecem em Configurações → Sobre o Salve.
+
 ## Demonstração no Windows
 
 Na raiz do repositório, em PowerShell, execute
@@ -42,6 +44,11 @@ para mudar tema, idioma e som durante o uso.
 
 | Cenário | Como chegar às telas |
 | --- | --- |
+| `atividade` | Abra a primeira comunidade e expanda o resumo de entradas. |
+| `aberta nova` | Entre na comunidade e abra a atividade e o aviso de criptografia. Combine com `publica` para comparar o aviso. |
+| `fixadas` | Abra o alfinete. Busque “curva” com Ctrl+F e abra o resultado antigo. |
+| `chamada outro`, `chamada conectando`, `chamada queda` | Veja outro aparelho, o início da conexão ou uma falha seguida de nova tentativa. |
+| `favorita` | Digite um rascunho antes de mudar de conversa. Arraste a divisória da lista. |
 | `abertura` | Procura, baixa, reinicia e abre a janela principal. Acrescente `procurando`, `indefinido`, `baixando` ou `reiniciando` para permanecer em uma etapa. |
 | `iniciais nova` | Abra a primeira comunidade. O canal geral mostra a sala recém-criada, com atividade expansível. |
 | `iniciais convite` | Abra o convite no topo de Conversas para ver quem convidou e entrar ou recusar. |
@@ -79,14 +86,28 @@ para mudar tema, idioma e som durante o uso.
 | `assistir` | Transmissão remota com conversa. Experimente enviar uma mensagem e estreitar a janela. |
 | `atualizacao` | Atualização pronta para instalar. |
 
-Use Ctrl+K para pesquisar, Enter para enviar uma mensagem, Shift+Enter para
-quebrar a linha e Esc para fechar um diálogo ou voltar.
+Use Ctrl+K para trocar de conversa, Ctrl+F para buscar na conversa e Ctrl+End para voltar ao presente. No campo vazio, ↑ edita a última mensagem própria. Ctrl+E abre o seletor de emojis. Digite `@nome` ou `:nome` e use as setas e Enter para inserir a sugestão. Enter envia, Shift+Enter quebra a linha e Esc fecha a camada atual. O botão direito abre ações no próprio item.
+
+Ctrl+, abre os ajustes. Ctrl+Shift+M alterna o microfone e Ctrl+Shift+D alterna a escuta da chamada. Dois cliques no divisor restauram a largura inicial da barra lateral. O Salve lembra o último canal aberto de cada comunidade durante a sessão.
+
+No seletor, Enter insere o primeiro emoji da busca. Shift+clique permite inserir vários. Na foto aberta, use +, − e 0 para ampliar, reduzir e voltar ao tamanho inicial. No encaminhamento, marque os destinos e confirme no botão de envio.
 
 O serviço de exemplo roda em memória. As imagens de câmera e de jogo são
 quadros fixos. O exemplo simula o microfone, o seletor de arquivos e a
 reprodução. Registra no terminal pedidos de som, preferências, notificações,
 links e gravação de arquivos. Não instala atualizações nem exige conta Matrix.
 Os dados estão em `examples/` e ficam fora da biblioteca.
+
+## Cenários de integração
+
+Passe os nomes ao exemplo depois de `--`. Combine com `claro` ou `en`.
+
+- `trechos ancora` simula uma busca que começa sem resultados. Busque “sabado” e abra o treino. Carregue as seguintes para trocar os identificadores locais sem perder a posição. Reinicie o exemplo, repita a busca e envie uma mensagem do histórico.
+- `links` traz um link do Matrix na conversa com Bia. Abra com um clique, cole no campo de mensagem vazio ou use Ctrl+K. Quando já existe um rascunho, a colagem insere o texto.
+- `recibos fixadas marcada` mostra a leitura registrada mais adiante, as fixadas consultadas sob demanda e o Café das seis marcado como não lido sem contador.
+- `saida` inicia com o headset selecionado. O terminal registra a saída recebida pela plataforma.
+- `chamada outro reconectar` simula um segundo aparelho da mesma conta e uma interrupção temporária da conexão.
+- `queda` faz a primeira tentativa emitir tanto a falha da chamada quanto o erro do pedido.
 
 ## Verificação
 

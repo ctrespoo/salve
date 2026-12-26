@@ -39,6 +39,8 @@ fn call_json(call: &Call) -> Value {
                 "mic": p.microphone,
                 "speaking": p.speaking,
                 "camera": p.camera.as_ref().map(TrackId::as_str),
+                "undecryptable": p.undecryptable,
+                "volume": p.volume_percent,
                 "share": p.share.as_ref().map(|s| s.track.as_str()),
                 "shareAudio": p.share.as_ref().is_some_and(|s| s.has_audio),
             })
@@ -54,6 +56,8 @@ fn call_json(call: &Call) -> Value {
         "room": call.room.as_str(),
         "phase": format!("{:?}", call.phase),
         "encrypted": call.encrypted,
+        "mic": call.microphone,
+        "deafened": call.deafened,
         "share": share,
         "watching": call.watching.as_ref().map(TrackId::as_str),
         "problem": call.problem.as_ref().map(ToString::to_string),
@@ -102,9 +106,12 @@ impl Client {
             ["invite", id, user] => Command::Invite { room: room(id), users: vec![UserId::new(*user)] },
             ["accept", id] => Command::Join(room(id)),
             ["open", id] => Command::OpenTimeline(room(id)),
-            ["say", id, text @ ..] => {
-                Command::SendText { room: room(id), text: text.join(" ").into(), reply_to: None }
-            }
+            ["say", id, text @ ..] => Command::SendText {
+                room: room(id),
+                text: text.join(" ").into(),
+                mentions: Mentions::default(),
+                reply_to: None,
+            },
             ["call", id, ring, mic, camera] => {
                 Command::JoinCall { room: room(id), ring: on(ring), microphone: on(mic), camera: on(camera) }
             }
@@ -112,6 +119,16 @@ impl Client {
             ["signout"] => Command::SignOut,
             ["decline", id] => Command::DeclineCall(room(id)),
             ["mic", value] => Command::SetMicrophone(on(value)),
+            ["deafen", value] => Command::SetDeafened(on(value)),
+            ["volume", user, percent] => Command::SetParticipantVolume {
+                user: UserId::new(*user),
+                percent: percent.parse().unwrap_or(100),
+            },
+            ["login", user] => Command::SignInWithPassword {
+                server: self.server.as_str().into(),
+                user: (*user).into(),
+                password: Secret::new("Senha-de-teste-123"),
+            },
             ["camera", value] => Command::SetCamera(on(value)),
             ["sources"] => Command::RefreshShareSources,
             ["share", source] => Command::StartShare {
@@ -159,7 +176,13 @@ impl Client {
                                 .map(|member| &*member.person.name)
                                 .collect();
                             let invited = matches!(room.membership, Membership::Invited { .. });
-                            json!({"id":room.id.as_str(),"name":&*room.name,"invited":invited,"call":call})
+                            let sharing: Vec<Option<bool>> = room
+                                .call
+                                .iter()
+                                .flat_map(|call| call.participants.iter())
+                                .map(|member| member.sharing)
+                                .collect();
+                            json!({"id":room.id.as_str(),"name":&*room.name,"invited":invited,"call":call,"sharing":sharing})
                         })
                         .collect();
                     let text = json!(rooms).to_string();
@@ -182,6 +205,11 @@ impl Client {
                     out.push(call.as_deref().map_or_else(|| json!({"e":"call","room":null}), call_json));
                     self.call = call;
                 }
+                Event::CallFailed { room, failure } => out.push(json!({
+                    "e": "failed",
+                    "room": room.as_str(),
+                    "failure": failure.to_string(),
+                })),
                 Event::IncomingCall(ring) => out.push(json!({
                     "e": "incoming",
                     "room": ring.as_ref().map(|ring| ring.room.as_str()),

@@ -2,10 +2,10 @@
 
 use crate::{js, webm};
 use salve_api::{
-    Failure, FailureKind, FileFilter, LocalFuture, Platform, PlatformKind, Player, PlayerStatus, Recorder,
-    Recording, Sound, Updater, Upload,
+    Failure, FailureKind, FileFilter, LocalFuture, MediaDeviceId, Platform, PlatformKind, Player,
+    PlayerStatus, Recorder, Recording, Sound, Updater, Upload,
 };
-use std::{future::ready, rc::Rc, sync::Arc};
+use std::{future::ready, path::PathBuf, rc::Rc, sync::Arc};
 use wasm_bindgen::{JsCast as _, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
@@ -29,7 +29,7 @@ macro_rules! sounds {
     };
 }
 
-const SOUNDS: [(Sound, &[u8]); 9] = sounds![
+const SOUNDS: [(Sound, &[u8]); 12] = sounds![
     Message => "mensagem",
     IncomingCall => "chamada-recebida",
     Calling => "chamando",
@@ -39,6 +39,9 @@ const SOUNDS: [(Sound, &[u8]); 9] = sounds![
     MicrophoneOff => "microfone-desligado",
     ShareStarted => "transmissao-iniciada",
     ShareEnded => "transmissao-encerrada",
+    Deafened => "ouvir-desligado",
+    Undeafened => "ouvir-ligado",
+    Disconnected => "conexao-caiu",
 ];
 
 fn index(sound: Sound) -> Option<u32> {
@@ -109,6 +112,20 @@ fn recording(mime: &str, bytes: Vec<u8>, duration_ms: u64, waveform: Vec<u8>) ->
     }
 }
 
+/// Espera o navegador entregar o áudio gravado.
+fn recorded(promise: Result<js_sys::Promise, JsValue>) -> LocalFuture<Result<Recording, Failure>> {
+    Box::pin(async move {
+        let parts = JsFuture::from(promise.map_err(unexpected)?).await.map_err(unexpected)?;
+        let parts: js_sys::Array = parts.unchecked_into();
+        Ok(recording(
+            &parts.get(0).as_string().unwrap_or_default(),
+            js_sys::Uint8Array::new(&parts.get(1)).to_vec(),
+            parts.get(2).as_f64().unwrap_or(0.0) as u64,
+            js_sys::Uint8Array::new(&parts.get(3)).to_vec(),
+        ))
+    })
+}
+
 struct BrowserRecorder {
     session: JsValue,
 }
@@ -122,18 +139,24 @@ impl Recorder for BrowserRecorder {
         report("duração da gravação", js::recording_elapsed_ms(&self.session)).map_or(0, |ms| ms as u64)
     }
 
+    fn paused(&self) -> bool {
+        report("estado da gravação", js::recording_paused(&self.session)).unwrap_or(false)
+    }
+
+    fn pause(&self) {
+        report("pausar gravação", js::pause_recording(&self.session));
+    }
+
+    fn resume(&self) {
+        report("continuar gravação", js::resume_recording(&self.session));
+    }
+
+    fn preview(&self) -> LocalFuture<Result<Recording, Failure>> {
+        recorded(js::preview_recording(&self.session))
+    }
+
     fn finish(self: Box<Self>) -> LocalFuture<Result<Recording, Failure>> {
-        let finishing = js::finish_recording(&self.session);
-        Box::pin(async move {
-            let parts = JsFuture::from(finishing.map_err(unexpected)?).await.map_err(unexpected)?;
-            let parts: js_sys::Array = parts.unchecked_into();
-            Ok(recording(
-                &parts.get(0).as_string().unwrap_or_default(),
-                js_sys::Uint8Array::new(&parts.get(1)).to_vec(),
-                parts.get(2).as_f64().unwrap_or(0.0) as u64,
-                js_sys::Uint8Array::new(&parts.get(3)).to_vec(),
-            ))
-        })
+        recorded(js::finish_recording(&self.session))
     }
 
     fn cancel(self: Box<Self>) {
@@ -156,6 +179,10 @@ impl Player for BrowserPlayer {
 
     fn pause(&self) {
         report("pausar áudio", js::pause_audio());
+    }
+
+    fn set_speed(&self, speed: f32) {
+        report("velocidade do áudio", js::set_speed(speed.clamp(0.5, 3.0)));
     }
 
     fn status(&self) -> Option<PlayerStatus> {
@@ -215,6 +242,11 @@ impl Platform for Web {
         })
     }
 
+    fn read_files(&self, _paths: Vec<PathBuf>) -> LocalFuture<Result<Vec<Upload>, Failure>> {
+        let failure = Failure::new(FailureKind::Storage, "o navegador não lê arquivos pelo caminho");
+        Box::pin(ready(Err(failure)))
+    }
+
     fn save_file(&self, file: Upload) -> LocalFuture<Result<(), Failure>> {
         let saved = js::save_file(&file.file_name, &file.bytes);
         Box::pin(ready(saved.map_err(|error| failure(FailureKind::Storage, &error))))
@@ -231,6 +263,11 @@ impl Platform for Web {
         if let Some(id) = index(sound) {
             report("parar som", js::stop_sound(id));
         }
+    }
+
+    fn set_output_device(&self, device: Option<&MediaDeviceId>) {
+        let id = device.map_or("", MediaDeviceId::as_str);
+        report("saída de áudio", js::set_output_device(id));
     }
 
     fn player(&self) -> Rc<dyn Player> {

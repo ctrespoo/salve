@@ -4,6 +4,21 @@ impl Salve {
         if matches!(self.dialog, Some(Dialog::Key(_))) {
             return;
         }
+        let point = w.mouse_position();
+        self.desk.anchor = (
+            point.x.into(),
+            f32::from(point.y) - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. },
+        );
+        if matches!(dialog, Dialog::Search) {
+            if self.dialog.is_some() {
+                self.close(w, cx)
+            }
+            self.toggle_pane(Pane::Search, w, cx);
+            return;
+        }
+        if let Some(image) = self.form.preview.take() {
+            image.remove_asset(cx);
+        }
         if self.dialog.is_none() {
             self.previous = w.focused(cx)
         }
@@ -40,7 +55,23 @@ impl Salve {
                 self.set(Field::Topic, "", w, cx)
             }
             Dialog::Confirm { .. } => self.set(Field::Reason, "", w, cx),
-            Dialog::Search => self.set(Field::History, "", w, cx),
+            Dialog::Image(_) | Dialog::AttachmentPreview => self.desk.zoom = 1.,
+            Dialog::Person(person) => {
+                self.desk.profile = None;
+                self.request(Command::LoadProfile(person.id.clone()), Pending::Profile(person.id.clone()))
+            }
+            Dialog::Report(..) => self.set(Field::Reason, "", w, cx),
+            Dialog::Devices(_) => self.send(Command::RefreshMediaDevices),
+            Dialog::Jump | Dialog::Forward(_) | Dialog::React(_) | Dialog::Emoji => {
+                self.desk.destination = 0;
+                self.desk.tone_open = false;
+                self.desk.emoji_hover = None;
+                self.set(Field::PaletteQuery, "", w, cx);
+                self.fields[&Field::PaletteQuery].update(cx, |i, cx| {
+                    i.set_placeholder(self.t.search, w, cx);
+                    i.focus(w, cx)
+                })
+            }
             Dialog::Picker => {
                 self.picker = SharePicker::Loading;
                 self.send(Command::RefreshShareSources)
@@ -59,6 +90,9 @@ impl Salve {
             self.set(Field::Token, "", w, cx)
         }
         self.requests.clear_dialog();
+        if let Some(image) = self.form.preview.take() {
+            image.remove_asset(cx);
+        }
         let was_key = matches!(self.dialog.take(), Some(Dialog::Key(_)));
         self.form = Form::default();
         if was_key && self.account().is_some() {
@@ -75,6 +109,15 @@ impl Salve {
     }
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Cx) {
         match self.dialog {
+            Some(Dialog::Emoji | Dialog::React(_)) if self.desk.tone_open => {
+                self.desk.tone_open = false;
+                self.focus_palette(w, cx);
+                return;
+            }
+            Some(Dialog::Settings(ref id)) if self.dirty(id, cx) => {
+                self.form.discard = !self.form.discard;
+                return;
+            }
             Some(Dialog::Key(_)) => return,
             Some(Dialog::Register) if matches!(self.session, SessionState::SigningIn) => {
                 self.send(Command::CancelSignIn)
@@ -92,10 +135,40 @@ impl Salve {
         }
         self.close(w, cx);
     }
-    pub(super) fn modal(&self, dialog: &Dialog) -> Div {
+    pub(super) fn modal(&self, dialog: &Dialog, cx: &App) -> Div {
         let t = self.t;
         let p = self.p;
         let (name, body) = match dialog {
+            Dialog::RoleFilter => (
+                t.roles,
+                col()
+                    .child(self.menu("users", t.all, |s, w, cx| {
+                        s.role_filter = None;
+                        s.desk.banned = false;
+                        s.close(w, cx)
+                    }))
+                    .children([Role::Admin, Role::Moderator, Role::Member].into_iter().map(|role| {
+                        self.menu("user", self.role(role), move |s, w, cx| {
+                            s.desk.banned = false;
+                            s.role_filter = Some(role);
+                            s.close(w, cx)
+                        })
+                    }))
+                    .child(self.menu("ban", t.banned, |s, w, cx| {
+                        s.desk.banned = true;
+                        s.role_filter = None;
+                        s.close(w, cx)
+                    })),
+            ),
+            Dialog::Language => (t.language, self.languages()),
+            Dialog::Person(person) => (t.person_profile, self.profile_card(person)),
+            Dialog::Info(m, read) => (if *read { t.readers } else { t.reactions }, self.info_rows(m, *read)),
+            Dialog::Forward(id) => (t.forward, self.switcher(Some(id), cx)),
+            Dialog::Jump => (t.switcher, self.switcher(None, cx)),
+            Dialog::Report(id, event) => (t.report, self.report_form(id, event)),
+            Dialog::Devices(camera) => (t.devices, self.device_menu(*camera)),
+            Dialog::CategoryMenu(id, cat, title) => (title.as_str(), self.category_menu(id, cat, title)),
+            Dialog::Protection(id) => (self.name(id), self.protection(id)),
             Dialog::PasswordHelp => (
                 t.forgot,
                 col()
@@ -161,9 +234,9 @@ impl Salve {
             Dialog::Group => (t.group, self.people_form(None, false)),
             Dialog::Invite(id) => (t.invite_people, self.people_form(Some(id), false)),
             Dialog::Community => (t.community, self.community_form()),
-            Dialog::Channel(id) => (t.new_channel, self.room_form(id, true, false)),
-            Dialog::Category(id) => (t.new_category, self.room_form(id, false, true)),
-            Dialog::Room(id) => (
+            Dialog::Channel(id) => (t.new_channel, self.room_form(id, false)),
+            Dialog::Category(id) => (t.new_category, self.room_form(id, true)),
+            Dialog::SpaceQuick(id) | Dialog::Room(id) => (
                 if self.space(id).is_some_and(|c| matches!(c.membership, Membership::Invited { .. })) {
                     t.space_invite
                 } else {
@@ -171,7 +244,7 @@ impl Salve {
                 },
                 self.room_menu(id),
             ),
-            Dialog::Settings(id) => (self.settings_title(id), self.room_form(id, false, false)),
+            Dialog::Settings(id) => return self.manage(id, cx),
             Dialog::Moderate(id, user) => {
                 let title = t.moderate.replace(
                     "{}",
@@ -209,45 +282,12 @@ impl Salve {
                         )),
                 )
             }
-            Dialog::Search => (
-                t.search,
-                col()
-                    .gap_4()
-                    .child(self.field(Field::History, "search", t.message))
-                    .child(self.footer(t.search, Self::find_message)),
-            ),
-            Dialog::Emoji => (t.emoji, self.emoji(None)),
+            Dialog::Search => unreachable!(),
+            Dialog::Emoji => (t.emoji, self.emoji_picker(None, cx)),
+            Dialog::React(id) => (t.react, self.emoji_picker(Some(id), cx)),
             Dialog::Message(m) => (t.message, self.actions(m)),
-            Dialog::AttachmentPreview => {
-                let body = col()
-                    .gap_3()
-                    .when_some(self.attachment_preview.as_ref(), |d, image| {
-                        d.child(
-                            center()
-                                .h(px(self.height * 0.64))
-                                .w_full()
-                                .flex_none()
-                                .child(self.upload_image(image)),
-                        )
-                    })
-                    .when_some(self.attachment.as_ref(), |d, file| {
-                        d.child(self.hint(file.file_name.to_string()).truncate())
-                    });
-                return self.sheet(t.preview, body, 1000.);
-            }
-            Dialog::Image(v) => {
-                let media = v.clone();
-                let d = col()
-                    .gap_3()
-                    .when(self.media.failed.contains(&v.id), |d| d.child(self.retry_picture(&v.id)))
-                    .when_some(self.picture(&v.id), |d, i| {
-                        d.child(img(i).w_full().h(px(self.height * 0.65)).object_fit(ObjectFit::Contain))
-                    })
-                    .child(self.btn("download", t.save_file, move |s, _, _| {
-                        s.request(Command::LoadMedia(media.id.clone()), Pending::Save(media.clone()))
-                    }));
-                return self.sheet(v.file_name.to_string(), d, 1100.);
-            }
+            Dialog::AttachmentPreview => return self.viewer(None),
+            Dialog::Image(v) => return self.viewer(Some(v)),
             Dialog::Link(link) => {
                 let link = link.clone();
                 (
@@ -317,6 +357,129 @@ impl Salve {
         };
         self.sheet(name.to_owned(), body, 526.)
     }
+    fn viewer(&self, v: Option<&Media>) -> Div {
+        let t = self.t;
+        let name = v
+            .map(|v| v.file_name.as_ref())
+            .or_else(|| self.attachment.as_ref().map(|v| v.file_name.as_ref()))
+            .unwrap_or(t.preview);
+        let source = match v {
+            Some(media) => self.picture(&media.id),
+            None => self.attachment_preview.clone(),
+        };
+        let zoom = self.desk.zoom;
+        let wide = self.width > 700.;
+        let width = (self.width - if wide { 96. } else { 24. }).max(1.);
+        let height =
+            (self.height - if self.platform.kind() == PlatformKind::Windows { 184. } else { 150. }).max(1.);
+        let (iw, ih) = v
+            .and_then(|v| Some((v.width? as f32, v.height? as f32)))
+            .filter(|(x, y)| *x > 0. && *y > 0.)
+            .map_or((width, height), |(x, y)| {
+                let scale = (width / x).min(height / y);
+                (x * scale, y * scale)
+            });
+        let weak = self.weak.clone();
+        let close = move |_: &gpui_kit::ClickEvent, w: &mut Window, cx: &mut App| {
+            let _ = weak.update(cx, |s, cx| {
+                s.close(w, cx);
+                cx.notify()
+            });
+        };
+        col()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .occlude()
+            .bg(rgb(0x090a10))
+            .child(
+                row()
+                    .id("viewer-heading")
+                    .on_click(close.clone())
+                    .h(px(64.))
+                    .flex_none()
+                    .gap_2()
+                    .px_4()
+                    .child(icon("image", 20., WHITE))
+                    .child(bold(name.to_string(), 15., WHITE).flex_1().truncate())
+                    .when_some(v, |d, media| {
+                        let media = media.clone();
+                        d.child(
+                            self.tinted_tool("download", t.save_file, WHITE, move |s, _, _| {
+                                s.request(Command::LoadMedia(media.id.clone()), Pending::Save(media.clone()))
+                            })
+                            .bg(rgb(0x292a33)),
+                        )
+                    })
+                    .child(self.tinted_tool("x", t.close, WHITE, Self::close).bg(rgb(0x292a33))),
+            )
+            .child(
+                center()
+                    .flex_1()
+                    .min_h_0()
+                    .id("viewer-backdrop")
+                    .track_focus(&self.layer)
+                    .tab_group()
+                    .on_click(close.clone())
+                    .when_some(source, |d, image| {
+                        d.child(
+                            div()
+                                .id(format!("viewer-{zoom}"))
+                                .overflow_scroll()
+                                .w(px((iw * zoom).min(width)))
+                                .h(px((ih * zoom).min(height)))
+                                .on_click({
+                                    let weak = self.weak.clone();
+                                    move |e, _, cx| {
+                                        cx.stop_propagation();
+                                        if e.click_count() == 2 {
+                                            let _ = weak.update(cx, |s, cx| {
+                                                s.desk.zoom = if s.desk.zoom == 1. { 2. } else { 1. };
+                                                cx.notify()
+                                            });
+                                        }
+                                    }
+                                })
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(iw * zoom))
+                                        .h(px(ih * zoom))
+                                        .child(self.upload_image(&image)),
+                                ),
+                        )
+                    })
+                    .when_some(v, |d, v| {
+                        if self.media.failed.contains(&v.id) {
+                            d.child(self.retry_picture(&v.id))
+                        } else if !self.media.pictures.contains_key(&v.id) {
+                            d.child(label(t.loading, 14., WHITE))
+                        } else {
+                            d
+                        }
+                    }),
+            )
+            .child(
+                center().id("viewer-footer").on_click(close).flex_none().h(px(74.)).child(
+                    row()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .bg(rgb(0x292a33))
+                        .rounded(px(24.))
+                        .child(self.tinted_tool("minus", t.smaller, WHITE, |s, _, _| {
+                            s.desk.zoom = (s.desk.zoom - 0.5).max(1.)
+                        }))
+                        .child(
+                            self.interactive("reset-zoom", t.reset_zoom, |s, _, _| s.desk.zoom = 1.)
+                                .child(bold(format!("{}%", zoom * 100.), 14., WHITE)),
+                        )
+                        .child(self.tinted_tool("plus", t.larger, WHITE, |s, _, _| {
+                            s.desk.zoom = (s.desk.zoom + 0.5).min(5.)
+                        })),
+                ),
+            )
+    }
     pub(super) fn footer(&self, text: &'static str, action: impl Click) -> Div {
         row()
             .flex_wrap()
@@ -327,12 +490,36 @@ impl Salve {
     }
     fn sheet(&self, name: impl Into<SharedString>, body: Div, width: f32) -> Div {
         let p = self.p;
+        let name = name.into();
+        match &self.dialog {
+            Some(Dialog::Message(_)) => return self.popup("".into(), body, 284., 512.),
+            Some(Dialog::Forward(_)) => return self.popup(name, body, 412., 544.),
+            Some(Dialog::Person(_)) => return self.popup("".into(), body, 350., 570.),
+            Some(Dialog::SpaceQuick(id) | Dialog::Room(id))
+                if !self.space(id).is_some_and(|c| matches!(c.membership, Membership::Invited { .. })) =>
+            {
+                return self.popup(name, body, 302., 496.);
+            }
+            Some(Dialog::RoleFilter) => return self.popup(name, body, 265., 262.),
+            Some(Dialog::Provider) => return self.popup(name, body, 386., 464.),
+            Some(Dialog::Language | Dialog::CategoryMenu(..)) => return self.popup(name, body, 242., 184.),
+            Some(Dialog::Emoji | Dialog::React(_)) => return self.popup("".into(), body, 382., 448.),
+            Some(
+                Dialog::Info(..)
+                | Dialog::Moderate(..)
+                | Dialog::Protection(_)
+                | Dialog::Volume(..)
+                | Dialog::Devices(_)
+                | Dialog::CallOptions,
+            ) => return self.popup(name, body, 354., 462.),
+            _ => {}
+        }
         let panel = col()
             .id("modal")
             .track_focus(&self.layer)
             .tab_group()
             .w(px(width.min(self.width - 24.)))
-            .max_h(px(self.height - 32.))
+            .max_h(px(self.height - 62.))
             .bg(rgb(p.bg))
             .border_1()
             .border_color(rgb(p.line))

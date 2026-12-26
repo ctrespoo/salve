@@ -294,7 +294,10 @@ export class Bridge {
     const own = this.publishing?.room.localParticipant.identity;
     // Guardar uma chave própria de outro índice não pode mudar o envio.
     if (identity === own && index !== this.senderIndex) return;
-    this.#importKey(identity, index, key);
+    this.#importKey(identity, index, key).then(() => {
+      // O livekit-client não avisa quando volta a decifrar; uma chave ainda errada volta a dar erro.
+      if (identity !== own) this.emit({ type: 'keyRecovered', participant: identity });
+    });
   }
 
   #importKey(identity, index, key) {

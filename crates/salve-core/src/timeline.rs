@@ -3,8 +3,8 @@
 use crate::{
     actor::Ctx,
     error::{self, Result},
-    manage::parse_room,
-    rooms,
+    manage::{parse_event, parse_room},
+    mentions, rooms,
     session::Session,
 };
 use futures_channel::mpsc::{self, UnboundedSender};
@@ -12,10 +12,10 @@ use futures_util::{FutureExt, StreamExt, future::AbortHandle, lock::Mutex, pin_m
 use matrix_sdk::{
     Room as SdkRoom,
     ruma::{
-        OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
+        EventId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
         api::client::receipt::create_receipt::v3::ReceiptType,
         events::{
-            StateEventContentChange,
+            RedactContent, RedactedStateEventContent, StateEventContentChange, StaticStateEventContent,
             room::{MediaSource, message::MessageType},
         },
     },
@@ -23,15 +23,15 @@ use matrix_sdk::{
 };
 use matrix_sdk_ui::timeline::{
     AnyOtherStateEventContentChange, EmbeddedEvent, EventSendState, EventTimelineItem, MembershipChange,
-    MsgLikeKind, Profile, RoomExt, Timeline, TimelineDetails, TimelineItem as SdkItem, TimelineItemContent,
-    TimelineItemKind, VirtualTimelineItem,
+    MsgLikeKind, Profile, RoomExt, Timeline, TimelineDetails, TimelineEventFocusThreadMode, TimelineFocus,
+    TimelineItem as SdkItem, TimelineItemContent, TimelineItemKind, VirtualTimelineItem,
 };
 use salve_api::{
     Body, Delivery, Event, Failure, FailureKind, History, Media, Message, MessageId, Notice, Outcome, Person,
     PreviewContent, Reaction, Reply, RoomId, TimelineItem, UserId as PersonId,
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
     sync::Arc,
@@ -41,10 +41,15 @@ use tokio::sync::broadcast::error::RecvError;
 
 const PAGE: u16 = 30;
 const COALESCE: Duration = Duration::from_millis(50);
+/// Mensagens carregadas em volta da que recebe o foco.
+const CONTEXT: u16 = 40;
 
 pub(crate) struct Open {
     timeline: Rc<Timeline>,
+    /// Mensagem em foco quando a linha do tempo está em um ponto antigo.
+    focus: Option<OwnedEventId>,
     history: RefCell<History>,
+    newer: RefCell<History>,
     refresh: UnboundedSender<()>,
     task: RefCell<Option<AbortHandle>>,
 }
@@ -62,6 +67,7 @@ pub(crate) struct Timelines {
     open: RefCell<HashMap<OwnedRoomId, Rc<Open>>>,
     /// Quem pede uma sala que está abrindo espera a abertura terminar.
     opening: Mutex<()>,
+    built: Cell<u32>,
 }
 
 impl Timelines {
@@ -102,17 +108,70 @@ fn abort(open: &Open) {
 impl Session {
     /// Linha do tempo aberta pela interface.
     pub(crate) async fn open(&self, id: &RoomId) -> Result<Rc<Timeline>> {
-        let id = parse_room(id)?;
+        Ok(Rc::clone(&self.opened(&parse_room(id)?).await?.timeline))
+    }
+
+    async fn opened(&self, id: &matrix_sdk::ruma::RoomId) -> Result<Rc<Open>> {
         let _guard = self.timelines.opening.lock().await;
-        let open = self.timelines.get(&id);
-        open.map(|open| Rc::clone(&open.timeline))
-            .ok_or_else(|| error::not_found(format!("a conversa {id} não está aberta")))
+        self.timelines.get(id).ok_or_else(|| error::not_found(format!("a conversa {id} não está aberta")))
     }
 
     async fn subscribe_open_rooms(&self) {
         let rooms = self.timelines.rooms();
         let rooms: Vec<&matrix_sdk::ruma::RoomId> = rooms.iter().map(AsRef::as_ref).collect();
         self.sync.room_list_service().reset_and_add_room_subscriptions(&rooms).await;
+    }
+
+    async fn build_timeline(&self, room: &SdkRoom, focus: Option<&EventId>) -> Result<Timeline> {
+        // Sem o prefixo, os `MessageId` de uma linha do tempo nova repetiriam os da anterior.
+        let number = self.timelines.built.get().wrapping_add(1);
+        self.timelines.built.set(number);
+        let mut builder = room.timeline_builder().with_internal_id_prefix(format!("{number}-"));
+        if let Some(target) = focus {
+            builder = builder.with_focus(TimelineFocus::Event {
+                target: target.to_owned(),
+                num_context_events: CONTEXT,
+                thread_mode: TimelineEventFocusThreadMode::Automatic { hide_threaded_events: false },
+            });
+        }
+        builder.build().await.map_err(error::unexpected)
+    }
+
+    /// Põe a linha do tempo no lugar da anterior e passa a publicá-la.
+    fn install(
+        self: &Rc<Self>,
+        ctx: &Ctx,
+        room: SdkRoom,
+        timeline: Timeline,
+        focus: Option<OwnedEventId>,
+    ) -> Result<Rc<Open>> {
+        if self.closed.get() {
+            return Err(Failure::new(FailureKind::Cancelled, "a conta saiu"));
+        }
+        let (refresh, refreshes) = mpsc::unbounded();
+        let open = Rc::new(Open {
+            timeline: Rc::new(timeline),
+            focus,
+            history: RefCell::new(History::Idle),
+            newer: RefCell::new(History::Idle),
+            refresh,
+            task: RefCell::new(None),
+        });
+        let previous = self.timelines.open.borrow_mut().insert(room.room_id().to_owned(), Rc::clone(&open));
+        if let Some(previous) = previous {
+            abort(&previous);
+        }
+        let task = ctx.spawn(publish(Rc::clone(self), room, Rc::clone(&open), refreshes));
+        open.task.replace(Some(task));
+        Ok(open)
+    }
+
+    /// O banco local costuma ter pouco: completa uma primeira página.
+    async fn first_page(self: &Rc<Self>, ctx: &Ctx, open: Rc<Open>) {
+        if open.timeline.items().await.iter().filter(|item| item.as_event().is_some()).count() < 20 {
+            let session = Rc::clone(self);
+            self.spawn(ctx, async move { session.paginate(&open).await });
+        }
     }
 
     pub(crate) async fn open_timeline(self: &Rc<Self>, ctx: &Ctx, id: &RoomId) -> Result<Outcome> {
@@ -123,27 +182,11 @@ impl Session {
             return Ok(Outcome::Done);
         }
         let room = self.room(id)?;
-        let timeline = Rc::new(room.timeline().await.map_err(error::unexpected)?);
-        if self.closed.get() {
-            return Err(Failure::new(FailureKind::Cancelled, "a conta saiu"));
-        }
-        let (refresh, refreshes) = mpsc::unbounded();
-        let open = Rc::new(Open {
-            timeline,
-            history: RefCell::new(History::Idle),
-            refresh,
-            task: RefCell::new(None),
-        });
-        self.timelines.open.borrow_mut().insert(room_id, Rc::clone(&open));
-        let task = ctx.spawn(publish(Rc::clone(self), room, Rc::clone(&open), refreshes));
-        open.task.replace(Some(task));
+        let timeline = self.build_timeline(&room, None).await?;
+        let open = self.install(ctx, room, timeline, None)?;
         drop(guard);
         self.subscribe_open_rooms().await;
-        // O banco local costuma ter pouco: completa uma primeira página.
-        if open.timeline.items().await.iter().filter(|item| item.as_event().is_some()).count() < 20 {
-            let session = Rc::clone(self);
-            self.spawn(ctx, async move { session.paginate(&open).await });
-        }
+        self.first_page(ctx, open).await;
         Ok(Outcome::Done)
     }
 
@@ -155,6 +198,72 @@ impl Session {
         Ok(Outcome::Done)
     }
 
+    pub(crate) async fn focus_message(
+        self: &Rc<Self>,
+        ctx: &Ctx,
+        id: &RoomId,
+        event: &salve_api::EventId,
+    ) -> Result<Outcome> {
+        let target = parse_event(event)?;
+        let room = self.room(id)?;
+        let _guard = self.timelines.opening.lock().await;
+        let open = self.timelines.get(room.room_id());
+        let open = open.ok_or_else(|| error::not_found("a conversa não está aberta"))?;
+        // Já carregada: a interface só precisa rolar até ela.
+        if open.timeline.item_by_event_id(&target).await.is_some() {
+            return Ok(Outcome::Done);
+        }
+        // Falha aqui quando a mensagem não existe ou não é visível.
+        let timeline = self.build_timeline(&room, Some(&target)).await?;
+        if timeline.item_by_event_id(&target).await.is_none() {
+            return Err(error::not_found("a mensagem não está nesta conversa"));
+        }
+        self.install(ctx, room, timeline, Some(target))?;
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn focus_latest(self: &Rc<Self>, ctx: &Ctx, id: &RoomId) -> Result<Outcome> {
+        self.go_latest(ctx, id, None, None).await?;
+        Ok(Outcome::Done)
+    }
+
+    /// Antes de um envio: o que se escreve aparece nas mensagens mais recentes.
+    pub(crate) async fn show_latest(self: &Rc<Self>, ctx: &Ctx, id: &RoomId) -> Result<()> {
+        self.go_latest(ctx, id, None, None).await
+    }
+
+    /// Troca a linha do tempo em foco pela ao vivo; com `anchor`, carrega até chegar nele. Com
+    /// `only`, desiste se a pessoa já foi para outro ponto.
+    async fn go_latest(
+        self: &Rc<Self>,
+        ctx: &Ctx,
+        id: &RoomId,
+        only: Option<&Rc<Open>>,
+        anchor: Option<&EventId>,
+    ) -> Result<()> {
+        let room_id = parse_room(id)?;
+        let guard = self.timelines.opening.lock().await;
+        let wanted = |open: &Rc<Open>| open.focus.is_some() && only.is_none_or(|only| Rc::ptr_eq(only, open));
+        if !self.timelines.get(&room_id).is_some_and(|open| wanted(&open)) {
+            return Ok(());
+        }
+        let room = self.room(id)?;
+        let timeline = self.build_timeline(&room, None).await?;
+        if let Some(anchor) = anchor {
+            for _ in 0..10 {
+                if timeline.item_by_event_id(anchor).await.is_some()
+                    || timeline.paginate_backwards(50).await.unwrap_or(true)
+                {
+                    break;
+                }
+            }
+        }
+        let open = self.install(ctx, room, timeline, None)?;
+        drop(guard);
+        self.first_page(ctx, open).await;
+        Ok(())
+    }
+
     async fn paginate(&self, open: &Open) {
         if matches!(*open.history.borrow(), History::Loading | History::Complete) {
             return;
@@ -164,22 +273,19 @@ impl Session {
         let history = match open.timeline.paginate_backwards(PAGE).await {
             Ok(true) => History::Complete,
             Ok(false) => History::Idle,
-            Err(failure) => {
-                let kind = if self.online.get() { FailureKind::Unexpected } else { FailureKind::Offline };
-                History::Failed(Failure::new(kind, failure.to_string()))
-            }
+            Err(failure) => History::Failed(self.pagination_failure(&failure)),
         };
         open.history.replace(history);
         let _ = open.refresh.unbounded_send(());
     }
 
+    fn pagination_failure(&self, error: &matrix_sdk_ui::timeline::Error) -> Failure {
+        let kind = if self.online.get() { FailureKind::Unexpected } else { FailureKind::Offline };
+        Failure::new(kind, error.to_string())
+    }
+
     pub(crate) async fn load_older(&self, id: &RoomId) -> Result<Outcome> {
-        let room = parse_room(id)?;
-        let open = {
-            let _guard = self.timelines.opening.lock().await;
-            self.timelines.get(&room)
-        };
-        let open = open.ok_or_else(|| error::not_found("a conversa não está aberta"))?;
+        let open = self.opened(&parse_room(id)?).await?;
         self.paginate(&open).await;
         match &*open.history.borrow() {
             History::Failed(failure) => Err(failure.clone()),
@@ -187,13 +293,61 @@ impl Session {
         }
     }
 
+    pub(crate) async fn load_newer(self: &Rc<Self>, ctx: &Ctx, id: &RoomId) -> Result<Outcome> {
+        let open = self.opened(&parse_room(id)?).await?;
+        if open.focus.is_none() || *open.newer.borrow() == History::Loading {
+            return Ok(Outcome::Done);
+        }
+        open.newer.replace(History::Loading);
+        let _ = open.refresh.unbounded_send(());
+        // A última já vista: a linha do tempo ao vivo precisa chegar até ela, sem deixar buraco.
+        let items = open.timeline.items().await;
+        let seen = items.iter().rev().find_map(|item| item.as_event()?.event_id().map(ToOwned::to_owned));
+        match open.timeline.paginate_forwards(PAGE).await {
+            Ok(false) => {
+                open.newer.replace(History::Idle);
+            }
+            // Alcançou o presente: a linha do tempo em foco não recebe mensagens novas.
+            Ok(true) => {
+                open.newer.replace(History::Idle);
+                self.go_latest(ctx, id, Some(&open), seen.as_deref()).await?;
+            }
+            Err(error) => {
+                let failure = self.pagination_failure(&error);
+                open.newer.replace(History::Failed(failure.clone()));
+                let _ = open.refresh.unbounded_send(());
+                return Err(failure);
+            }
+        }
+        let _ = open.refresh.unbounded_send(());
+        Ok(Outcome::Done)
+    }
+
+    /// Recarrega o que o SDK esvaziou ao mudar a lista de ignorados.
+    pub(crate) async fn reload_timelines(&self) {
+        sleep(Duration::from_millis(500)).await;
+        let open: Vec<Rc<Open>> = self.timelines.open.borrow().values().cloned().collect();
+        for open in open {
+            if open.focus.is_none() {
+                open.history.replace(History::Idle);
+                self.paginate(&open).await;
+            }
+        }
+    }
+
     pub(crate) async fn mark_read(&self, id: &RoomId) -> Result<Outcome> {
-        let timeline = match self.open(id).await {
-            Ok(timeline) => timeline,
-            Err(_) => Rc::new(self.room(id)?.timeline().await.map_err(error::unexpected)?),
+        let room = self.room(id)?;
+        let open = self.opened(room.room_id()).await.ok().filter(|open| open.focus.is_none());
+        let timeline = match open {
+            Some(open) => Rc::clone(&open.timeline),
+            None => Rc::new(self.build_timeline(&room, None).await?),
         };
-        timeline.mark_as_read(ReceiptType::Read).await.map_err(error::sdk)?;
-        let _ = self.rooms_dirty.unbounded_send(Some(parse_room(id)?));
+        // A confirmação de leitura zera os contadores; `m.fully_read` move o divisor de novas.
+        for receipt in [ReceiptType::Read, ReceiptType::FullyRead] {
+            timeline.mark_as_read(receipt).await.map_err(error::sdk)?;
+        }
+        room.set_unread_flag(false).await.map_err(error::sdk)?;
+        let _ = self.rooms_dirty.unbounded_send(Some(room.room_id().to_owned()));
         Ok(Outcome::Done)
     }
 
@@ -209,6 +363,7 @@ struct Cached {
     online: bool,
     readers: u32,
     can_redact: bool,
+    pinned: bool,
     item: TimelineItem,
 }
 
@@ -226,32 +381,46 @@ async fn publish(
     let mut cache = HashMap::<String, Cached>::new();
     let mut fetched = HashSet::new();
     let mut published: Option<salve_api::Timeline> = None;
-    loop {
-        let (snapshot, missing) = snapshot(&session, &room, &open, &typing_users, &mut cache).await;
-        if published.as_ref() != Some(&snapshot) {
-            published = Some(snapshot.clone());
-            session.emit(Event::Timeline(Arc::new(snapshot)));
-        }
-        for event in missing {
-            if fetched.insert(event.clone())
-                && let Err(error) = open.timeline.fetch_details_for_event(&event).await
-            {
-                log::debug!("mensagem respondida indisponível: {error}");
+    // Nomes de quem reagiu e leu; os remetentes vêm do próprio SDK. Precisa andar junto do laço: parado
+    // entre um retrato e outro, seguraria a trava que o próprio retrato espera.
+    let named = Cell::new(false);
+    let members = async {
+        open.timeline.fetch_members().await;
+        named.set(true);
+        let _ = open.refresh.unbounded_send(());
+    };
+    let publishing = async {
+        loop {
+            if named.replace(false) {
+                cache.clear();
             }
+            let (snapshot, missing) = snapshot(&session, &room, &open, &typing_users, &mut cache).await;
+            if published.as_ref() != Some(&snapshot) {
+                published = Some(snapshot.clone());
+                session.emit(Event::Timeline(Arc::new(snapshot)));
+            }
+            for event in missing {
+                if fetched.insert(event.clone())
+                    && let Err(error) = open.timeline.fetch_details_for_event(&event).await
+                {
+                    log::debug!("mensagem respondida indisponível: {error}");
+                }
+            }
+            select! {
+                change = changes.next() => if change.is_none() { return },
+                _ = refreshes.next() => {}
+                users = typing.recv().fuse() => match users {
+                    Ok(users) => typing_users = users,
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => return,
+                },
+            }
+            sleep(COALESCE).await;
+            while let Some(Some(_)) = changes.next().now_or_never() {}
+            while let Some(Some(())) = refreshes.next().now_or_never() {}
         }
-        select! {
-            change = changes.next() => if change.is_none() { return },
-            _ = refreshes.next() => {}
-            users = typing.recv().fuse() => match users {
-                Ok(users) => typing_users = users,
-                Err(RecvError::Lagged(_)) => {}
-                Err(RecvError::Closed) => return,
-            },
-        }
-        sleep(COALESCE).await;
-        while let Some(Some(_)) = changes.next().now_or_never() {}
-        while let Some(Some(())) = refreshes.next().now_or_never() {}
-    }
+    };
+    futures_util::future::join(members, publishing).await;
 }
 
 /// Retrato completo e as respostas cujo original ainda precisa ser buscado.
@@ -269,6 +438,7 @@ async fn snapshot(
         None => false,
     };
     let online = session.online.get();
+    let pinned = room.pinned_event_ids().unwrap_or_default();
 
     // Quem leu uma mensagem mais nova também leu as anteriores.
     let mut readers = vec![0_u32; items.len()];
@@ -295,6 +465,13 @@ async fn snapshot(
     let mut reached_start = false;
     for (index, item) in items.iter().enumerate() {
         let key = item.unique_id().0.clone();
+        if item.as_event().is_some_and(|event| session.is_ignored(event.sender())) {
+            continue;
+        }
+        let is_pinned = item
+            .as_event()
+            .and_then(EventTimelineItem::event_id)
+            .is_some_and(|id| pinned.iter().any(|pinned| pinned == id));
         if let Some(event) = item.as_event()
             && let Some(event_id) = event.event_id()
             && let Some(reply) = event.content().in_reply_to()
@@ -310,12 +487,13 @@ async fn snapshot(
                 && cached.online == online
                 && cached.readers == readers[index]
                 && cached.can_redact == can_redact
+                && cached.pinned == is_pinned
         });
         let cached = match cached {
             Some(cached) => cached,
             None => {
                 let context = Context { session, room, ids: &ids, online, can_redact };
-                let Some(translation) = context.item(item, &key, readers[index]).await else {
+                let Some(translation) = context.item(item, &key, readers[index], is_pinned).await else {
                     continue;
                 };
                 Cached {
@@ -323,6 +501,7 @@ async fn snapshot(
                     online,
                     readers: readers[index],
                     can_redact,
+                    pinned: is_pinned,
                     item: translation,
                 }
             }
@@ -342,6 +521,8 @@ async fn snapshot(
         room: RoomId::new(room.room_id().as_str()),
         items: translated.into(),
         history,
+        focus: open.focus.as_ref().map(|event| salve_api::EventId::new(event.as_str())),
+        newer: if open.focus.is_some() { open.newer.borrow().clone() } else { History::Complete },
         typing: writing.into(),
     };
     (timeline, missing)
@@ -368,7 +549,7 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    async fn item(&self, item: &SdkItem, key: &str, readers: u32) -> Option<TimelineItem> {
+    async fn item(&self, item: &SdkItem, key: &str, readers: u32, pinned: bool) -> Option<TimelineItem> {
         let event = match item.kind() {
             TimelineItemKind::Event(event) => event,
             TimelineItemKind::Virtual(VirtualTimelineItem::DateDivider(day)) => {
@@ -383,7 +564,8 @@ impl Context<'_> {
         let timestamp_ms = i64::from(event.timestamp().0);
         let notice = match event.content() {
             TimelineItemContent::MsgLike(_) | TimelineItemContent::FailedToParseMessageLike { .. } => {
-                let message = self.message(event, key, sender, readers).await;
+                let mut message = self.message(event, key, sender, readers).await;
+                message.pinned = pinned;
                 return Some(TimelineItem::Message(Arc::new(message)));
             }
             TimelineItemContent::MembershipChange(change) => {
@@ -392,6 +574,8 @@ impl Context<'_> {
                     MembershipChange::Joined | MembershipChange::InvitationAccepted => Notice::Joined,
                     MembershipChange::Left => Notice::Left,
                     MembershipChange::Invited => Notice::Invited(target().await),
+                    MembershipChange::InvitationRejected => Notice::InviteDeclined,
+                    MembershipChange::Unbanned => Notice::Unbanned(target().await),
                     MembershipChange::Kicked | MembershipChange::InvitationRevoked => {
                         Notice::Removed(target().await)
                     }
@@ -401,26 +585,28 @@ impl Context<'_> {
                     _ => return None,
                 }
             }
-            TimelineItemContent::ProfileChange(_) => Notice::ProfileChanged,
-            TimelineItemContent::OtherState(state) => match state.content() {
-                AnyOtherStateEventContentChange::RoomCreate(_) => Notice::Created,
-                AnyOtherStateEventContentChange::RoomEncryption(_) => Notice::EncryptionEnabled,
-                AnyOtherStateEventContentChange::RoomName(StateEventContentChange::Original {
-                    content,
-                    ..
-                }) => Notice::RoomRenamed(content.name.as_str().into()),
-                AnyOtherStateEventContentChange::RoomTopic(StateEventContentChange::Original {
-                    content,
-                    ..
-                }) => Notice::TopicChanged(content.topic.as_str().into()),
-                _ => return None,
+            TimelineItemContent::ProfileChange(change) => match change.displayname_change() {
+                Some(name) => Notice::NameChanged {
+                    old: name.old.as_deref().map(Into::into),
+                    new: name.new.as_deref().map(Into::into),
+                },
+                None => Notice::AvatarChanged,
             },
+            TimelineItemContent::OtherState(state) => state_notice(state.content())?,
             TimelineItemContent::CallInvite | TimelineItemContent::RtcNotification { .. } => {
                 Notice::CallStarted
             }
             TimelineItemContent::FailedToParseState { .. } => return None,
         };
         Some(TimelineItem::Notice { id: MessageId::new(key), who: sender, timestamp_ms, notice })
+    }
+
+    async fn people<'b>(&self, users: impl Iterator<Item = &'b OwnedUserId>) -> Arc<[Person]> {
+        let mut people = Vec::new();
+        for user in users {
+            people.push(rooms::person(self.session, self.room, user).await);
+        }
+        people.into()
     }
 
     fn sender(&self, user: &UserId, profile: &TimelineDetails<Profile>) -> Person {
@@ -441,9 +627,21 @@ impl Context<'_> {
     async fn message(&self, event: &EventTimelineItem, key: &str, sender: Person, readers: u32) -> Message {
         let content = event.content();
         let me = self.session.client.user_id();
+        let mut cited = mentions::Cited::default();
         let (body, edited) = match content {
             TimelineItemContent::MsgLike(like) => match &like.kind {
-                MsgLikeKind::Message(message) => (self.body(message.msgtype()), message.is_edited()),
+                MsgLikeKind::Message(message) => {
+                    let mut body = self.body(message.msgtype());
+                    let mut text = match &body {
+                        Body::Text(text) => text.to_string(),
+                        _ => String::new(),
+                    };
+                    cited = mentions::read(&mut text, message.msgtype(), message.mentions(), me);
+                    if matches!(body, Body::Text(_)) {
+                        body = Body::Text(text.into());
+                    }
+                    (body, message.is_edited())
+                }
                 MsgLikeKind::Redacted => (Body::Deleted, false),
                 MsgLikeKind::UnableToDecrypt(_) => (Body::Undecryptable, false),
                 MsgLikeKind::Sticker(sticker) => {
@@ -497,26 +695,40 @@ impl Context<'_> {
             Some(reply) => Some(self.reply(reply.event_id, &reply.event).await),
             None => None,
         };
-        let reactions = Some(event.reactions()).map(|reactions| {
-            reactions
-                .iter()
-                .map(|(key, by)| Reaction {
-                    key: key.as_str().into(),
-                    count: u32::try_from(by.len()).unwrap_or(u32::MAX),
-                    mine: me.is_some_and(|me| by.contains_key(me)),
-                })
-                .collect()
-        });
+        let mut reactions = Vec::new();
+        for (key, by) in event.reactions().iter() {
+            reactions.push(Reaction {
+                key: key.as_str().into(),
+                people: self.people(by.keys()).await,
+                mine: me.is_some_and(|me| by.contains_key(me)),
+            });
+        }
+        let mut mentioned = Vec::with_capacity(cited.people.len());
+        for (user, name) in &cited.people {
+            let person = rooms::person(self.session, self.room, user).await;
+            mentioned.push(mentions::named(person, name.as_deref()));
+        }
+        // A confirmação fica na última mensagem que a pessoa leu; a de quem enviou não conta.
+        let read_by = self
+            .people(event.read_receipts().keys().filter(|user| {
+                Some(user.as_ref()) != me && *user != event.sender() && !self.session.is_ignored(user)
+            }))
+            .await;
         let deleted = matches!(body, Body::Deleted);
         Message {
             id: MessageId::new(key),
+            event: event.event_id().map(|id| salve_api::EventId::new(id.as_str())),
             sender,
             mine: event.is_own(),
             timestamp_ms: i64::from(event.timestamp().0),
             body,
             reply_to,
-            reactions: reactions.unwrap_or_else(|| [].into()),
+            reactions: reactions.into(),
             edited,
+            pinned: false,
+            mentions: mentioned.into(),
+            mentions_me: cited.me,
+            read_by,
             delivery,
             can_edit: event.is_editable() && !deleted,
             can_delete: !deleted && (event.is_own() || self.can_redact),
@@ -531,6 +743,7 @@ impl Context<'_> {
         };
         Reply {
             id: MessageId::new(id),
+            event: salve_api::EventId::new(event_id.as_str()),
             sender: original.map(|original| self.sender(&original.sender, &original.sender_profile)),
             preview: original.and_then(|original| preview_content(&original.content)),
         }
@@ -631,6 +844,38 @@ impl Context<'_> {
     }
 }
 
+/// Aviso de uma mudança de estado, se ela interessa a quem lê.
+fn state_notice(change: &AnyOtherStateEventContentChange) -> Option<Notice> {
+    use AnyOtherStateEventContentChange as State;
+    // Permissões, acesso e histórico também são gravados na criação da sala: só a mudança avisa.
+    fn changed<C>(change: &StateEventContentChange<C>) -> Option<Notice>
+    where
+        C: StaticStateEventContent + RedactContent,
+        C::Redacted: RedactedStateEventContent,
+    {
+        matches!(change, StateEventContentChange::Original { prev_content: Some(_), .. })
+            .then_some(Notice::SettingsChanged)
+    }
+    Some(match change {
+        State::RoomCreate(_) => Notice::Created,
+        State::RoomEncryption(_) => Notice::EncryptionEnabled,
+        State::RoomName(StateEventContentChange::Original { content, prev_content }) => Notice::RoomRenamed {
+            old: prev_content.as_ref().and_then(|previous| previous.name.as_deref()).map(Into::into),
+            new: content.name.as_str().into(),
+        },
+        State::RoomTopic(StateEventContentChange::Original { content, .. }) => {
+            Notice::TopicChanged(content.topic.as_str().into())
+        }
+        State::RoomAvatar(_) => Notice::RoomAvatarChanged,
+        State::RoomPinnedEvents(_) => Notice::PinsChanged,
+        State::RoomPowerLevels(change) => changed(change)?,
+        State::RoomJoinRules(change) => changed(change)?,
+        State::RoomHistoryVisibility(change) => changed(change)?,
+        State::RoomCanonicalAlias(_) => Notice::SettingsChanged,
+        _ => return None,
+    })
+}
+
 /// A escala do MSC3246 vai de 0 a 1024; o contrato, de 0 a 255.
 fn waveform_byte(amplitude: u64) -> u8 {
     u8::try_from(amplitude.min(1024) * 255 / 1024).unwrap_or(u8::MAX)
@@ -689,6 +934,7 @@ mod tests {
     fn message(mine: bool) -> TimelineItem {
         TimelineItem::Message(Arc::new(Message {
             id: MessageId::new("m"),
+            event: None,
             sender: Person { id: PersonId::new("@ana:x"), name: "Ana".into(), avatar: None },
             mine,
             timestamp_ms: 0,
@@ -696,6 +942,10 @@ mod tests {
             reply_to: None,
             reactions: Arc::default(),
             edited: false,
+            pinned: false,
+            mentions: Arc::default(),
+            mentions_me: false,
+            read_by: Arc::default(),
             delivery: Delivery::Sent,
             can_edit: false,
             can_delete: false,

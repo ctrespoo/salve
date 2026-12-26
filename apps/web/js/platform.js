@@ -83,10 +83,39 @@ export function save_file(name, bytes) {
 
 let context;
 const sounds = new Map();
+// Saída escolhida; vazio é a padrão do sistema.
+let sink = '';
+let rate = 1;
+
+function use_sink(target) {
+  // Sem suporte no navegador, tudo segue na saída padrão.
+  target?.setSinkId?.(sink).catch((error) => console.warn('a saída de áudio não mudou', error));
+}
+
+export function set_output_device(id) {
+  sink = id;
+  use_sink(context);
+  use_sink(voice?.audio);
+  use_sink(video?.player);
+}
+
+function use_rate(media) {
+  if (!media) return;
+  // `preservesPitch` é o padrão: muda só a velocidade.
+  media.defaultPlaybackRate = rate;
+  media.playbackRate = rate;
+}
+
+export function set_speed(speed) {
+  rate = speed;
+  use_rate(voice?.audio);
+  use_rate(video?.player);
+}
 
 function audioContext() {
   if (!context) {
     context = new AudioContext({ latencyHint: 'interactive' });
+    if (sink) use_sink(context);
     // O navegador só libera o áudio depois de um gesto.
     const resume = () => { if (context.state === 'suspended') context.resume(); };
     addEventListener('pointerdown', resume, true);
@@ -124,6 +153,7 @@ export function play_sound(id, loop) {
   sound.loop = loop;
   // Um toque único que chega antes da liberação do áudio é descartado, para não soar atrasado.
   if (sound.buffer && (loop || audioContext().state === 'running')) start(sound);
+  else if (!loop) console.warn('som descartado: o áudio do navegador ainda não está liberado');
 }
 
 export function stop_sound(id) {
@@ -155,6 +185,8 @@ export function play_audio(id, mime, bytes, fromMs) {
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   const audio = new Audio(url);
   voice = { id, audio, url };
+  use_sink(audio);
+  use_rate(audio);
   if (fromMs > 0) {
     audio.addEventListener('loadedmetadata', () => { audio.currentTime = fromMs / 1000; }, { once: true });
   }
@@ -206,7 +238,9 @@ export function open_video(mime, bytes, closeLabel) {
   addEventListener('keydown', onKey, true);
   element.addEventListener('close', close_video);
   document.body.appendChild(element);
-  video = { element, url, onKey };
+  video = { element, player, url, onKey };
+  use_sink(player);
+  use_rate(player);
   element.showModal();
 }
 
@@ -228,8 +262,10 @@ export async function start_recording() {
     const input = ctx.createMediaStreamSource(stream);
     input.connect(analyser);
     const samples = new Float32Array(analyser.fftSize);
-    const session = { recorder, stream, input, chunks: [], peaks: [], level: 0, started: performance.now() };
+    // `elapsed` soma os trechos já gravados; `since` marca o atual, e é nulo em pausa.
+    const session = { recorder, stream, input, chunks: [], peaks: [], level: 0, elapsed: 0, since: performance.now() };
     session.timer = setInterval(() => {
+      if (session.since === null) return;
       analyser.getFloatTimeDomainData(samples);
       session.level = samples.reduce((peak, sample) => Math.max(peak, Math.abs(sample)), 0);
       session.peaks.push(Math.min(session.level, 1));
@@ -248,7 +284,36 @@ export function recording_level(session) {
 }
 
 export function recording_elapsed_ms(session) {
-  return performance.now() - session.started;
+  return session.elapsed + (session.since === null ? 0 : performance.now() - session.since);
+}
+
+export function recording_paused(session) {
+  return session.since === null;
+}
+
+export function pause_recording(session) {
+  if (session.recorder.state !== 'recording') return;
+  session.recorder.pause();
+  session.elapsed = recording_elapsed_ms(session);
+  session.since = null;
+  session.level = 0;
+}
+
+export function resume_recording(session) {
+  if (session.recorder.state !== 'paused') return;
+  session.recorder.resume();
+  session.since = performance.now();
+}
+
+export async function preview_recording(session) {
+  const duration = recording_elapsed_ms(session);
+  if (session.recorder.state !== 'inactive') {
+    // O que já foi gravado chega em um `dataavailable`, sem encerrar a gravação.
+    const flushed = new Promise((resolve) => session.recorder.addEventListener('dataavailable', resolve, { once: true }));
+    session.recorder.requestData();
+    await flushed;
+  }
+  return recorded(session, duration);
 }
 
 function release(session) {
@@ -271,6 +336,10 @@ export async function finish_recording(session) {
     await stopped;
   }
   release(session);
+  return recorded(session, duration);
+}
+
+async function recorded(session, duration) {
   const blob = new Blob(session.chunks, { type: session.recorder.mimeType });
   const bars = Math.min(100, session.peaks.length);
   const waveform = new Uint8Array(bars);

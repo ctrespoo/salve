@@ -296,7 +296,12 @@ impl Salve {
     }
     pub(super) fn choice(&self, text: impl Into<SharedString>, active: bool, action: impl Click) -> Button {
         let p = self.p;
-        self.btn("", text, action)
+        let text = text.into();
+        self.interactive(format!("choice-{text}"), text.clone(), action)
+            .hover(move |d| d.bg(rgb(if active { p.tint } else { p.hover })))
+            .justify_center()
+            .font_family("Salve Display")
+            .child(text)
             .min_h(px(32.))
             .py_1()
             .px_3()

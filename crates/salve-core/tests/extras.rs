@@ -62,10 +62,10 @@ fn links_room_settings_avatar_and_device_name() {
     let bad = rui.call(Command::JoinByAddress("isto não é um endereço".into())).expect_err("inválido");
     assert_eq!(bad.kind, FailureKind::NotFound);
 
-    ana.ok(Command::SetMuted { room: open.clone(), muted: true });
-    ana.wait("silenciado", |state| state.room(&open)?.muted.then_some(()));
-    ana.ok(Command::SetMuted { room: open.clone(), muted: false });
-    ana.wait("com som", |state| (!state.room(&open)?.muted).then_some(()));
+    for mode in [NotifyMode::Muted, NotifyMode::MentionsOnly, NotifyMode::All] {
+        ana.ok(Command::SetNotifications { room: open.clone(), mode });
+        ana.wait("modo de aviso", |state| (state.room(&open)?.notify == mode).then_some(()));
+    }
 
     let mut bytes = std::io::Cursor::new(Vec::new());
     image::RgbImage::new(32, 32).write_to(&mut bytes, image::ImageFormat::Png).expect("PNG em memória");

@@ -11,6 +11,9 @@ pub struct Call {
     pub participants: Arc<[Participant]>,
     pub quality: CallQuality,
     pub encrypted: bool,
+    /// O que a pessoa escolheu. Vale também enquanto a chamada conecta.
+    pub microphone: bool,
+    pub deafened: bool,
     pub share: ShareState,
     /// Transmissão que esta pessoa escolheu assistir.
     pub watching: Option<TrackId>,
@@ -45,7 +48,10 @@ pub struct Participant {
     pub microphone: bool,
     pub camera: Option<TrackId>,
     pub share: Option<RemoteShare>,
-    /// 100 é o volume original. Só vale neste aparelho.
+    /// Falta a chave para decifrar o que esta pessoa envia.
+    pub undecryptable: bool,
+    /// 100 é o volume original, até 200. Só vale neste aparelho. Outro aparelho desta conta começa em 0,
+    /// para não haver eco.
     pub volume_percent: u16,
 }
 

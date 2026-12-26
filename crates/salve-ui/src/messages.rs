@@ -1,8 +1,6 @@
 use super::*;
 use chat::duration;
 
-pub(super) struct Links(pub Rc<dyn Platform>);
-impl gpui_kit::Global for Links {}
 fn allowed(url: &str) -> bool {
     let Some((scheme, rest)) = url.split_once(':') else { return false };
     if rest.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -30,23 +28,12 @@ fn markdown(text: &str) -> String {
     result
 }
 fn setup(item: &TimelineItem) -> bool {
-    matches!(
-        item,
-        TimelineItem::Notice {
-            notice: Notice::Created
-                | Notice::Joined
-                | Notice::RoomRenamed(_)
-                | Notice::TopicChanged(_)
-                | Notice::EncryptionEnabled
-                | Notice::ProfileChanged,
-            ..
-        }
-    )
+    matches!(item, TimelineItem::Notice { .. })
 }
 pub(super) fn locked(item: &TimelineItem) -> bool {
     matches!(item,TimelineItem::Message(m) if m.body==Body::Undecryptable)
 }
-pub(super) fn project(t: Arc<Timeline>, expanded: bool) -> Arc<Timeline> {
+pub(super) fn project(t: Arc<Timeline>) -> Arc<Timeline> {
     let last_message = t.items.iter().rposition(|v| matches!(v, TimelineItem::Message(_)));
     let trailing_marker = |i, v: &TimelineItem| {
         matches!(v, TimelineItem::NewMessages) && last_message.is_none_or(|last| i > last)
@@ -60,7 +47,7 @@ pub(super) fn project(t: Arc<Timeline>, expanded: bool) -> Arc<Timeline> {
             continue;
         }
         if let Some(prev) = items.last_mut()
-            && ((locked(prev) && locked(item)) || (!expanded && setup(prev) && setup(item)))
+            && ((locked(prev) && locked(item)) || (setup(prev) && setup(item)))
         {
             *prev = item.clone()
         } else {
@@ -68,44 +55,159 @@ pub(super) fn project(t: Arc<Timeline>, expanded: bool) -> Arc<Timeline> {
         }
     }
     Arc::new(Timeline {
+        focus: t.focus.clone(),
+        newer: t.newer.clone(),
         items: items.into(),
         room: t.room.clone(),
         typing: t.typing.clone(),
         history: t.history.clone(),
     })
 }
+pub(super) fn sent(m: &Message) -> bool {
+    m.event.is_some() && matches!(m.delivery, Delivery::Sent | Delivery::Read { .. })
+}
+pub(super) fn same_message(a: &Message, b: &Message) -> bool {
+    match (&a.event, &b.event) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.id == b.id,
+    }
+}
+pub(super) fn readers<'a>(
+    items: &'a [TimelineItem],
+    target: &'a Message,
+) -> impl Iterator<Item = &'a Person> {
+    let start =
+        items.iter().position(|item| matches!(item,TimelineItem::Message(m) if same_message(m,target)));
+    let mut seen = HashSet::new();
+    let first = if start.is_none() { target.read_by.as_ref() } else { &[] };
+    first
+        .iter()
+        .chain(
+            items[start.unwrap_or(items.len())..]
+                .iter()
+                .filter_map(|item| match item {
+                    TimelineItem::Message(m) => Some(m.read_by.iter()),
+                    _ => None,
+                })
+                .flatten(),
+        )
+        .filter(move |v| v.id != target.sender.id && seen.insert(&v.id))
+}
 fn consecutive(previous: &TimelineItem, current: &Message) -> bool {
     let TimelineItem::Message(before) = previous else {
         return false;
     };
     before.sender.id == current.sender.id
-        && !current.edited
-        && !before.edited
-        && (!current.mine
-            || (before.delivery == current.delivery
-                && matches!(current.delivery, Delivery::Sent | Delivery::Read { .. })))
+        && !matches!(before.delivery, Delivery::Failed(_))
+        && !matches!(current.delivery, Delivery::Failed(_))
         && (0..300_000).contains(&current.timestamp_ms.saturating_sub(before.timestamp_ms))
 }
 
 impl Salve {
-    fn activity(&self, idx: usize) -> impl IntoElement {
-        self.btn(
-            if self.expanded_activity { "chevron-up" } else { "chevron-down" },
-            if self.expanded_activity { self.t.less_activity } else { self.t.activity },
-            |s, _, _| {
-                s.expanded_activity = !s.expanded_activity;
-                if let Some(t) = &s.raw_history {
-                    let visible = project(t.clone(), s.expanded_activity);
-                    s.history.reset(visible.items.len() + 1);
-                    s.last_locked = visible.items.iter().rposition(locked);
-                    s.timeline = Some(visible)
-                }
-            },
-        )
-        .id(("activity", idx))
-        .text_color(rgb(self.p.sub))
-        .bg(rgb(self.p.panel))
-        .rounded_full()
+    fn activity(&self, id: &MessageId) -> Div {
+        let t = self.t;
+        let p = self.p;
+        let Some(raw) = &self.raw_history else { return div() };
+        let Some(end) = raw.items.iter().position(|i| matches!(i,TimelineItem::Notice{id:k,..} if k==id))
+        else {
+            return div();
+        };
+        let start = raw.items[..end].iter().rposition(|v| !setup(v)).map_or(0, |i| i + 1);
+        let mut lines = Vec::new();
+        let mut names = Vec::new();
+        let mut joined = true;
+        let mut left = true;
+        for v in &raw.items[start..=end] {
+            let TimelineItem::Notice { who, notice, timestamp_ms, .. } = v else { continue };
+            names.push(who.name.as_ref());
+            joined &= matches!(notice, Notice::Joined);
+            left &= matches!(notice, Notice::Left);
+            let (template, extra) = match notice {
+                Notice::Created => (t.created, ""),
+                Notice::Joined => (t.joined, ""),
+                Notice::Left => (t.left, ""),
+                Notice::Invited(v) => (t.did_invite, v.name.as_ref()),
+                Notice::Removed(v) => (t.removed, v.name.as_ref()),
+                Notice::Banned(v) => (t.did_ban, v.name.as_ref()),
+                Notice::Unbanned(v) => (t.unbanned, v.name.as_ref()),
+                Notice::InviteDeclined => (t.declined_invite, ""),
+                Notice::RoomRenamed { new, .. } => (t.renamed, new.as_ref()),
+                Notice::TopicChanged(n) => (t.changed, n.as_ref()),
+                Notice::EncryptionEnabled => (t.secured, ""),
+                Notice::CallStarted => (t.started, ""),
+                Notice::NameChanged { new, .. } => (t.rename_detail, new.as_deref().unwrap_or(t.unknown)),
+                Notice::AvatarChanged | Notice::RoomAvatarChanged => (t.changed_avatar, ""),
+                Notice::SettingsChanged => (t.changed_settings, ""),
+                Notice::PinsChanged => (t.changed_pins, ""),
+            };
+            lines.push((
+                who,
+                self.time(*timestamp_ms),
+                format!("{} {extra}", template.replace("{}", &who.name)),
+            ));
+        }
+        let detail = |i: usize, (who, time, text): (&Person, String, String)| {
+            let start = text.find(who.name.as_ref());
+            row()
+                .gap_3()
+                .py_1()
+                .px_3()
+                .child(self.person_button(who, format!("notice-{id}-{i}")).child(self.face(who, 28.)))
+                .child(div().flex_1().text_size(px(14.)).text_color(rgb(p.sub)).child(
+                    gpui_kit::StyledText::new(text).with_highlights(start.map(|start| {
+                        (
+                            start..start + who.name.len(),
+                            gpui_kit::HighlightStyle { color: Some(rgb(p.fg).into()), ..Default::default() },
+                        )
+                    })),
+                ))
+                .child(label(time, 12., p.sub).w(px(if self.lang == Language::English { 62. } else { 39. })))
+        };
+        if lines.len() == 1 {
+            return detail(0, lines.remove(0));
+        }
+        let mut summary = names.iter().take(2).copied().collect::<Vec<_>>().join(", ");
+        if names.len() > 2 {
+            summary.push(' ');
+            summary.push_str(&t.more_people.replace("{}", &(names.len() - 2).to_string()))
+        }
+        if names.len() == 2 {
+            summary = names.join(t.and_names)
+        }
+        summary = if joined {
+            t.joined_many.replace("{}", &summary)
+        } else if left {
+            t.left_many.replace("{}", &summary)
+        } else {
+            format!("{} · {}", t.activity, t.activity_count.replace("{}", &names.len().to_string()))
+        };
+        let open = self.desk.expanded.contains(id);
+        let key = id.clone();
+        col()
+            .w_full()
+            .max_w(px(540.))
+            .rounded(px(14.))
+            .when(open, |d| d.bg(rgb(p.panel)).pb_2())
+            .child(
+                self.menu(if open { "chevron-up" } else { "chevron-down" }, summary, move |s, _, _| {
+                    if !s.desk.expanded.remove(&key) {
+                        s.desk.expanded.insert(key.clone());
+                    }
+                    let offset = s.history.logical_scroll_top();
+                    let bottom = offset.item_ix == s.history.item_count();
+                    s.history.reset(s.history.item_count());
+                    if bottom { s.history.scroll_to_end() } else { s.history.scroll_to(offset) }
+                })
+                .id(format!("activity-{id}"))
+                .child(space())
+                .when(!open && !self.small(), |d| {
+                    d.children(lines.iter().take(3).map(|(who, _, _)| self.face(who, 22.).ml(px(-6.))))
+                })
+                .text_color(rgb(p.sub)),
+            )
+            .when(open, |d| {
+                d.child(self.rule()).children(lines.into_iter().enumerate().map(|(i, line)| detail(i, line)))
+            })
     }
     pub(super) fn unlock(&self) -> Div {
         let t = self.t;
@@ -142,23 +244,10 @@ impl Salve {
                     t.retry,
                     action,
                 )),
-                History::Complete => div(),
+                History::Complete => self.current().map_or_else(div, |r| self.beginning(r)),
             });
         }
         let Some(entry) = tl.items.get(index - 1) else { return div() };
-        if setup(entry) && !self.expanded_activity {
-            let mut d = col().gap_3().items_center();
-            if !direct
-                && index <= 2
-                && let Some(r) = self.current()
-            {
-                d = d
-                    .child(img("arte/messages-square.svg").w(px(148.)).h(px(110.)))
-                    .child(self.title(t.welcome_room.replace("{}", &self.chat_title(r)), 22.).text_center())
-                    .child(self.hint(t.first_message))
-            }
-            return item.items_center().child(d.child(self.activity(index)));
-        }
         if locked(entry) {
             if self.last_locked == Some(index - 1) {
                 return item.items_center().child(self.unlock());
@@ -168,27 +257,21 @@ impl Salve {
         match entry {
             TimelineItem::Day { timestamp_ms } => item.child(self.divider(&self.day(*timestamp_ms), p.sub)),
             TimelineItem::NewMessages => item.child(self.divider(t.new_messages, p.accent)),
-            TimelineItem::Notice { who, notice, .. } => {
-                let (template, extra) = match notice {
-                    Notice::Created => (t.created, ""),
-                    Notice::Joined => (t.joined, ""),
-                    Notice::Left => (t.left, ""),
-                    Notice::Invited(v) => (t.did_invite, v.name.as_ref()),
-                    Notice::Removed(v) => (t.removed, v.name.as_ref()),
-                    Notice::Banned(v) => (t.did_ban, v.name.as_ref()),
-                    Notice::RoomRenamed(n) => (t.renamed, n.as_ref()),
-                    Notice::TopicChanged(n) => (t.changed, n.as_ref()),
-                    Notice::EncryptionEnabled => (t.secured, ""),
-                    Notice::CallStarted => (t.started, ""),
-                    Notice::ProfileChanged => (t.profile_changed, ""),
-                };
-                item.when(setup(entry) && (index == 1 || !setup(&tl.items[index - 2])), |d| {
-                    d.child(self.activity(index))
-                })
-                .child(self.hint(format!("{} {extra}", template.replace("{}", &who.name))))
-            }
+            TimelineItem::Notice { id, .. } => item.items_center().child(self.activity(id)),
             TimelineItem::Message(m) => {
-                let small = side || self.small();
+                let small = side || self.width < 1030. || self.desk.pane.is_some() && self.width < 1430.;
+                if m.mentions_me
+                    || matches!(&self.desk.jump,Some(Jump::Shown(id,_)) if m.event.as_ref()==Some(id))
+                {
+                    item = item.bg(rgb(p.tint)).border_l_2().border_color(rgb(p.accent))
+                }
+                if m.pinned {
+                    item = item.child(row().gap_2().child(icon("pin", 13., p.accent)).child(label(
+                        t.pinned_message,
+                        12.,
+                        p.accent,
+                    )))
+                }
                 let mut inner = col().gap_1();
                 if index == tl.items.len() {
                     item = item.pb(px(if side { 34. } else { 38. }))
@@ -200,13 +283,17 @@ impl Salve {
                 let overlay = direct
                     && matches!(&m.body, Body::Image(media)|Body::Video(media) if media.caption.is_none() && self.media.pictures.contains_key(media.thumbnail.as_ref().unwrap_or(&media.id)))
                     && (!m.mine || compact_status);
-                let grouped = !direct && index > 1 && consecutive(&tl.items[index - 2], m);
+                let grouped = index > 1 && consecutive(&tl.items[index - 2], m);
+                let followed = matches!(tl.items.get(index),Some(TimelineItem::Message(next)) if consecutive(entry,next));
                 if grouped {
                     item = item.pt_0();
                 }
                 let mut receipt = Some(self.status(m, index, direct, overlay));
                 if direct {
                     item = if m.mine { item.items_end() } else { item.items_start() };
+                    if followed {
+                        item = item.pb(px(3.))
+                    }
                     inner = inner
                         .relative()
                         .bg(rgb(if m.mine { p.mine } else { p.panel }))
@@ -214,17 +301,34 @@ impl Salve {
                         .px_4()
                         .py(px(10.))
                         .when(overlay, |d| d.p(px(6.)))
-                        .when(m.mine, |d| d.rounded_br(px(5.)))
-                        .when(!m.mine, |d| d.rounded_bl(px(5.)))
+                        .when(m.mine, |d| {
+                            d.rounded_br(px(if followed { 10. } else { 5. }))
+                                .when(grouped, |d| d.rounded_tr(px(8.)))
+                        })
+                        .when(!m.mine, |d| {
+                            d.rounded_bl(px(if followed { 10. } else { 5. }))
+                                .when(grouped, |d| d.rounded_tl(px(8.)))
+                        })
                         .max_w(px(if small {
-                            if side { (self.width - 52.).min(248.) } else { (self.width * 0.83).min(410.) }
+                            if side { (self.width - 52.).min(248.) } else { (self.width - 92.).min(410.) }
                         } else {
-                            ((self.width - 450.) * 0.72).clamp(340., 620.)
+                            (self.width
+                                - self.desk.width
+                                - 416.
+                                - if self.desk.pane.is_some() { 326. } else { 0. })
+                            .clamp(252., 620.)
                         }));
                 } else {
-                    inner = inner.flex_1();
+                    inner = inner.flex_1().pr(px(if small {
+                        43.
+                    } else if self.width >= 1150. {
+                        240.
+                    } else {
+                        142.
+                    }));
                     if !grouped {
-                        let mut header = row()
+                        let mut header = self
+                            .person_button(&m.sender, format!("name-{index}"))
                             .gap_2()
                             .child(
                                 bold(m.sender.name.to_string(), if small { 14. } else { 16. }, color)
@@ -239,41 +343,35 @@ impl Salve {
                     }
                 }
                 if let Some(reply) = &m.reply_to {
-                    let target =
-                        tl.items.iter().position(|i| matches!(i,TimelineItem::Message(m) if m.id==reply.id));
+                    let target = reply.event.clone();
                     inner = inner.child(
-                        self.hit(format!("quote-{index}"), t.reply, move |s, _, _| {
-                            if let Some(i) = target {
-                                s.history.scroll_to_reveal_item(i + 1)
-                            } else {
-                                s.error = Some(FailureKind::NotFound)
-                            }
-                        })
-                        .border_l_2()
-                        .border_color(rgb(p.accent))
-                        .rounded(px(5.))
-                        .bg(rgba(0x00000016))
-                        .p_2()
-                        .child(
-                            col()
-                                .when_some(reply.sender.as_ref(), |d, a| {
-                                    d.child(bold(a.name.to_string(), 13., p.accent))
-                                })
-                                .child(
-                                    label(
-                                        reply
-                                            .preview
-                                            .as_ref()
-                                            .map(|v| self.preview_text(v))
-                                            .unwrap_or_else(|| t.message.into()),
-                                        13. * scale,
-                                        p.fg,
-                                    )
-                                    .truncate(),
-                                ),
-                        ),
+                        self.hit(format!("quote-{index}"), t.reply, move |s, _, _| s.jump(target.clone()))
+                            .border_l_2()
+                            .border_color(rgb(p.accent))
+                            .rounded(px(5.))
+                            .bg(rgba(0x00000016))
+                            .p_2()
+                            .child(
+                                col()
+                                    .when_some(reply.sender.as_ref(), |d, a| {
+                                        d.child(bold(a.name.to_string(), 13., p.accent))
+                                    })
+                                    .child(
+                                        label(
+                                            reply
+                                                .preview
+                                                .as_ref()
+                                                .map(|v| self.preview_text(v))
+                                                .unwrap_or_else(|| t.message.into()),
+                                            13. * scale,
+                                            p.fg,
+                                        )
+                                        .truncate(),
+                                    ),
+                            ),
                     )
                 }
+                let weak = self.weak.clone();
                 let content = match &m.body {
                     Body::Text(text) => div()
                         .min_w_0()
@@ -283,18 +381,22 @@ impl Salve {
                         .line_height(px(size * 1.35))
                         .child(
                             gpui_kit::component::text::TextView::markdown(
-                                format!("text-{}", m.id),
+                                format!("text-{}", m.event.as_ref().map_or(m.id.as_str(), EventId::as_str)),
                                 markdown(text),
                             )
                             .selectable(true)
                             .scrollable(false)
                             .image_source(|_| gpui_kit::ImageSource::from("icones/image.svg"))
                             .link(|link, _| allowed(&link.url).then(|| link.clone()))
-                            .on_link_click(|url, _, _, cx| {
+                            .on_link_click(move |url, _, w, cx| {
                                 cx.stop_propagation();
-                                if allowed(url) {
-                                    cx.global::<Links>().0.open_url(url)
-                                }
+
+                                let _ = weak.update(cx, |s, cx| {
+                                    if allowed(url) && !s.visit_link(url, w, cx) {
+                                        s.platform.open_url(url)
+                                    }
+                                    cx.notify()
+                                });
                             }),
                         ),
                     Body::Image(v) | Body::Video(v) | Body::Voice { media: v, .. } | Body::File(v) => {
@@ -302,9 +404,23 @@ impl Salve {
                     }
                     Body::Deleted | Body::Unsupported | Body::Undecryptable => self.hint(self.summary(m)),
                 };
-                inner = inner.child(content);
-                if !grouped
-                    && (direct || m.edited || m.mine)
+                let inline = direct
+                    && compact_status
+                    && !m.edited
+                    && m.reply_to.is_none()
+                    && matches!(&m.body,Body::Text(s) if !s.contains('\n') && s.chars().count() as f32*scale<if small{14.}else{32.});
+                if inline {
+                    inner = inner.child(
+                        row()
+                            .gap_3()
+                            .items_end()
+                            .child(content)
+                            .children(receipt.take().map(|v| v.flex_none())),
+                    )
+                } else {
+                    inner = inner.child(content)
+                }
+                if (direct || m.edited || (m.mine && (!grouped || !compact_status)))
                     && let Some(status) = receipt
                 {
                     inner = inner.child(if overlay {
@@ -321,9 +437,13 @@ impl Salve {
                     });
                 }
                 let avatar = if small { 32. } else { 40. };
-                let block = self
-                    .interactive(format!("message-{index}"), t.more, show(Dialog::Message(m.clone())))
-                    .hover(move |d| if direct { d.opacity(0.89) } else { d.bg(rgb(p.panel)) })
+                let quick = self.dialog.is_none();
+                let block = row()
+                    .id(format!("message-{}", m.event.as_ref().map_or(m.id.as_str(), EventId::as_str)))
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Right,
+                        context_menu(self.weak.clone(), Dialog::Message(m.clone())),
+                    )
                     .items_start()
                     .gap_3()
                     .max_w_full()
@@ -331,19 +451,29 @@ impl Salve {
                         d.w_full().child(if grouped {
                             div().w(px(avatar)).flex_none()
                         } else {
-                            self.face(&m.sender, avatar)
+                            div().child(
+                                self.person_button(&m.sender, format!("sender-{index}"))
+                                    .child(self.face(&m.sender, avatar)),
+                            )
                         })
                     })
-                    .child(inner);
-                let quick = !small && self.dialog.is_none();
-                item = item.when(quick, |d| d.group("message")).child(block.relative().when(quick, |d| {
-                    d.child(
-                        self.shortcuts(m, index)
-                            .when(direct && m.mine, |d| d.right(gpui_kit::relative(1.)).mr_2())
-                            .when(direct && !m.mine, |d| d.left(gpui_kit::relative(1.)).ml_2())
-                            .when(!direct, |d| d.right_0().top(px(-10.))),
-                    )
-                }));
+                    .child(inner)
+                    .relative()
+                    .when(quick && direct, |d| {
+                        d.child(
+                            self.shortcuts(m, index, small)
+                                .when(m.mine, |d| d.right(gpui_kit::relative(1.)).mr_1())
+                                .when(!m.mine, |d| d.left(gpui_kit::relative(1.)).ml_1())
+                                .top_0(),
+                        )
+                    });
+                item = item
+                    .relative()
+                    .when(quick, |d| d.group("message"))
+                    .child(block)
+                    .when(quick && !direct, |d| {
+                        d.child(self.shortcuts(m, index, small).right(px(inset)).top_0())
+                    });
                 if !m.reactions.is_empty() {
                     let reactions = row()
                         .gap_1()
@@ -353,7 +483,7 @@ impl Salve {
                         .when(!direct, |d| d.ml(px(avatar + 12.)).mt_2())
                         .children(m.reactions.iter().enumerate().map(|(i, r)| {
                             let heart = matches!(r.key.as_ref(), "❤" | "❤️");
-                            let text = format!("{}  {}", r.key, r.count);
+                            let text = format!("{}  {}", r.key, r.people.len());
                             self.hit(
                                 format!("reaction-{index}-{i}"),
                                 text.clone(),
@@ -362,6 +492,10 @@ impl Salve {
                                     message: m.id.clone(),
                                     key: r.key.clone(),
                                 }),
+                            )
+                            .on_mouse_down(
+                                gpui_kit::MouseButton::Right,
+                                context_menu(self.weak.clone(), Dialog::Info(m.clone(), false)),
                             )
                             .gap_1()
                             .px(px(11.))
@@ -372,7 +506,7 @@ impl Salve {
                             .bg(rgb(if r.mine { p.tint } else { p.soft }))
                             .when(heart, |d| d.child(icon("heart", 16., p.bad)))
                             .child(bold(
-                                if heart { r.count.to_string() } else { text },
+                                if heart { r.people.len().to_string() } else { text },
                                 13.,
                                 if r.mine { p.accent } else { p.fg },
                             ))
@@ -383,22 +517,24 @@ impl Salve {
             }
         }
     }
-    fn status(&self, m: &Message, index: usize, direct: bool, overlay: bool) -> Div {
+    fn status(&self, m: &Arc<Message>, index: usize, direct: bool, overlay: bool) -> Div {
         let t = self.t;
         let p = self.p;
         let mut status = row().gap_1().when(direct, |d| d.justify_end()).flex_wrap();
         if m.edited {
             status = status.child(label(t.edited, 12., p.sub))
         }
-        if direct {
-            status = status.child(label(self.time(m.timestamp_ms), 12., if overlay { WHITE } else { p.sub }))
+        let time = || label(self.time(m.timestamp_ms), 12., if overlay { WHITE } else { p.sub });
+        if direct && !(m.mine && matches!(m.delivery, Delivery::Read { .. })) {
+            status = status.child(time())
         }
         if m.mine {
             status = match &m.delivery {
                 Delivery::Sent => status.child(icon("check", 14., if overlay { WHITE } else { p.sub })),
                 Delivery::Read { by } => status.child(
-                    div()
-                        .id(("read", index))
+                    self.interactive(format!("read-{index}"), t.readers, show(Dialog::Info(m.clone(), true)))
+                        .gap_1()
+                        .when(direct, |d| d.child(time()))
                         .child(icon("check-check", 15., if overlay { SUN } else { p.accent }))
                         .when(self.dialog.is_none(), |d| {
                             d.tooltip({
@@ -479,7 +615,7 @@ impl Salve {
                 let playing = state.as_ref().is_some_and(|s| s.playing);
                 let total = v.duration_ms.unwrap_or_default();
                 let pos = state.as_ref().map_or(0, |s| s.position_ms);
-                let bars = if small { 28 } else { 56 };
+                let bars = if small { 16 } else { 42 };
                 view = view.child(
                     row()
                         .gap_2()
@@ -504,16 +640,40 @@ impl Salve {
                             .bg(rgb(SUN))
                             .text_color(rgb(INK)),
                         )
-                        .child(row().gap(px(2.)).children((0..bars).map(|i| {
+                        .child(row().children((0..bars).map(|i| {
                             let n = waveform.get(i * waveform.len() / bars).copied().unwrap_or(32);
-                            div().rounded_full().w(px(2.)).h(px(4. + f32::from(n) / 10.)).bg(rgb(
-                                if total > 0 && pos as f64 / total as f64 > i as f64 / bars as f64 {
-                                    p.accent
-                                } else {
-                                    p.sub
-                                },
-                            ))
+                            let track = v.clone();
+                            self.interactive(format!("seek-{index}-{i}"), t.play, move |s, _, _| {
+                                s.request(
+                                    Command::LoadMedia(track.id.clone()),
+                                    Pending::Seek(track.clone(), total * i as u64 / bars as u64),
+                                )
+                            })
+                            .tab_index(-1)
+                            .h(px(34.))
+                            .w(px(4.))
+                            .child(
+                                div().rounded_full().w(px(2.)).h(px(4. + f32::from(n) / 10.)).bg(rgb(
+                                    if total > 0 && pos as f64 / total as f64 > i as f64 / bars as f64 {
+                                        p.accent
+                                    } else {
+                                        p.sub
+                                    },
+                                )),
+                            )
                         })))
+                        .child(
+                            self.hit(format!("speed-{index}"), t.speed, |s, _, _| {
+                                s.desk.speed = (s.desk.speed + 1) % 3;
+                                s.platform.player().set_speed(audio::SPEEDS[s.desk.speed])
+                            })
+                            .px_1()
+                            .child(bold(
+                                ["1×", "1.5×", "2×"][self.desk.speed],
+                                12.,
+                                p.accent,
+                            )),
+                        )
                         .child(label(duration(if playing { pos } else { total }), 12., p.sub)),
                 )
             }
@@ -568,7 +728,7 @@ impl Salve {
             s.focus_composer(w, cx)
         }
     }
-    fn edit_message(message: &Arc<Message>) -> impl Click + use<> {
+    pub(super) fn edit_message(message: &Arc<Message>) -> impl Click + use<> {
         let msg = message.clone();
         move |s, w, cx| {
             let Body::Text(text) = &msg.body else { return };
@@ -577,6 +737,8 @@ impl Salve {
             }
             s.compose = Compose::Edit(msg.clone(), Box::new(s.draft(cx)));
             s.set_attachment(None, cx);
+            s.desk.extra.clear();
+            s.desk.tagged.clear();
             s.focus_composer(w, cx);
             s.composer.update(cx, |i, cx| {
                 use gpui_kit::component::input::RopeExt as _;
@@ -593,9 +755,10 @@ impl Salve {
             .child(icon(ic, 17., self.p.fg))
             .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(name).build(w, cx))
     }
-    fn shortcuts(&self, m: &Arc<Message>, index: usize) -> Div {
+    fn shortcuts(&self, m: &Arc<Message>, index: usize, small: bool) -> Div {
         let p = self.p;
         let t = self.t;
+        let small = small || !sent(m) || !self.current().is_some_and(|r| r.permissions.send);
         row()
             .absolute()
             .top_0()
@@ -607,11 +770,42 @@ impl Salve {
             .shadow_md()
             .invisible()
             .group_hover("message", |d| d.visible())
-            .when(self.current().is_some_and(|r| r.permissions.send), |d| {
+            .when(!small && self.width >= 1150., |d| {
+                let recent = &self.desk.recent;
+                d.children(
+                    recent
+                        .iter()
+                        .map(String::as_str)
+                        .chain(["👍", "❤️", "😂"].into_iter().filter(|v| !recent.iter().any(|s| s == v)))
+                        .take(3)
+                        .map(|key| {
+                            let key = key.to_string();
+                            let reaction = key.clone();
+                            let id = m.id.clone();
+                            self.hit(format!("quick-{key}-{index}"), key.clone(), move |s, _, _| {
+                                if let Some(room) = s.chat.clone() {
+                                    s.remember(&reaction);
+                                    s.send(Command::ToggleReaction {
+                                        room,
+                                        message: id.clone(),
+                                        key: reaction.as_str().into(),
+                                    })
+                                }
+                            })
+                            .size(px(31.))
+                            .justify_center()
+                            .child(key)
+                        }),
+                )
+            })
+            .when(!small && self.current().is_some_and(|r| r.permissions.send), |d| {
                 d.child(self.shortcut(index, "reply", t.reply, Self::reply_to(m)))
             })
-            .when(m.can_edit && matches!(m.body, Body::Text(_)), |d| {
+            .when(!small && m.can_edit && matches!(m.body, Body::Text(_)), |d| {
                 d.child(self.shortcut(index, "pencil", t.edit, Self::edit_message(m)))
+            })
+            .when(!small, |d| {
+                d.child(self.shortcut(index, "smile-plus", t.react, show(Dialog::React(m.id.clone()))))
             })
             .child(self.shortcut(index, "ellipsis", t.more, show(Dialog::Message(m.clone()))))
     }
@@ -620,10 +814,7 @@ impl Salve {
         let p = self.p;
         let Some(room) = self.current() else { return self.hint(t.missing) };
         let id = room.id.clone();
-        let mut d = col()
-            .gap_3()
-            .child(bold(m.sender.name.to_string(), 16., p.fg))
-            .child(self.hint(self.summary(m)).truncate());
+        let mut d = col();
         if let Delivery::Failed(f) = &m.delivery {
             d = d
                 .child(
@@ -634,35 +825,91 @@ impl Salve {
                     t.retry,
                     submit(Command::RetrySend { room: id.clone(), message: m.id.clone() }),
                 ))
-                .child(self.btn(
+                .child(self.menu(
                     "trash-2",
                     t.discard,
                     submit(Command::DiscardFailed { room: id.clone(), message: m.id.clone() }),
                 ));
         }
-        if room.permissions.send {
-            d = d.child(self.emoji(Some(m))).child(self.btn("reply", t.reply, Self::reply_to(m)));
+        let can_send = room.permissions.send && sent(m);
+        if can_send {
+            d = d
+                .child(self.menu("smile-plus", t.react, show(Dialog::React(m.id.clone()))))
+                .child(self.menu("reply", t.reply, Self::reply_to(m)));
         }
-        if m.can_edit && matches!(m.body, Body::Text(_)) {
-            d = d.child(self.btn("pencil", t.edit, Self::edit_message(m)))
+        let editable = m.can_edit && matches!(m.body, Body::Text(_));
+        if editable {
+            d = d.child(self.menu("pencil", t.edit, Self::edit_message(m)))
+        }
+        if can_send || editable || matches!(m.delivery, Delivery::Failed(_)) {
+            d = d.child(self.rule())
         }
         if let Body::Text(text) = &m.body {
             let text = text.clone();
-            d = d.child(self.btn("copy", t.copy, move |s, w, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+            d = d.child(self.menu("copy", t.copy, move |s, w, cx| {
+                s.copy_text(text.to_string(), cx);
                 s.close(w, cx)
             }))
         }
         if let Body::Image(v) | Body::Video(v) | Body::Voice { media: v, .. } | Body::File(v) = &m.body {
             let v = v.clone();
-            d = d.child(self.btn("download", t.save_file, move |s, w, cx| {
+            d = d.child(self.menu("download", t.save_file, move |s, w, cx| {
                 s.request(Command::LoadMedia(v.id.clone()), Pending::Save(v.clone()));
                 s.close(w, cx)
             }))
         }
+        if let Some(event) = &m.event
+            && sent(m)
+        {
+            let cmd = Command::MakeMessageLink { room: id.clone(), event: event.clone() };
+            d = d
+                .child(self.menu("arrow-right", t.forward, show(Dialog::Forward(event.clone()))))
+                .child(self.menu("link", t.copy_link, move |s, w, cx| {
+                    s.close(w, cx);
+                    s.request(cmd.clone(), Pending::CopyLink)
+                }))
+                .child(self.rule())
+                .child(self.menu(
+                    "message-circle-more",
+                    t.mark_unread,
+                    submit(Command::SetUnread { room: id.clone(), unread: true }),
+                ))
+                .when(room.permissions.pin, |d| {
+                    d.child(self.menu(
+                        "pin",
+                        if m.pinned { t.unpin } else { t.pin },
+                        submit(Command::SetPinned {
+                            room: id.clone(),
+                            event: event.clone(),
+                            pinned: !m.pinned,
+                        }),
+                    ))
+                });
+        }
+        if !m.reactions.is_empty() {
+            d = d.child(self.menu("heart", t.reactions, show(Dialog::Info(m.clone(), false))))
+        }
+        if sent(m) && (m.mine || self.readers(m).next().is_some()) {
+            d = d.child(self.menu("check-check", t.readers, show(Dialog::Info(m.clone(), true))))
+        }
+        if !sent(m) {
+            return d;
+        }
+        if m.can_delete || (!m.mine && m.event.is_some()) {
+            d = d.child(self.rule())
+        }
+        if !m.mine
+            && let Some(event) = &m.event
+        {
+            d = d.child(self.menu(
+                "shield-alert",
+                t.report,
+                show(Dialog::Report(id.clone(), Some(event.clone()))),
+            ))
+        }
         if m.can_delete {
             d = d.child(
-                self.btn(
+                self.menu(
                     "trash-2",
                     t.delete,
                     show(Dialog::Confirm {
@@ -676,28 +923,7 @@ impl Salve {
         }
         d
     }
-    pub(super) fn emoji(&self, msg: Option<&Message>) -> Div {
-        center().flex_wrap().gap_2().children(
-            ["❤️", "🔥", "👍", "😂", "👏", "🎮", "🙌", "😁", "👀", "🎉", "💛", "😢"].into_iter().map(|key| {
-                let id = msg.map(|m| m.id.clone());
-                self.btn("", key, move |s, w, cx| {
-                    if let (Some(id), Some(room)) = (&id, &s.chat) {
-                        s.send(Command::ToggleReaction {
-                            room: room.clone(),
-                            message: id.clone(),
-                            key: key.into(),
-                        })
-                    } else {
-                        s.composer.update(cx, |i, cx| i.set_value(format!("{}{key}", i.value()), w, cx))
-                    }
-                    s.close(w, cx)
-                })
-                .text_size(px(20.))
-            }),
-        )
-    }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -732,27 +958,31 @@ mod tests {
         };
         let locked = TimelineItem::Message(Arc::new(msg));
         let raw = Arc::new(Timeline {
+            focus: None,
+            newer: History::Complete,
             room: RoomId::new("r"),
             items: Arc::from([setup.clone(), setup, locked.clone(), locked, readable.clone()]),
             history: History::Complete,
             typing: Arc::default(),
         });
-        let collapsed = project(raw.clone(), false);
+        let collapsed = project(raw.clone());
         assert_eq!(collapsed.items.len(), 3);
         assert_eq!(collapsed.items.last(), Some(&readable));
-        assert_eq!(project(raw, true).items.len(), 4);
+        assert_eq!(raw.items.len(), 5);
     }
     #[test]
     fn markers_require_a_message_below() {
         let msg = TimelineItem::Message(Arc::new(example()));
         let day = TimelineItem::Day { timestamp_ms: 1 };
         let raw = Arc::new(Timeline {
+            focus: None,
+            newer: History::Complete,
             room: RoomId::new("r"),
             items: Arc::from([TimelineItem::NewMessages, msg, TimelineItem::NewMessages, day.clone()]),
             history: History::Complete,
             typing: Arc::default(),
         });
-        let visible = project(raw, false);
+        let visible = project(raw);
         assert_eq!(visible.items.len(), 3);
         assert_eq!(visible.items[0], TimelineItem::NewMessages);
         assert_eq!(visible.items[2], day);
@@ -763,6 +993,8 @@ mod tests {
             TimelineItem::Message(Arc::new(Message { id: MessageId::new(id.to_owned()), ..example() }))
         };
         let timeline = |items: Vec<TimelineItem>| Timeline {
+            focus: None,
+            newer: History::Complete,
             room: RoomId::new("r"),
             items: items.into(),
             history: History::Loading,
@@ -772,8 +1004,56 @@ mod tests {
         assert!(events::prepended(&old, &timeline(vec![message("0"), message("1")])));
         assert!(!events::prepended(&old, &timeline(vec![message("1"), message("2")])));
     }
+    #[test]
+    fn live_view_keeps_anchor_and_counts_each_later_reader_once() {
+        let who = |name: &'static str| Person { id: UserId::new(name), name: name.into(), avatar: None };
+        let msg = |id: &'static str, event: &'static str, read_by: Vec<Person>| Message {
+            id: MessageId::new(id),
+            event: Some(EventId::new(event)),
+            read_by: read_by.into(),
+            ..example()
+        };
+        let timeline = |messages: Vec<Message>| Timeline {
+            room: RoomId::new("r"),
+            items: messages.into_iter().map(|m| TimelineItem::Message(Arc::new(m))).collect(),
+            focus: None,
+            newer: History::Complete,
+            history: History::Complete,
+            typing: Arc::default(),
+        };
+        let target = msg("temporary", "$same", vec![]);
+        let old = timeline(vec![target.clone()]);
+        let live = timeline(vec![
+            msg("temporary", "$earlier", vec![who("before")]),
+            msg("new", "$same", vec![who("Bia")]),
+            msg("last", "$later", vec![who("Bia"), who("Lu"), target.sender.clone()]),
+        ]);
+        assert!(readers(&live.items, &target).map(|p| p.name.as_ref()).eq(["Bia", "Lu"]));
+        let top =
+            events::restore_anchor(&old, &live, gpui_kit::ListOffset { item_ix: 1, offset_in_item: px(18.) })
+                .unwrap();
+        assert_eq!(top.item_ix, 2);
+        assert_eq!(top.offset_in_item, px(18.));
+    }
+    #[test]
+    fn forwarding_requires_acknowledgement() {
+        let mut m = example();
+        m.delivery = Delivery::Sent;
+        assert!(!sent(&m));
+        m.event = Some(EventId::new("$ok"));
+        assert!(sent(&m));
+        m.delivery = Delivery::Queued;
+        assert!(!sent(&m));
+        m.delivery = Delivery::Sending { progress_percent: Some(98) };
+        assert!(!sent(&m));
+    }
     fn example() -> Message {
         Message {
+            event: None,
+            mentions: Arc::default(),
+            mentions_me: false,
+            pinned: false,
+            read_by: Arc::default(),
             id: MessageId::new("one"),
             sender: Person { id: UserId::new("@a:test"), name: "A".into(), avatar: None },
             mine: false,
@@ -791,6 +1071,7 @@ mod tests {
     fn grouping_respects_sender_time_and_read_marker() {
         let mut msg = example();
         let previous = TimelineItem::Message(Arc::new(msg.clone()));
+        msg.edited = true;
         msg.timestamp_ms = 299_999;
         assert!(consecutive(&previous, &msg));
         assert!(!consecutive(&TimelineItem::NewMessages, &msg));

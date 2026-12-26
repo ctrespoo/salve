@@ -11,17 +11,22 @@ use futures_channel::mpsc::UnboundedReceiver;
 use futures_util::{FutureExt, StreamExt, future::OptionFuture, select};
 use matrix_sdk::{
     Room as SdkRoom, RoomDisplayName, RoomState,
-    notification_settings::{NotificationSettings, RoomNotificationMode},
+    notification_settings::{IsEncrypted, IsOneToOne, NotificationSettings, RoomNotificationMode},
     ruma::{
         MilliSecondsSinceUnixEpoch, OwnedRoomId, UserId,
-        events::{MessageLikeEventType, StateEventType, room::power_levels::RoomPowerLevels},
+        events::{
+            MessageLikeEventType, StateEventType,
+            room::{
+                history_visibility::HistoryVisibility, join_rules::JoinRule, power_levels::RoomPowerLevels,
+            },
+        },
     },
     sleep::sleep,
 };
 use matrix_sdk_ui::timeline::{LatestEventValue, RoomExt};
 use salve_api::{
-    Encryption, Event, Membership, Permissions, Person, Presence, Preview, Room, RoomCall, RoomCallMember,
-    RoomId, RoomKind, UserId as PersonId,
+    Access, Encryption, Event, EventId, HistoryAccess, Membership, NotifyMode, Permissions, Person, Presence,
+    Preview, Room, RoomCall, RoomCallMember, RoomId, RoomKind, UserId as PersonId,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -38,7 +43,8 @@ pub(crate) fn watch(ctx: &Ctx, session: &Rc<Session>, changes: UnboundedReceiver
     // Assinados aqui, antes de a sincronização começar.
     let info = session.client.room_info_notable_update_receiver();
     let updates = session.client.subscribe_to_all_room_updates();
-    session.spawn(ctx, run(Rc::clone(session), changes, info, updates));
+    let sharing = Rc::clone(&ctx.calls.sharing);
+    session.spawn(ctx, run(Rc::clone(session), sharing, changes, info, updates));
 }
 
 #[derive(Default)]
@@ -49,6 +55,7 @@ struct Dirty {
 
 async fn run(
     session: Rc<Session>,
+    sharing: calls::Sharing,
     mut changes: UnboundedReceiver<Option<OwnedRoomId>>,
     mut info: tokio::sync::broadcast::Receiver<matrix_sdk_base::RoomInfoNotableUpdate>,
     mut updates: tokio::sync::broadcast::Receiver<matrix_sdk::sync::RoomUpdates>,
@@ -153,6 +160,7 @@ async fn run(
                 Some(cached) if !stale => Arc::clone(cached),
                 cached => {
                     let (mut built, expires) = build(&session, room, &tree, &settings).await;
+                    calls::mark_sharing(&sharing, &mut built);
                     // O aviso de uma chamada vira o último evento sem ter prévia: a última mensagem
                     // continua na lista, em vez de a conversa esvaziar e ir para o fim.
                     if built.latest.is_none()
@@ -254,6 +262,9 @@ pub(crate) fn permissions(levels: &RoomPowerLevels, me: &UserId, space: bool) ->
         change_settings: state(StateEventType::RoomName),
         manage_channels: space && state(StateEventType::SpaceChild),
         join_call: state(StateEventType::CallMember),
+        enable_encryption: state(StateEventType::RoomEncryption),
+        pin: state(StateEventType::RoomPinnedEvents),
+        mention_everyone: levels.user_can_trigger_room_notification(me),
     }
 }
 
@@ -287,8 +298,6 @@ async fn build(
         Some(me) if joined => permissions(&levels, me, false),
         _ => Permissions::default(),
     };
-    let muted =
-        settings.get_user_defined_room_notification_mode(id).await == Some(RoomNotificationMode::Mute);
     let count = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
     let encryption = room.encryption_state();
     let (call, expires) = active_call(session, room).await.unzip();
@@ -308,13 +317,55 @@ async fn build(
         },
         unread: count(room.num_unread_messages().max(server_counts.notification_count)),
         mentions: count(room.num_unread_mentions().max(server_counts.highlight_count)),
-        muted,
+        marked_unread: room.is_marked_unread(),
+        favourite: room.is_favourite(),
+        notify: notify_mode(room, settings).await,
+        access: access(room),
+        history: room.history_visibility().and_then(|visibility| match visibility {
+            HistoryVisibility::Shared => Some(HistoryAccess::Everything),
+            HistoryVisibility::Invited => Some(HistoryAccess::SinceInvited),
+            HistoryVisibility::Joined => Some(HistoryAccess::SinceJoined),
+            HistoryVisibility::WorldReadable => Some(HistoryAccess::Anyone),
+            _ => None,
+        }),
+        pinned: room
+            .pinned_event_ids()
+            .unwrap_or_default()
+            .iter()
+            .map(|event| EventId::new(event.as_str()))
+            .collect(),
         latest: if joined { preview(session, room).await } else { None },
         member_count: count(room.joined_members_count()),
         permissions,
         call,
     };
     (snapshot, expires)
+}
+
+pub(crate) fn access(room: &SdkRoom) -> Option<Access> {
+    match room.join_rule()? {
+        JoinRule::Restricted(_) => Some(Access::Community),
+        JoinRule::Invite => Some(Access::InviteOnly),
+        JoinRule::Public => Some(Access::Public),
+        _ => None,
+    }
+}
+
+/// O modo em vigor: o da sala ou, sem regra própria, o padrão da conta.
+async fn notify_mode(room: &SdkRoom, settings: &NotificationSettings) -> NotifyMode {
+    let mode = match settings.get_user_defined_room_notification_mode(room.room_id()).await {
+        Some(mode) => mode,
+        None => {
+            let encrypted = IsEncrypted::from(room.encryption_state().is_encrypted());
+            let one_to_one = IsOneToOne::from(room.active_members_count() == 2);
+            settings.get_default_room_notification_mode(encrypted, one_to_one).await
+        }
+    };
+    match mode {
+        RoomNotificationMode::AllMessages => NotifyMode::All,
+        RoomNotificationMode::MentionsAndKeywordsOnly => NotifyMode::MentionsOnly,
+        RoomNotificationMode::Mute => NotifyMode::Muted,
+    }
 }
 
 async fn kind(session: &Session, room: &SdkRoom, tree: &SpaceTree, levels: &RoomPowerLevels) -> RoomKind {
@@ -333,7 +384,11 @@ async fn kind(session: &Session, room: &SdkRoom, tree: &SpaceTree, levels: &Room
         _ => room.direct_targets_length() > 0,
     };
     if direct && let Some(with) = direct_partner(session, room).await {
-        return RoomKind::Direct { with, presence: Presence::Unknown };
+        let presence = match matrix_sdk::ruma::UserId::parse(with.id.as_str()) {
+            Ok(user) => session.presence.direct(&user),
+            Err(_) => Presence::Unknown,
+        };
+        return RoomKind::Direct { with, presence };
     }
     if call_room { RoomKind::Voice } else { RoomKind::Group }
 }

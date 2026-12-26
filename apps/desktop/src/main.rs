@@ -26,6 +26,8 @@ mod recorder;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
+mod stretch;
+#[cfg(windows)]
 mod system;
 #[cfg(windows)]
 mod window;

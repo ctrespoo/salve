@@ -40,7 +40,19 @@ fn http_client() -> Result<reqwest::Client> {
     let builder = reqwest::Client::builder();
     #[cfg(not(target_family = "wasm"))]
     let builder = builder.redirect(reqwest::redirect::Policy::none());
+    #[cfg(all(debug_assertions, not(target_family = "wasm")))]
+    let builder = trust_test_authority(builder)?;
     builder.build().map_err(error::unexpected)
+}
+
+/// Só em compilações de desenvolvimento: aceita a autoridade de `SSL_CERT_FILE`, como o LiveKit já
+/// faz, para os testes com TLS local. Sem isso o Windows só confia no próprio repositório.
+#[cfg(all(debug_assertions, not(target_family = "wasm")))]
+fn trust_test_authority(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
+    let Some(path) = std::env::var_os("SSL_CERT_FILE") else { return Ok(builder) };
+    let pem = std::fs::read(path).map_err(error::unexpected)?;
+    let authorities = reqwest::Certificate::from_pem_bundle(&pem).map_err(error::unexpected)?;
+    Ok(builder.tls_certs_merge(authorities))
 }
 
 /// Corpo da resposta, limitado para um serviço hostil não esgotar a memória.
@@ -86,7 +98,14 @@ async fn fetch_json(request: reqwest::RequestBuilder) -> Result<Value> {
 
 /// Endereço do serviço de tokens anunciado pelo provedor da conta.
 pub(super) async fn discover(client: &Client) -> Result<String> {
-    let announced = client.discover_rtc_transports().await.map_err(error::http)?.unwrap_or_default();
+    // Uma falha aqui ainda deixa o `.well-known`, que é onde muitos provedores anunciam.
+    let announced = client
+        .discover_rtc_transports()
+        .await
+        .inspect_err(|error| log::warn!("serviços de chamada do provedor: {error}"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
     let service = announced.iter().find_map(|transport| {
         let data = transport.data();
         data.get("livekit_service_url").and_then(Value::as_str).map(str::to_owned)
@@ -156,7 +175,8 @@ pub(super) async fn token(client: &Client, service: &str, room: &RoomId) -> Resu
         .body(body.to_string());
     let response: SfuResponse =
         serde_json::from_value(fetch_json(request).await?).map_err(error::unexpected)?;
-    if !is_safe_url(&response.url, "wss", "ws") {
+    // Alguns serviços informam o SFU como `https://`; o LiveKit aceita as duas formas.
+    if !is_safe_url(&response.url, "wss", "ws") && !is_safe_url(&response.url, "https", "http") {
         return Err(unavailable("o serviço de chamadas devolveu um SFU inseguro"));
     }
     Ok(Token { url: response.url, jwt: response.jwt })

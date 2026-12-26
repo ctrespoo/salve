@@ -84,10 +84,11 @@ pub(super) fn accept(
         (Some(proven), _) => proven,
         (None, claimed) => claimed?,
     };
-    let keys = match keys {
-        Some(WireKeys::One(key)) => vec![key],
-        Some(WireKeys::Many(keys)) => keys,
-        None => media_key.into_iter().collect(),
+    // O Element Call atual manda as duas formas e lê `media_key` primeiro.
+    let keys = match (media_key, keys) {
+        (Some(key), _) | (None, Some(WireKeys::One(key))) => vec![key],
+        (None, Some(WireKeys::Many(keys))) => keys,
+        (None, None) => Vec::new(),
     };
     let keys = keys
         .into_iter()
@@ -124,9 +125,13 @@ pub(super) async fn send(
     if devices.is_empty() {
         return Vec::new();
     }
+    let encoded = Base64::<matrix_sdk::ruma::serde::base64::Standard, _>::new(key.bytes.to_vec()).encode();
+    let media_key = json!({ "index": key.index, "key": encoded });
     let content = json!({
         "room_id": room,
-        "keys": { "index": key.index, "key": Base64::<matrix_sdk::ruma::serde::base64::Standard, _>::new(key.bytes.to_vec()).encode() },
+        "media_key": media_key,
+        // Clientes anteriores ao `media_key` só leem este.
+        "keys": media_key,
         "member": { "claimed_device_id": own_device },
         "session": { "application": "m.call", "call_id": "", "scope": "m.room" },
         "sent_ts": key.created_ms,

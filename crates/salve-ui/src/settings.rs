@@ -1,5 +1,5 @@
 use super::*;
-pub(super) fn sounds() -> [Sound; 9] {
+pub(super) fn sounds() -> [Sound; 12] {
     use Sound::*;
     [
         Message,
@@ -11,6 +11,9 @@ pub(super) fn sounds() -> [Sound; 9] {
         MicrophoneOff,
         ShareStarted,
         ShareEnded,
+        Deafened,
+        Undeafened,
+        Disconnected,
     ]
 }
 impl Salve {
@@ -41,7 +44,11 @@ impl Salve {
     pub(super) fn localize(&self, w: &mut Window, cx: &mut Cx) {
         gpui_kit::component::set_locale(if self.lang == Language::English { "en" } else { "pt-BR" });
         self.user_hint(w, cx);
-        for (key, text) in [(Field::Search, self.t.find_chat), (Field::Query, self.t.find_people)] {
+        for (key, text) in [
+            (Field::Search, self.t.find_chat),
+            (Field::Query, self.t.find_people),
+            (Field::MemberQuery, self.t.search),
+        ] {
             self.fields[&key].update(cx, |i, cx| i.set_placeholder(text, w, cx));
         }
     }
@@ -93,7 +100,13 @@ impl Salve {
             .overflow_y_scroll()
             .p_4()
             .gap_1()
-            .child(self.title(t.settings, if self.small() { 22. } else { 27. }).py_3())
+            .child(
+                row()
+                    .gap_2()
+                    .py_3()
+                    .child(self.tool("arrow-left", t.back, |s, w, cx| s.page(Page::Chat, w, cx)))
+                    .child(self.title(t.settings, if self.small() { 22. } else { 25. })),
+            )
             .when_some(self.account(), |d, a| {
                 d.child(
                     row()
@@ -105,7 +118,7 @@ impl Salve {
                         .child(self.avatar(a.user_id.as_str(), &a.display_name, a.avatar.as_ref(), 44.))
                         .child(
                             fill()
-                                .child(bold(a.display_name.to_string(), 16., p.fg))
+                                .child(bold(a.display_name.to_string(), 16., p.fg).truncate())
                                 .child(self.hint(a.user_id.to_string()).truncate()),
                         ),
                 )
@@ -125,11 +138,17 @@ impl Salve {
                 d = d.child(self.section(if tab == Tab::Profile { t.account } else { t.application }).ml_3())
             }
             d = d.child(
-                self.btn(ic, name, move |s, w, cx| s.page(Page::Settings(tab), w, cx))
-                    .justify_start()
-                    .min_h(px(46.))
-                    .bg(rgb(if tab == active { p.tint } else { p.side }))
-                    .text_color(rgb(if tab == active { p.accent } else { p.sub })),
+                self.interactive(format!("tab-{ic}"), name, move |s, w, cx| {
+                    s.page(Page::Settings(tab), w, cx)
+                })
+                .gap_3()
+                .px_3()
+                .py_3()
+                .flex_none()
+                .hover(move |d| d.bg(rgb(if tab == active { p.tint } else { p.hover })))
+                .when(tab == active, |d| d.bg(rgb(p.tint)))
+                .child(icon(ic, 18., if tab == active { p.accent } else { p.sub }))
+                .child(bold(name, 15., if tab == active { p.accent } else { p.sub })),
             )
         }
         fill().child(
@@ -148,60 +167,146 @@ impl Salve {
             ),
         )
     }
-    pub(super) fn settings(&self, tab: Tab, _cx: &App) -> Div {
+    pub(super) fn settings(&self, tab: Tab, cx: &App) -> Div {
         let t = self.t;
         let p = self.p;
         let (ic, name) = self.tab(tab);
         let body = match tab {
             Tab::Appearance => self.appearance(),
             Tab::Sounds => self.sound_view(),
-            Tab::Notifications => div().child(self.toggle(t.notifications, self.notify, |s, _, _| {
-                s.notify = !s.notify;
-                s.platform.write_setting("notify", if s.notify { "1" } else { "0" })
-            })),
+            Tab::Notifications => col()
+                .gap_4()
+                .child(self.title(t.application, 26.))
+                .child(self.hint(t.alerts_help))
+                .child(self.toggle(t.notifications, self.notify, |s, _, _| {
+                    s.notify = !s.notify;
+                    s.platform.write_setting("notify", if s.notify { "1" } else { "0" })
+                }))
+                .child(self.hint(t.alert_rooms)),
             Tab::Security => self.security_view(),
             Tab::Devices => self.device_view(),
             Tab::Profile => {
                 let Some(a) = self.account() else { return div() };
+                let value = self.value(Field::DisplayName, cx);
+                let dirty = value.trim() != a.display_name.trim();
+                let uid = a.user_id.to_string();
                 col()
                     .gap_4()
-                    .child(self.avatar(a.user_id.as_str(), &a.display_name, a.avatar.as_ref(), 88.))
-                    .child(self.title(a.display_name.to_string(), 26.))
-                    .child(self.hint(a.user_id.to_string()))
+                    .child(self.title(t.identity, 26.))
                     .child(
                         row()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(self.btn("image", t.avatar, |s, _, cx| s.pick(chat::Pick::Avatar, cx)))
-                            .when(a.avatar.is_some(), |d| {
-                                d.child(self.btn("x", t.remove_avatar, send(Command::SetAvatar(None))))
-                            }),
+                            .gap_4()
+                            .p_5()
+                            .bg(rgb(p.panel))
+                            .rounded(px(18.))
+                            .child(self.avatar(
+                                a.user_id.as_str(),
+                                &a.display_name,
+                                a.avatar.as_ref(),
+                                if self.small() { 62. } else { 90. },
+                            ))
+                            .child(
+                                fill()
+                                    .gap_2()
+                                    .child(self.title(value.clone(), 19.).truncate())
+                                    .child(
+                                        self.hit("copy-user", t.copy, move |s, _, cx| {
+                                            s.copy_text(uid.clone(), cx)
+                                        })
+                                        .gap_2()
+                                        .child(self.hint(a.user_id.to_string()).truncate())
+                                        .child(icon("copy", 14., p.sub)),
+                                    )
+                                    .child(
+                                        row()
+                                            .gap_2()
+                                            .flex_wrap()
+                                            .child(self.btn("image-plus", t.avatar, |s, _, cx| {
+                                                s.pick(chat::Pick::Avatar, cx)
+                                            }))
+                                            .when(a.avatar.is_some(), |d| {
+                                                d.child(self.tool(
+                                                    "trash-2",
+                                                    t.remove_avatar,
+                                                    send(Command::SetAvatar(None)),
+                                                ))
+                                            }),
+                                    ),
+                            ),
                     )
-                    .child(self.field(Field::Name, "user", t.name))
-                    .child(self.primary("check", t.save, |s, _, cx| {
-                        s.send(Command::SetDisplayName(s.text(Field::Name, cx)))
-                    }))
+                    .child(self.field(Field::DisplayName, "user", t.name))
+                    .child(self.hint(t.profile_help))
+                    .when(dirty, |d| {
+                        d.child(
+                            row()
+                                .gap_3()
+                                .flex_wrap()
+                                .child(self.hint(if value.trim().is_empty() {
+                                    t.required
+                                } else {
+                                    t.pending_changes
+                                }))
+                                .child(space())
+                                .child(self.btn("rotate-ccw", t.revert, |s, w, cx| {
+                                    if let Some(a) = s.account() {
+                                        s.set(Field::DisplayName, &a.display_name, w, cx)
+                                    }
+                                }))
+                                .when(!value.trim().is_empty(), |d| {
+                                    d.child(self.primary("check", t.save, |s, _, cx| {
+                                        s.send(Command::SetDisplayName(s.text(Field::DisplayName, cx)))
+                                    }))
+                                }),
+                        )
+                    })
                     .when_some(a.manage_url.clone(), |d, url| {
-                        d.child(self.btn("external-link", t.manage, move |s, _, _| s.platform.open_url(&url)))
+                        d.child(
+                            self.btn("external-link", t.manage, move |s, _, _| s.platform.open_url(&url))
+                                .self_start(),
+                        )
                     })
             }
             Tab::Shortcuts => col().gap_3().children(
-                [("Ctrl K", t.search), ("Esc", t.back), ("Enter", t.send), ("Shift + Enter", t.new_line)]
-                    .map(|(key, action)| {
-                        row()
-                            .p_4()
-                            .bg(rgb(p.panel))
-                            .rounded(px(12.))
-                            .child(action)
-                            .child(space())
-                            .child(pill(key, p.fg, p.soft))
-                    }),
+                [
+                    ("Ctrl ,", t.settings),
+                    ("Ctrl Shift M", t.mic),
+                    ("Ctrl Shift D", t.deafen),
+                    ("Ctrl K", t.switcher),
+                    ("Ctrl F", t.search),
+                    ("Ctrl E", t.emoji),
+                    ("↑", t.edit),
+                    ("Ctrl End", t.latest),
+                    ("Esc", t.back),
+                    ("Enter", t.send),
+                    ("Shift + Enter", t.new_line),
+                ]
+                .map(|(key, action)| {
+                    row()
+                        .p_4()
+                        .bg(rgb(p.panel))
+                        .rounded(px(12.))
+                        .child(action)
+                        .child(space())
+                        .child(pill(key, p.fg, p.soft))
+                }),
             ),
             Tab::About => col()
                 .gap_4()
                 .child(self.logo())
                 .child(self.hint(format!("{} {}", t.version, self.platform.version())))
-                .child(self.update_view()),
+                .child(self.update_view())
+                .child(self.section(t.licenses))
+                .children(
+                    [
+                        ("Emojibase", include_str!("../EMOJIBASE-LICENSE")),
+                        ("Lucide", include_str!("../../../design/icones/LICENSE")),
+                        ("Manrope", include_str!("../../../design/fontes/OFL.txt")),
+                    ]
+                    .into_iter()
+                    .map(|(title, license)| {
+                        col().gap_2().child(self.title(title, 16.)).child(label(license, 12., p.sub))
+                    }),
+                ),
         };
         fill()
             .child(
@@ -216,7 +321,7 @@ impl Salve {
             )
             .child(
                 fill()
-                    .id("settings-page")
+                    .id(format!("settings-page-{ic}"))
                     .overflow_y_scroll()
                     .items_center()
                     .px_5()
@@ -314,7 +419,7 @@ impl Salve {
                         info(t.language_app, t.language_hint)
                             .when(tight, |d| d.flex_none().w(gpui_kit::relative(0.8))),
                     )
-                    .child(self.btn("chevron-down", self.lang.name(), Self::switch_lang)),
+                    .child(self.btn("chevron-down", self.lang.name(), show(Dialog::Language))),
             )
             .child(self.section(t.reading))
             .child(
@@ -361,9 +466,15 @@ impl Salve {
             (t.message, "message-circle", &[Sound::Message][..]),
             (t.incoming, "phone-incoming", &[Sound::IncomingCall]),
             (t.calling, "phone-outgoing", &[Sound::Calling]),
-            (t.voice_room, "users", &[Sound::JoinRoom, Sound::LeaveRoom]),
-            (t.mic, "mic", &[Sound::MicrophoneOn, Sound::MicrophoneOff]),
-            (t.stream, "monitor-play", &[Sound::ShareStarted, Sound::ShareEnded]),
+            (t.join, "users", &[Sound::JoinRoom]),
+            (t.leave, "log-out", &[Sound::LeaveRoom]),
+            (t.deafen, "volume-x", &[Sound::Deafened]),
+            (t.listen, "headphones", &[Sound::Undeafened]),
+            (t.disconnected, "wifi-off", &[Sound::Disconnected]),
+            (t.mic_on, "mic", &[Sound::MicrophoneOn]),
+            (t.mic_off, "mic-off", &[Sound::MicrophoneOff]),
+            (t.share, "monitor-play", &[Sound::ShareStarted]),
+            (t.stop_share, "monitor-off", &[Sound::ShareEnded]),
         ]
         .into_iter()
         .enumerate()
@@ -420,10 +531,19 @@ impl Salve {
         d
     }
     fn device_view(&self) -> Div {
+        self.device_choices(None)
+    }
+    pub(super) fn device_menu(&self, camera: bool) -> Div {
+        self.device_choices(Some(camera))
+    }
+    fn device_choices(&self, camera: Option<bool>) -> Div {
         let t = self.t;
         let d = &self.devices;
-        let mut body =
-            col().gap_3().child(self.btn("refresh-cw", t.retry, send(Command::RefreshMediaDevices)));
+        let mut body = col().gap_3().child(self.btn(
+            "refresh-cw",
+            t.refresh_devices,
+            send(Command::RefreshMediaDevices),
+        ));
         for (index, (label, devices, selected)) in [
             (t.mic, &d.microphones, &d.microphone),
             (t.speaker, &d.speakers, &d.speaker),
@@ -432,6 +552,9 @@ impl Salve {
         .into_iter()
         .enumerate()
         {
+            if camera.is_some_and(|v| v != (index == 2)) {
+                continue;
+            }
             body = body.child(self.section(label));
             for device in std::iter::once(None).chain(devices.iter().map(Some)) {
                 let id = device.map(|d| d.id.clone());
@@ -500,6 +623,16 @@ impl Salve {
                 RecoveryState::Enabled => body.child(self.hint(t.enabled)),
                 RecoveryState::Unknown | RecoveryState::Incomplete => body,
             }
+        }
+        if !self.desk.ignored.is_empty() {
+            body = body.child(self.section(t.ignored)).children(self.desk.ignored.iter().map(|person| {
+                self.menu(
+                    "user",
+                    format!("{} · {}", person.name, t.unignore),
+                    send(Command::SetIgnored { user: person.id.clone(), ignored: false }),
+                )
+                .id(format!("ignored-{}", person.id))
+            }))
         }
         body.child(self.btn("key-round", t.recover, show(Dialog::Recover)))
     }

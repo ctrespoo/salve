@@ -2,7 +2,7 @@
 
 use super::{
     keys::MediaKey,
-    membership::{Member, Own, Published},
+    membership::{Member, Own, Published, now_ms},
 };
 use futures_channel::oneshot;
 use matrix_sdk::{
@@ -54,6 +54,28 @@ pub(super) struct Track {
     pub(super) identity: String,
     pub(super) source: TrackSource,
     pub(super) muted: bool,
+    pub(super) encrypted: bool,
+}
+
+/// Desde quando falta a chave de um aparelho e quantas vezes a troca foi tentada de novo.
+#[derive(Default)]
+pub(super) struct Missing {
+    /// `None` depois de a chave chegar.
+    pub(super) since: Option<i64>,
+    pub(super) retries: usize,
+}
+
+/// Prazo e tentativas para a primeira conexão.
+const CONNECT_LIMIT_MS: i64 = 30_000;
+const CONNECT_ATTEMPTS: u32 = 3;
+/// Uma chamada que já conectou insiste por mais tempo.
+const RECONNECT_LIMIT_MS: i64 = 2 * 60_000;
+/// A falta de chave logo depois de uma entrada é normal: só é mostrada se durar.
+const MISSING_AFTER_MS: i64 = 2_000;
+
+/// Volume de quem a pessoa nunca ajustou. Outro aparelho desta conta começa mudo, para não haver eco.
+pub(super) fn default_volume(user: &OwnedUserId, me: &OwnedUserId) -> u16 {
+    if user == me { 0 } else { 100 }
 }
 
 /// Participação publicada, compartilhada com as tarefas que a escrevem.
@@ -79,6 +101,14 @@ pub(super) struct Active {
     pub(super) restart_at: i64,
     /// Momento da própria entrada, visto no estado da sala.
     pub(super) joined_ts: Option<i64>,
+    /// Quando a entrada começou, para desistir de uma primeira conexão que não vem.
+    pub(super) started_ms: i64,
+    /// Desde quando uma chamada que já conectou está sem conexão.
+    pub(super) lost_since: Option<i64>,
+    /// Último motivo de a conexão não vir.
+    pub(super) link_failure: Option<Failure>,
+    /// Aparelhos cuja mídia chega sem que haja a chave.
+    pub(super) missing: HashMap<String, Missing>,
 
     /// Serviço do SFU em que este aparelho publica.
     pub(super) focus: Option<String>,
@@ -97,8 +127,12 @@ pub(super) struct Active {
     pub(super) sending_keys: bool,
     pub(super) keys_retry_at: i64,
 
+    /// Estado real do microfone; o desejo fica em `microphone_wanted`.
     pub(super) microphone: bool,
     pub(super) microphone_wanted: bool,
+    pub(super) deafened: bool,
+    /// O microfone foi desligado por deixar de ouvir, e volta junto.
+    pub(super) muted_by_deafen: bool,
     pub(super) camera: Option<TrackId>,
     pub(super) camera_wanted: bool,
     pub(super) share: ShareState,
@@ -122,6 +156,27 @@ impl Active {
         link.is_some_and(|(link, _)| *link == Link::Connected)
     }
 
+    /// Passou do tempo de esperar pela conexão em que este aparelho publica.
+    pub(super) fn gave_up(&mut self, now: i64) -> bool {
+        if self.connected() {
+            self.lost_since = None;
+            return false;
+        }
+        if self.connected_at_ms.is_none() {
+            let link = self.focus.as_ref().and_then(|focus| self.links.get(focus));
+            let attempts = link.map_or(0, |(_, retry)| retry.attempts);
+            return now - self.started_ms >= CONNECT_LIMIT_MS || attempts >= CONNECT_ATTEMPTS;
+        }
+        now - *self.lost_since.get_or_insert(now) >= RECONNECT_LIMIT_MS
+    }
+
+    fn undecryptable(&self, identity: &str, now: i64) -> bool {
+        let since = self.missing.get(identity).and_then(|missing| missing.since);
+        let missing = since.is_some_and(|since| now - since >= MISSING_AFTER_MS);
+        let in_clear = || self.tracks.values().any(|track| track.identity == identity && !track.encrypted);
+        self.encrypted && (missing || in_clear())
+    }
+
     fn phase(&self) -> CallPhase {
         let link = self.focus.as_ref().and_then(|focus| self.links.get(focus));
         match link.map(|(link, _)| *link) {
@@ -129,9 +184,10 @@ impl Active {
                 CallPhase::Ringing
             }
             Some(Link::Connected) => CallPhase::Connected,
-            Some(Link::Reconnecting | Link::Waiting { .. }) => CallPhase::Reconnecting,
-            Some(Link::Fetching) if self.connected_at_ms.is_some() => CallPhase::Reconnecting,
-            Some(Link::Fetching | Link::Connecting) | None => CallPhase::Connecting,
+            // Antes da primeira conexão não há o que reconectar.
+            _ if self.connected_at_ms.is_none() => CallPhase::Connecting,
+            Some(Link::Reconnecting | Link::Waiting { .. } | Link::Fetching) => CallPhase::Reconnecting,
+            Some(Link::Connecting) | None => CallPhase::Connecting,
         }
     }
 
@@ -145,7 +201,7 @@ impl Active {
         device: &str,
         identity: &str,
         volumes: &HashMap<OwnedUserId, u16>,
-        user: &OwnedUserId,
+        (user, own_user): (&OwnedUserId, &OwnedUserId),
     ) -> Participant {
         let me = identity == self.identity;
         let microphone = if me {
@@ -160,11 +216,12 @@ impl Active {
                 .filter(|(_, track)| !track.muted)
                 .map(|(id, _)| id.clone())
         };
+        let default = default_volume(user, own_user);
         let share = (!me).then(|| self.track_of(identity, TrackSource::Screen)).flatten().map(|(id, _)| {
             RemoteShare {
                 track: id.clone(),
                 has_audio: self.track_of(identity, TrackSource::ScreenAudio).is_some(),
-                volume_percent: self.share_volumes.get(identity).copied().unwrap_or(100),
+                volume_percent: self.share_volumes.get(identity).copied().unwrap_or(default),
             }
         });
         Participant {
@@ -175,7 +232,9 @@ impl Active {
             microphone,
             camera,
             share,
-            volume_percent: volumes.get(user).copied().unwrap_or(100),
+            undecryptable: !me && self.undecryptable(identity, now_ms()),
+            // Este aparelho não se ouve: o volume dele não muda com o dos outros da conta.
+            volume_percent: if me { 100 } else { volumes.get(user).copied().unwrap_or(default) },
         }
     }
 
@@ -187,10 +246,11 @@ impl Active {
                 avatar: None,
             })
         };
-        let own = self.participant(person(me.0), me.1, &self.identity, volumes, me.0);
+        let own = self.participant(person(me.0), me.1, &self.identity, volumes, (me.0, me.0));
         let others = self.members.iter().map(|member| {
             let identity = member.identity();
-            self.participant(person(&member.user), member.device.as_str(), &identity, volumes, &member.user)
+            let users = (&member.user, me.0);
+            self.participant(person(&member.user), member.device.as_str(), &identity, volumes, users)
         });
         Call {
             room: RoomId::new(self.room.room_id().as_str()),
@@ -199,6 +259,8 @@ impl Active {
             participants: std::iter::once(own).chain(others).collect(),
             quality: self.quality,
             encrypted: self.encrypted,
+            microphone: self.microphone_wanted,
+            deafened: self.deafened,
             share: self.share.clone(),
             watching: self.watching.clone(),
             problem: self.problem.clone(),

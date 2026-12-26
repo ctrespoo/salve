@@ -3,7 +3,12 @@
 use crate::{media, mime, window::Window};
 use futures_channel::oneshot;
 use salve_api::{Failure, FailureKind, FileFilter, LocalFuture, Upload};
-use std::{fs, path::Path, sync::Arc, thread};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    thread,
+};
 
 /// O arquivo inteiro vai para a memória, então há um teto muito acima do que os provedores aceitam.
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -36,6 +41,11 @@ fn read(path: &Path) -> Result<Upload, Failure> {
         mime: mime::from_path(path).into(),
         bytes: Arc::from(fs::read(path).map_err(storage)?),
     })
+}
+
+/// Arquivos cujo caminho já se conhece, como os arrastados para a janela.
+pub fn read_all(paths: Vec<PathBuf>) -> LocalFuture<Result<Vec<Upload>, Failure>> {
+    blocking(move || paths.iter().map(|path| read(path)).collect())
 }
 
 pub fn pick(

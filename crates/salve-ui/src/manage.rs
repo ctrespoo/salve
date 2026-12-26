@@ -1,0 +1,379 @@
+use super::*;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Section {
+    #[default]
+    Identity,
+    Privacy,
+    Alerts,
+    Members,
+}
+
+impl Salve {
+    fn access(&self, id: &RoomId) -> Option<Access> {
+        self.room(id).and_then(|r| r.access).or_else(|| self.space(id).and_then(|c| c.access))
+    }
+    pub(super) fn dirty(&self, id: &RoomId, cx: &App) -> bool {
+        let f = &self.form;
+        (self.permissions(id).change_settings
+            && (f.photo.is_some()
+                || f.remove_photo
+                || f.original.as_ref().is_some_and(|(n, t)| {
+                    self.value(Field::Name, cx).trim() != n.as_ref()
+                        || self.value(Field::Topic, cx).trim() != t.as_ref()
+                })
+                || f.access.is_some_and(|a| Some(a) != self.access(id))
+                || f.history.is_some_and(|a| self.room(id).and_then(|r| r.history) != Some(a))))
+            || f.notify.is_some_and(|n| self.room(id).is_some_and(|r| r.notify != n))
+    }
+    fn save_settings(&mut self, id: &RoomId, w: &mut Window, cx: &mut Cx) {
+        if self.permissions(id).change_settings {
+            let name = self.text(Field::Name, cx);
+            if name.is_empty() {
+                self.form.required = true;
+                self.form.settings = Section::Identity;
+                return;
+            }
+            let topic = self.text(Field::Topic, cx);
+            if let Some((old_name, old_topic)) = &self.form.original {
+                let name = (*old_name != name).then_some(name);
+                let topic = (*old_topic != topic).then_some(topic);
+                let access = self.form.access.filter(|a| Some(*a) != self.access(id));
+                if name.is_some() || topic.is_some() || access.is_some() {
+                    self.send(Command::UpdateRoom { room: id.clone(), name, topic, access })
+                }
+            }
+            if self.form.photo.is_some() || self.form.remove_photo {
+                let image = self.form.photo.take();
+                self.send(Command::SetRoomAvatar { room: id.clone(), image })
+            }
+            if let Some(history) = self.form.history
+                && self.room(id).is_some_and(|r| r.history != Some(history))
+            {
+                self.send(Command::SetHistoryAccess { room: id.clone(), history })
+            }
+        }
+        if let Some(mode) = self.form.notify
+            && self.room(id).is_some_and(|r| r.notify != mode)
+        {
+            self.send(Command::SetNotifications { room: id.clone(), mode })
+        }
+        self.close(w, cx)
+    }
+    fn option_card(&self, title: &'static str, help: &'static str, on: bool, action: impl Click) -> Button {
+        let p = self.p;
+        self.interactive(format!("opt-{title}"), title, action)
+            .p_4()
+            .gap_3()
+            .flex_none()
+            .border_1()
+            .border_color(rgb(if on { p.accent } else { p.line }))
+            .bg(rgb(if on { p.tint } else { p.panel }))
+            .hover(move |d| d.border_color(rgb(p.accent)))
+            .child(icon(if on { "circle-check" } else { "circle" }, 20., if on { p.accent } else { p.sub }))
+            .child(fill().gap_1().child(bold(title, 16., p.fg)).child(self.hint(help)))
+    }
+    pub(super) fn manage(&self, id: &RoomId, cx: &App) -> Div {
+        use Section::*;
+        let p = self.p;
+        let t = self.t;
+        let f = &self.form;
+        let r = self.room(id);
+        let c = self.space(id);
+        let admin = self.permissions(id).change_settings;
+        let small = self.width < 805.;
+        let dirty = self.dirty(id, cx);
+        let name = r.map(|v| self.chat_title(v)).unwrap_or_else(|| self.name(id).to_string());
+        let mut nav = if small {
+            row().flex_wrap().px_3().py_2()
+        } else {
+            col()
+                .p_4()
+                .w(px(288.))
+                .flex_none()
+                .child(
+                    row()
+                        .gap_3()
+                        .py_5()
+                        .px_2()
+                        .child(self.tool("arrow-left", t.back, Self::dismiss))
+                        .child(fill().child(bold(self.settings_title(id), 16., p.fg))),
+                )
+                .child(line(p.line).mb_3())
+        };
+        let mut heading = "";
+        for (tab, ic, text) in [
+            (Identity, "image", t.identity),
+            (Privacy, "shield-check", t.access),
+            (Alerts, "bell", t.notifications),
+            (Members, "users", t.members),
+        ] {
+            if tab == Alerts && r.is_none() {
+                continue;
+            }
+            let active = tab == f.settings;
+            if active {
+                heading = text;
+            }
+            let color = if active { p.accent } else { p.sub };
+            nav = nav.child(
+                self.interactive(format!("manage-{text}"), text, move |s, _, _| {
+                    s.form.settings = tab;
+                    s.form.discard = false
+                })
+                .gap_3()
+                .px_3()
+                .py_3()
+                .hover(move |d| d.bg(rgb(if active { p.tint } else { p.hover })))
+                .when(active, |d| d.bg(rgb(p.tint)))
+                .child(icon(ic, 18., color))
+                .when(!small || active, |d| d.child(bold(text, 15., color))),
+            );
+        }
+        let mut body =
+            col().w_full().max_w(px(720.)).flex_none().gap_4().py_6().child(self.title(heading, 26.));
+        if !admin && matches!(f.settings, Identity | Privacy) {
+            body = body.child(self.hint(t.permission_hint))
+        }
+        match f.settings {
+            Identity => {
+                let avatar = |sz| {
+                    if f.remove_photo {
+                        self.avatar_fallback(id.as_str(), self.name(id), None, sz, c.is_some())
+                    } else if let Some(i) = &f.preview {
+                        center().size(px(sz)).child(
+                            img(i.clone())
+                                .size_full()
+                                .object_fit(ObjectFit::Cover)
+                                .rounded(px(if c.is_some() { 22. } else { sz / 2. })),
+                        )
+                    } else if let Some(room) = r {
+                        self.room_avatar(room, sz)
+                    } else if let Some(space) = c {
+                        self.community_avatar(space, sz)
+                    } else {
+                        div()
+                    }
+                };
+                let has_photo = f.photo.is_some()
+                    || (!f.remove_photo
+                        && (r.is_some_and(|r| r.avatar.is_some()) || c.is_some_and(|c| c.avatar.is_some())));
+                let dest = id.clone();
+                body = body
+                    .child(
+                        row()
+                            .p_5()
+                            .gap_4()
+                            .rounded(px(18.))
+                            .bg(rgb(p.panel))
+                            .child(avatar(if small { 64. } else { 90. }))
+                            .child(
+                                fill()
+                                    .gap_2()
+                                    .child(self.title(self.value(Field::Name, cx), 19.).truncate())
+                                    .child(
+                                        self.hint(
+                                            t.community_count.replace(
+                                                "{}",
+                                                &r.map(|r| r.member_count)
+                                                    .or_else(|| c.map(|c| c.member_count))
+                                                    .unwrap_or_default()
+                                                    .to_string(),
+                                            ),
+                                        ),
+                                    )
+                                    .when(admin, |d| {
+                                        d.child(
+                                            row()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(self.btn("image-plus", t.avatar, move |s, _, cx| {
+                                                    s.pick(chat::Pick::Room(dest.clone()), cx)
+                                                }))
+                                                .when(has_photo, |d| {
+                                                    d.child(self.tool(
+                                                        "trash-2",
+                                                        t.remove_avatar,
+                                                        |s, _, cx| {
+                                                            if let Some(image) = s.form.preview.take() {
+                                                                image.remove_asset(cx)
+                                                            }
+                                                            s.form.photo = None;
+                                                            s.form.remove_photo = true;
+                                                        },
+                                                    ))
+                                                }),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(self.hint(t.identity_help));
+                if admin {
+                    body = body
+                        .child(self.field(Field::Name, "pencil", t.name))
+                        .when(f.required, |d| d.child(label(t.required, 14., p.bad)))
+                        .child(self.field(Field::Topic, "type", t.topic))
+                        .child(self.hint(if c.is_some() { t.space_topic } else { t.about_topic }))
+                } else if let Some(topic) =
+                    r.and_then(|r| r.topic.as_ref()).or_else(|| c.and_then(|c| c.topic.as_ref()))
+                {
+                    body = body.child(self.section(t.topic)).child(self.hint(topic.to_string()))
+                }
+            }
+            Privacy => {
+                let access = f.access.or_else(|| self.access(id));
+                body = body.child(self.section(t.who_can_join));
+                for (value, title, help) in [
+                    (Access::Community, t.community, t.local_access),
+                    (Access::InviteOnly, t.invite_only, t.private_access),
+                    (Access::Public, t.public, t.open_access),
+                ] {
+                    let on = Some(value) == access;
+                    if admin
+                        && (value != Access::Community
+                            || on
+                            || self
+                                .communities
+                                .iter()
+                                .any(|c| c.categories.iter().any(|k| k.channels.iter().any(|v| v.id == *id))))
+                    {
+                        body = body.child(
+                            self.option_card(title, help, on, move |s, _, _| s.form.access = Some(value)),
+                        )
+                    } else if on {
+                        body = body.child(self.title(title, 17.)).child(self.hint(help))
+                    }
+                }
+                if access.is_none() {
+                    body = body.child(self.hint(t.unknown))
+                }
+                if let Some(r) = r {
+                    body = body
+                        .child(line(p.line))
+                        .child(self.section(t.history))
+                        .child(self.hint(t.history_help));
+                    let mut options = row().gap_2().flex_wrap();
+                    for (value, text) in [
+                        (HistoryAccess::Everything, t.everything),
+                        (HistoryAccess::SinceInvited, t.since_invite),
+                        (HistoryAccess::SinceJoined, t.since_join),
+                        (HistoryAccess::Anyone, t.anyone),
+                    ] {
+                        let on = f.history.or(r.history) == Some(value);
+                        if admin {
+                            options = options
+                                .child(self.choice(text, on, move |s, _, _| s.form.history = Some(value)))
+                        } else if on {
+                            options = options.child(self.hint(text))
+                        }
+                    }
+                    body = body.child(options).child(line(p.line)).child(if dirty {
+                        self.hint(t.switch_context)
+                    } else {
+                        self.protection(id).rounded(px(14.)).bg(rgb(p.panel))
+                    })
+                }
+            }
+            Alerts => {
+                body = body.child(self.hint(t.notify_scope));
+                for (value, text, help) in [
+                    (NotifyMode::All, t.all, t.notify_all),
+                    (NotifyMode::MentionsOnly, t.mentions, t.notify_mentions),
+                    (NotifyMode::Muted, t.muted_room, t.notify_none),
+                ] {
+                    body = body.child(self.option_card(
+                        text,
+                        help,
+                        Some(value) == f.notify.or_else(|| r.map(|r| r.notify)),
+                        move |s, _, _| s.form.notify = Some(value),
+                    ))
+                }
+            }
+            Members => {
+                body = body.child(self.hint(t.manage_members));
+                if dirty {
+                    body = body.child(self.hint(t.switch_context))
+                } else {
+                    for (icon, text, role, banned) in [
+                        ("users", t.members, None, false),
+                        ("shield-check", t.admin, Some(Role::Admin), false),
+                        ("user-round-cog", t.mod_role, Some(Role::Moderator), false),
+                        ("ban", t.bans, None, true),
+                    ] {
+                        let dest = id.clone();
+                        body = body.child(
+                            self.menu(icon, text, move |s, w, cx| {
+                                s.close(w, cx);
+                                s.page(Page::Members(dest.clone()), w, cx);
+                                s.role_filter = role;
+                                s.desk.banned = banned;
+                            })
+                            .bg(rgb(p.panel))
+                            .p_4()
+                            .child(space())
+                            .child(crate::style::icon(
+                                "chevron-right",
+                                18.,
+                                p.sub,
+                            )),
+                        )
+                    }
+                }
+            }
+        }
+        let mut root = row().absolute().inset_0().size_full().occlude().bg(rgb(p.bg)).items_stretch();
+        let mut content =
+            fill().child(self.bar().child(self.title(name, 19.).truncate().flex_1()).child(self.tool(
+                "x",
+                t.close,
+                Self::dismiss,
+            )));
+        if small {
+            content = content.child(nav.bg(rgb(p.side)))
+        } else {
+            root = root.child(nav.bg(rgb(p.side)))
+        }
+        content = content
+            .child(
+                fill()
+                    .id(format!("settings-{:?}", f.settings))
+                    .px_5()
+                    .items_center()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .when_some(self.error, |d, e| d.child(self.error_bar(e)));
+        if dirty {
+            let room = id.clone();
+            let reset = id.clone();
+            let tab = f.settings;
+            content = content.child(
+                row()
+                    .flex_none()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_3()
+                    .p_4()
+                    .bg(rgb(p.panel))
+                    .child(bold(if f.discard { t.discard_changes } else { t.pending_changes }, 15., p.fg))
+                    .when(f.discard, |d| {
+                        d.child(self.btn("", t.cancel, |s, _, _| s.form.discard = false)).child(self.danger(
+                            "trash-2",
+                            t.discard,
+                            Self::close,
+                        ))
+                    })
+                    .when(!f.discard, |d| {
+                        d.child(self.btn("rotate-ccw", t.revert, move |s, w, cx| {
+                            s.show(Dialog::Settings(reset.clone()), w, cx);
+                            s.form.settings = tab
+                        }))
+                        .child(self.primary("check", t.save, move |s, w, cx| s.save_settings(&room, w, cx)))
+                    }),
+            )
+        }
+        div().absolute().inset_0().size_full().child(
+            div().id("manage").size_full().track_focus(&self.layer).tab_group().child(root.child(content)),
+        )
+    }
+}

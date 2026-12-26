@@ -1,10 +1,17 @@
 //! Interface compartilhada pelos executáveis do Salve.
 mod assets;
+mod audio;
+mod panels;
+mod picker;
+mod surface;
+use surface::{Desk, Jump, Pane, context_menu};
 mod call;
 mod chat;
 mod dialogs;
 mod entry;
 mod events;
+mod links;
+mod manage;
 mod messages;
 mod navigation;
 mod paste;
@@ -51,7 +58,11 @@ pub fn open(platform: Rc<dyn Platform>, connected: Connected, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        titlebar: Some(TitlebarOptions { title: Some("Salve".into()), ..Default::default() }),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Salve".into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
         window_min_size: Some(size(px(340.), px(440.))),
         ..Default::default()
     };
@@ -83,6 +94,9 @@ enum Field {
     Search,
     Reason,
     History,
+    PaletteQuery,
+    MemberQuery,
+    DisplayName,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -110,6 +124,17 @@ enum Filter {
 }
 #[derive(Clone)]
 enum Dialog {
+    RoleFilter,
+    Language,
+    Person(Person),
+    React(MessageId),
+    Info(Arc<Message>, bool),
+    Forward(EventId),
+    Report(RoomId, Option<EventId>),
+    Jump,
+    Devices(bool),
+    CategoryMenu(RoomId, Option<RoomId>, String),
+    Protection(RoomId),
     PasswordHelp,
     Provider,
     Register,
@@ -121,6 +146,7 @@ enum Dialog {
     Channel(RoomId),
     Category(RoomId),
     Room(RoomId),
+    SpaceQuick(RoomId),
     Settings(RoomId),
     Moderate(RoomId, UserId),
     Confirm { title: String, detail: String, action: Command },
@@ -153,9 +179,18 @@ struct Draft {
     text: SharedString,
     mode: Compose,
     file: Option<Upload>,
+    extra: Vec<Upload>,
+    tagged: Vec<Person>,
 }
 #[derive(Default)]
 struct Form {
+    settings: manage::Section,
+    discard: bool,
+    history: Option<HistoryAccess>,
+    notify: Option<NotifyMode>,
+    remove_photo: bool,
+    preview: Option<Arc<Image>>,
+    destinations: Vec<RoomId>,
     searched: bool,
     required: bool,
     original: Option<(Arc<str>, Arc<str>)>,
@@ -168,6 +203,16 @@ struct Form {
     category: Option<RoomId>,
 }
 enum Pending {
+    Results(RoomId, u64),
+    JoinCall(RoomId),
+    JoinLink(EventId),
+    SeekEvent(RoomId, EventId),
+    Live(RoomId),
+    Pin(RoomId),
+    Profile(UserId),
+    CopyLink,
+    Seek(Media, u64),
+    Voice(RoomId, Recording, Option<MessageId>),
     Provider,
     People,
     Open(RoomId),
@@ -176,7 +221,6 @@ enum Pending {
     Play(Media, bool),
     Post(RoomId, Draft),
     Navigate(Option<RoomId>),
-    Deafen(bool),
     Recovery,
     Other,
 }
@@ -192,14 +236,18 @@ impl Requests {
         {
             let mut pending = self.pending.borrow_mut();
             // A última pesquisa substitui a anterior mesmo se a resposta nova chegar primeiro.
+            if matches!(op, Pending::Play(..) | Pending::Seek(..)) {
+                pending.retain(|_, v| !matches!(v, Pending::Play(..) | Pending::Seek(..)));
+            }
             if matches!(
                 op,
                 Pending::Navigate(_)
+                    | Pending::JoinCall(_)
+                    | Pending::SeekEvent(..)
+                    | Pending::JoinLink(_)
                     | Pending::People
                     | Pending::Provider
                     | Pending::Open(_)
-                    | Pending::Play(..)
-                    | Pending::Deafen(_)
                     | Pending::Recovery
             ) {
                 pending.retain(|_, earlier| std::mem::discriminant(earlier) != std::mem::discriminant(&op));
@@ -212,9 +260,9 @@ impl Requests {
         self.pending.borrow_mut().remove(&id)
     }
     fn clear_dialog(&self) {
-        self.pending
-            .borrow_mut()
-            .retain(|_, op| !matches!(op, Pending::People | Pending::Recovery | Pending::Navigate(_)));
+        self.pending.borrow_mut().retain(|_, op| {
+            !matches!(op, Pending::People | Pending::Recovery | Pending::Navigate(_) | Pending::JoinLink(_))
+        });
     }
 }
 
@@ -236,7 +284,7 @@ struct Salve {
     stream_ended: bool,
     browser_opened: bool,
     failed_posts: HashMap<RoomId, Vec<Draft>>,
-    expanded_activity: bool,
+    desk: Desk,
     raw_history: Option<Arc<Timeline>>,
     last_locked: Option<usize>,
     weak: WeakEntity<Salve>,
@@ -301,7 +349,6 @@ struct Salve {
     screens: bool,
     audio: ShareAudio,
     thumbs: HashMap<ShareSourceId, Arc<RenderImage>>,
-    deafened: bool,
     preview: bool,
     side_chat: bool,
     expanded: bool,
@@ -329,10 +376,40 @@ impl Salve {
         let theme = platform.read_setting("theme").unwrap_or_else(|| "dark".into());
         let mut fields = HashMap::new();
         use Field::*;
-        for field in [User, Password, Server, Token, Key, Name, Topic, Query, Search, Reason, History] {
+        for field in [
+            User,
+            Password,
+            Server,
+            Token,
+            Key,
+            Name,
+            Topic,
+            Query,
+            Search,
+            Reason,
+            History,
+            PaletteQuery,
+            MemberQuery,
+            DisplayName,
+        ] {
             let state = cx.new(|cx| InputState::new(w, cx).masked(matches!(field, Password | Key)));
             cx.subscribe_in(&state, w, move |this, _, event: &InputEvent, w, cx| {
-                if matches!(event, InputEvent::Change) && matches!(field, Name | Topic) {
+                if matches!(event, InputEvent::Change)
+                    && field == History
+                    && this.desk.pane == Some(Pane::Search)
+                {
+                    this.desk.query_id += 1;
+                    this.desk.query.clear();
+                    this.desk.next = None;
+                    this.desk.results.clear();
+                    this.desk.result_error = None;
+                    this.desk.busy = false;
+                }
+                if matches!(event, InputEvent::Change) && field == PaletteQuery {
+                    this.desk.emoji_hover = None;
+                    this.desk.destination = 0
+                }
+                if matches!(event, InputEvent::Change) && matches!(field, Name | Topic | Reason) {
                     this.form.required = false;
                 }
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -348,8 +425,23 @@ impl Salve {
                             this.send(Command::Recover { key: Secret::new(this.value(Key, cx).as_str()) })
                         }
                         Server => this.discover(w, cx),
-                        Query => this.find_people(cx),
+                        Query if this.dialog.is_some() => this.find_people(cx),
                         History => this.find_message(w, cx),
+                        Topic if matches!(this.dialog, Some(Dialog::Community)) => this.join_address(w, cx),
+                        PaletteQuery if matches!(this.dialog, Some(Dialog::Jump | Dialog::Forward(_))) => {
+                            if matches!(this.dialog, Some(Dialog::Jump))
+                                && this.visit_link(&this.value(PaletteQuery, cx), w, cx)
+                            {
+                                cx.notify();
+                                return;
+                            }
+                            if let Some(room) = this
+                                .jump_rooms(cx, matches!(this.dialog, Some(Dialog::Forward(_))))
+                                .get(this.desk.destination)
+                            {
+                                this.choose_destination(room.id.clone(), w, cx)
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -362,7 +454,10 @@ impl Salve {
         cx.subscribe_in(&composer, w, |this, _, event: &InputEvent, w, cx| {
             match event {
                 InputEvent::PressEnter { shift: false, .. } if this.dialog.is_none() => this.post(w, cx),
-                InputEvent::Change => this.typing(cx),
+                InputEvent::Change => {
+                    this.desk.suggestion = 0;
+                    this.typing(cx)
+                }
                 _ => {}
             }
             cx.notify()
@@ -371,13 +466,12 @@ impl Salve {
         let focus = cx.focus_handle();
         focus.focus(w, cx);
         let updater = platform.updater();
-        cx.set_global(messages::Links(platform.clone()));
         let mut s = Self {
             read_marker: Default::default(),
             stream_ended: Default::default(),
             browser_opened: Default::default(),
             failed_posts: Default::default(),
-            expanded_activity: Default::default(),
+            desk: Desk::new(&*platform),
             raw_history: None,
             last_locked: None,
             weak: cx.weak_entity(),
@@ -452,7 +546,6 @@ impl Salve {
             screens: false,
             audio: ShareAudio::None,
             thumbs: HashMap::new(),
-            deafened: false,
             preview: false,
             side_chat: false,
             expanded: false,
@@ -478,6 +571,7 @@ impl Salve {
         .detach();
         #[cfg(target_arch = "wasm32")]
         paste::listen(w, cx);
+        s.send(Command::RefreshMediaDevices);
         s.apply_theme(cx);
         s.localize(w, cx);
         cx.spawn_in(w, async move |this, cx| {
@@ -585,27 +679,74 @@ impl Salve {
         self.backend.send(id, cmd)
     }
     fn send(&self, cmd: Command) {
+        if matches!(cmd, Command::SetDeafened(_)) && self.call.is_none() {
+            return;
+        }
+        if let Command::JoinCall { room, ring, microphone, camera } = &cmd {
+            self.desk.last_call.replace(Some((room.clone(), *ring, *microphone, *camera)));
+        }
         let op = match &cmd {
+            Command::JoinCall { room, .. } => Pending::JoinCall(room.clone()),
+            Command::SetPinned { room, .. } => Pending::Pin(room.clone()),
             Command::StartDirect(_)
             | Command::CreateGroup { .. }
             | Command::CreateCommunity { .. }
             | Command::CreateCategory { .. }
             | Command::Join(_)
-            | Command::JoinByAddress(_)
             | Command::MakeInviteLink(_) => Pending::Navigate(None),
+            Command::JoinByAddress(url) => links::message_link(url)
+                .map_or(Pending::Navigate(None), |(_, event)| Pending::JoinLink(event)),
             Command::CreateChannel { community, .. } => Pending::Navigate(Some(community.clone())),
             Command::DiscoverProvider { .. } => Pending::Provider,
             Command::FindPeople { .. } => Pending::People,
             Command::Recover { .. } => Pending::Recovery,
-            Command::SetDeafened(b) => Pending::Deafen(*b),
             Command::OpenTimeline(id) => Pending::Open(id.clone()),
+            Command::FocusLatest(id) => Pending::Live(id.clone()),
             _ => Pending::Other,
         };
         self.request(cmd, op)
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
         self.read_visible(w);
+        if let Some(rec) = &self.recorder
+            && !rec.paused()
+        {
+            if self.desk.levels.len() == 32 {
+                self.desk.levels.pop_front();
+            }
+            self.desk.levels.push_back(rec.level().clamp(0., 1.))
+        }
+        if self.chat_visible()
+            && let Some(t) = &self.timeline
+            && !t.items.is_empty()
+            && self.history.viewport_bounds().size.height > px(0.)
+        {
+            let bottom = self.history.logical_scroll_top().item_ix == self.history.item_count()
+                || self
+                    .history
+                    .bounds_for_item(t.items.len())
+                    .is_some_and(|b| b.bottom() <= self.history.viewport_bounds().bottom() + px(1.));
+            if bottom == self.desk.scrolled {
+                self.desk.scrolled = !bottom;
+                if bottom {
+                    self.desk.below = 0
+                }
+                cx.notify()
+            }
+        }
         let now = self.platform.now_ms();
+        if matches!(self.desk.jump,Some(Jump::Shown(_,until)) if until<=now) {
+            self.desk.jump = None;
+            cx.notify()
+        }
+        if self.desk.copied_until != 0 && self.desk.copied_until <= now {
+            self.desk.copied_until = 0;
+            cx.notify()
+        }
+        if self.desk.leave_at.is_some_and(|at| at <= now) {
+            self.desk.leave_at = None;
+            self.play(Sound::LeaveRoom)
+        }
         if self.typing_until.is_some_and(|t| now >= t) {
             self.stop_typing()
         }
@@ -665,9 +806,8 @@ impl Render for Salve {
         self.composer_focused = self.composer.focus_handle(cx).is_focused(w);
         self.width = size.width.into();
         self.height = size.height.into();
-        if !self.chat_visible() && (self.recording_pending || self.recorder.is_some()) {
-            self.cancel_recorder()
-        }
+        self.suspend_recording();
+        self.desk.maximized = w.is_maximized();
         self.update_placeholder(w, cx);
         self.media.generation += 1;
         self.video.begin(self.dialog.is_some(), self.platform.now_ms(), cx);
@@ -685,7 +825,47 @@ impl Render for Salve {
             .text_color(rgb(p.fg))
             .track_focus(&self.focus)
             .capture_action(cx.listener(Self::paste_image))
-            .on_key_down(cx.listener(|s, e: &gpui_kit::KeyDownEvent, w, cx| s.keyboard(e, w, cx)));
+            .capture_action(cx.listener(|s, _: &gpui_kit::component::input::MoveUp, w, cx| {
+                if s.suggestion_key("up", w, cx) || s.edit_last(w, cx) {
+                    cx.stop_propagation();
+                    cx.notify()
+                }
+            }))
+            .capture_action(cx.listener(|s, _: &gpui_kit::component::input::MoveDown, w, cx| {
+                if s.suggestion_key("down", w, cx) {
+                    cx.stop_propagation();
+                    cx.notify()
+                }
+            }))
+            .capture_action(cx.listener(|s, _: &gpui_kit::component::input::Escape, w, cx| {
+                if !s.suggestion_key("escape", w, cx) {
+                    s.back(w, cx)
+                }
+                cx.stop_propagation();
+                cx.notify()
+            }))
+            .capture_action(cx.listener(|s, action: &gpui_kit::component::input::Enter, w, cx| {
+                if !action.shift && s.suggestion_key("enter", w, cx) {
+                    cx.stop_propagation();
+                    cx.notify()
+                }
+            }))
+            .on_mouse_move(cx.listener(|s, e: &gpui_kit::MouseMoveEvent, _, cx| {
+                if s.desk.resizing {
+                    s.desk.width = (f32::from(e.position.x) - 80.).clamp(240., 430.);
+                    cx.notify()
+                }
+            }))
+            .on_mouse_up(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|s, _, _, _| {
+                    if s.desk.resizing {
+                        s.desk.resizing = false;
+                        s.platform.write_setting("sidebar", &s.desk.width.to_string())
+                    }
+                }),
+            )
+            .capture_key_down(cx.listener(|s, e: &gpui_kit::KeyDownEvent, w, cx| s.keyboard(e, w, cx)));
         if !signed {
             root = root.child(self.entry(cx))
         } else {
@@ -727,11 +907,43 @@ impl Render for Salve {
                         ),
                 );
             }
+            if let Some((room, reason)) = &self.desk.failure {
+                root = root.child(self.call_failure(room, *reason))
+            }
+            if let Some(room) = &self.desk.recording
+                && (!self.chat_visible() || self.chat.as_ref() != Some(room))
+                && self.dialog.is_none()
+            {
+                let id = room.clone();
+                root = root.child(
+                    self.menu(
+                        "mic",
+                        format!("{} · {}", self.t.recording, self.name(room)),
+                        move |s, w, cx| s.choose_destination(id.clone(), w, cx),
+                    )
+                    .bg(rgb(p.tint)),
+                )
+            }
             root = root.child(self.workspace(cx));
+        }
+        if self.desk.copied_until > 0 {
+            root = root.child(
+                center().absolute().left_0().right_0().bottom(px(110.)).child(
+                    row()
+                        .px_4()
+                        .py_2()
+                        .rounded(px(18.))
+                        .gap_2()
+                        .bg(rgb(p.panel))
+                        .shadow_lg()
+                        .child(icon("circle-check", 18., p.ok))
+                        .child(bold(self.t.copied, 14., p.fg)),
+                ),
+            );
         }
         if let Some(dialog) = &self.dialog {
             use gpui_kit::{Animation, AnimationExt as _};
-            let modal = self.modal(dialog);
+            let modal = self.modal(dialog, cx);
             root = if self.reduced {
                 root.child(modal)
             } else {
@@ -743,7 +955,14 @@ impl Render for Salve {
             };
         }
         self.video.end(w, cx);
-        root
+        if self.platform.kind() == PlatformKind::Windows {
+            col()
+                .size_full()
+                .child(surface::caption(p, self.t, Some(self.desk.maximized)))
+                .child(root.flex_1().min_h_0())
+        } else {
+            root
+        }
     }
 }
 

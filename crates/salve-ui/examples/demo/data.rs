@@ -94,6 +94,9 @@ fn perms() -> Permissions {
         change_settings: true,
         manage_channels: true,
         join_call: true,
+        pin: true,
+        enable_encryption: true,
+        mention_everyone: true,
     }
 }
 pub fn room(name: &str, kind: RoomKind) -> Room {
@@ -104,10 +107,15 @@ pub fn room(name: &str, kind: RoomKind) -> Room {
         avatar: None,
         kind,
         membership: Membership::Joined,
-        encryption: Encryption::Encrypted,
+        encryption: if flag("aberta") { Encryption::NotEncrypted } else { Encryption::Encrypted },
         unread: 0,
         mentions: 0,
-        muted: false,
+        marked_unread: false,
+        favourite: flag("favorita") && name == "Bia Santos",
+        notify: NotifyMode::All,
+        access: Some(if flag("publica") { Access::Public } else { Access::InviteOnly }),
+        history: Some(HistoryAccess::SinceJoined),
+        pinned: Arc::default(),
         latest: None,
         member_count: 8,
         permissions: perms(),
@@ -143,9 +151,16 @@ pub fn rooms() -> Vec<Arc<Room>> {
         }
         r.avatar = (!flag("iniciais")).then(|| MediaId::new(avatar));
         r.unread = unread;
+        if flag("links") && who == "Café das seis" {
+            r.id = RoomId::new("!cafe:salve.test")
+        }
+        if flag("marcada") && who == "Café das seis" {
+            r.unread = 0;
+            r.marked_unread = true
+        }
         if flag("leitura") && i == 0 {
             r.unread = 4;
-            r.muted = true
+            r.notify = NotifyMode::Muted
         }
         r.latest = Some(Preview {
             sender: Some(user(if who == "Caio Alves" { 4 } else { i })),
@@ -194,6 +209,7 @@ pub fn communities() -> Vec<Arc<Community>> {
         .into_iter()
         .map(|(name, avatar)| {
             Arc::new(Community {
+                access: Some(Access::InviteOnly),
                 id: RoomId::new(format!("!{name}")),
                 name: name.into(),
                 topic: (flag("convite") && avatar == "laje")
@@ -248,6 +264,11 @@ pub fn media(id: &str, name: &str, mime: &str) -> Media {
 pub fn message(i: usize, minute: i64, text: &str) -> Message {
     Message {
         id: MessageId::new(format!("{minute}-{i}")),
+        event: Some(EventId::new(format!("{minute}-{i}"))),
+        pinned: flag("fixadas") && minute > 2,
+        mentions_me: flag("mencao") && minute == 1,
+        mentions: Arc::default(),
+        read_by: Arc::from([user(0), user(1)]),
         sender: user(i),
         mine: i == 4,
         timestamp_ms: NOW - minute * 60000,
@@ -262,11 +283,26 @@ pub fn message(i: usize, minute: i64, text: &str) -> Message {
 }
 pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
     let mut items = vec![TimelineItem::Day { timestamp_ms: NOW }];
+    if id.as_str() == "geral" && flag("atividade") {
+        for i in 0..5 {
+            items.push(TimelineItem::Notice {
+                id: MessageId::new(format!("joined-{i}")),
+                who: user(i),
+                notice: Notice::Joined,
+                timestamp_ms: NOW,
+            })
+        }
+        return items;
+    }
     if id.as_str() == "geral" && flag("nova") {
-        for (i, notice) in
-            [Notice::Created, Notice::Joined, Notice::RoomRenamed("geral".into()), Notice::Joined]
-                .into_iter()
-                .enumerate()
+        for (i, notice) in [
+            Notice::Created,
+            Notice::Joined,
+            Notice::RoomRenamed { old: None, new: "geral".into() },
+            Notice::Joined,
+        ]
+        .into_iter()
+        .enumerate()
         {
             items.push(TimelineItem::Notice {
                 id: MessageId::new(format!("n{i}")),
@@ -337,10 +373,18 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
             (0, 14, "A sala tá aberta, é só entrar."),
             (3, 11, "Já tô na sala!"),
             (0, 2, "Olha só a pista que eu liberei!"),
-            (2, 1, "A da praia? Quero ver essa curva de novo."),
+            (
+                2,
+                1,
+                if flag("mencao") {
+                    "@Ian, quero ver essa curva de novo."
+                } else {
+                    "A da praia? Quero ver essa curva de novo."
+                },
+            ),
             (4, 0, "Freia depois da placa azul!"),
         ],
-        "Café das seis" => &[
+        "Café das seis" | "!cafe:salve.test" => &[
             (7, 72, "Hoje tem café na varanda?"),
             (1, 70, "Levo o bolo! Alguém tem a receita do pão de queijo?"),
             (5, 67, "Tá na mão."),
@@ -352,6 +396,15 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
     };
     for &(i, min, text) in messages {
         let mut m = message(i, min, text);
+        if flag("links") && min == 5 {
+            m.body = Body::Text("https://matrix.to/#/!cafe:salve.test/$bolo".into())
+        }
+        if flag("links") && min == 72 {
+            m.event = Some(EventId::new("$bolo"))
+        }
+        if flag("recibos") {
+            m.read_by = if min == 5 { Arc::from([user(0)]) } else { Arc::default() }
+        }
         match text {
             "game" => m.body = Body::Image(media("game", "Curva do Sol.png", "image/png")),
             "audio" => {
@@ -363,6 +416,7 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
             "pdf" => m.body = Body::File(media("pdf", "Pão de queijo.pdf", "application/pdf")),
             "Essa é a da orla?" => {
                 m.reply_to = Some(Reply {
+                    event: EventId::new("16-0"),
                     id: MessageId::new("16-0"),
                     sender: Some(user(0)),
                     preview: Some(PreviewContent::Text("Consegui liberar a pista nova!".into())),
@@ -374,7 +428,7 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
             m.reactions = Arc::from([Reaction {
                 key: if min == 1 { "🔥" } else { "❤️" }.into(),
                 mine: false,
-                count: if min == 45 { 2 } else { 1 },
+                people: if min == 45 { Arc::from([user(0), user(1)]) } else { Arc::from([user(1)]) },
             }])
         }
         items.push(TimelineItem::Message(Arc::new(m)))
@@ -383,12 +437,15 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
 }
 pub fn call(room: RoomId) -> Call {
     Call {
+        microphone: true,
+        deafened: false,
         room,
         phase: CallPhase::Connected,
         connected_at_ms: Some(NOW - 1122000),
         participants: [4, 0, 3, 2]
             .into_iter()
             .map(|i| Participant {
+                undecryptable: false,
                 person: user(i),
                 device: DeviceId::new(i.to_string()),
                 me: i == 4,

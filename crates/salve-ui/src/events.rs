@@ -13,15 +13,39 @@ pub(super) fn active(w: &Window) -> bool {
         w.is_window_active()
     }
 }
-// A paginação pode chegar sem um quadro intermediário de carregamento.
-// Uma mensagem ao vivo durante a busca não deve deslocar a âncora.
+// Cada linha do tempo tem seus próprios MessageId. O EventId sobrevive à troca.
+// O item zero da lista é o cabeçalho.
+pub(super) fn restore_anchor(
+    old: &Timeline,
+    new: &Timeline,
+    top: gpui_kit::ListOffset,
+) -> Option<gpui_kit::ListOffset> {
+    let first = top.item_ix.saturating_sub(1).min(old.items.len().saturating_sub(1));
+    let positions: HashMap<_, _> = new
+        .items
+        .iter()
+        .enumerate()
+        .filter_map(|(i, item)| match item {
+            TimelineItem::Message(m) => Some((m.event.as_ref()?, i + 1)),
+            _ => None,
+        })
+        .collect();
+    old.items.iter().enumerate().skip(first).find_map(|(i, item)| {
+        let TimelineItem::Message(m) = item else { return None };
+        Some(gpui_kit::ListOffset {
+            item_ix: *positions.get(m.event.as_ref()?)?,
+            offset_in_item: if i + 1 == top.item_ix { top.offset_in_item } else { px(0.) },
+        })
+    })
+}
+
 pub(super) fn prepended(old: &Timeline, new: &Timeline) -> bool {
     let Some(delta) = new.items.len().checked_sub(old.items.len()).filter(|n| *n > 0) else { return false };
-    if let Some((index, id)) = old.items.iter().enumerate().find_map(|(i, v)| match v {
-        TimelineItem::Message(m) => Some((i, &m.id)),
+    if let Some((index, first)) = old.items.iter().enumerate().find_map(|(i, v)| match v {
+        TimelineItem::Message(m) => Some((i, m)),
         _ => None,
     }) {
-        return matches!(new.items.get(index+delta),Some(TimelineItem::Message(m)) if m.id==*id);
+        return matches!(new.items.get(index+delta),Some(TimelineItem::Message(m)) if messages::same_message(first,m));
     }
     matches!(old.history, History::Loading)
 }
@@ -111,6 +135,9 @@ impl Salve {
             return;
         }
         let Some(t) = &self.timeline else { return };
+        if t.focus.is_some() {
+            return;
+        }
         let Some(last) = t.items.last() else { return };
         let stamp = match last {
             TimelineItem::Message(m) => m.timestamp_ms,
@@ -198,6 +225,12 @@ impl Salve {
                 if self.chat.as_ref().is_some_and(|id| !rooms.iter().any(|r| &r.id == id && r.unread > 0)) {
                     self.read_marker = None;
                 }
+                if self.desk.pane == Some(Pane::Pins)
+                    && let Some(current) = self.current()
+                    && rooms.iter().any(|r| r.id == current.id && r.pinned != current.pinned)
+                {
+                    self.load_pins(current.id.clone())
+                }
                 let old = self.current().map(|r| (r.id.clone(), r.membership.clone()));
                 if self.rooms.is_empty()
                     && !rooms.is_empty()
@@ -241,20 +274,48 @@ impl Salve {
                 }
             }
             Event::Members { room, members } => {
-                if self.page == Page::Members(room) {
+                if self.desk.member_room.as_ref() == Some(&room) {
                     self.members = Some(members)
                 }
             }
             Event::Timeline(t) => {
                 if self.chat.as_ref() == Some(&t.room) {
                     self.raw_history = Some(t.clone());
-                    let t = messages::project(t, self.expanded_activity);
+                    let t = messages::project(t);
                     self.open_error = None;
-                    if let Some(old) = self.timeline.as_ref() {
+                    if self.timeline.as_ref().is_some_and(|old| old.focus != t.focus) {
+                        let anchor = if t.focus.is_none() && !self.desk.to_live {
+                            // A lista alinhada ao fim guarda um índice depois do último item.
+                            if self.history.logical_scroll_top().item_ix == self.history.item_count() {
+                                self.history.scroll_by(-self.history.viewport_bounds().size.height);
+                            }
+                            self.timeline
+                                .as_ref()
+                                .and_then(|old| restore_anchor(old, &t, self.history.logical_scroll_top()))
+                        } else {
+                            None
+                        };
+                        self.history.reset(t.items.len() + 1);
+                        if t.focus.is_none() {
+                            self.desk.to_live = false;
+                            if let Some(top) = anchor {
+                                self.history.scroll_to(top)
+                            } else {
+                                self.history.scroll_to_end()
+                            }
+                        }
+                    } else if let Some(old) = self.timeline.as_ref() {
                         let before = old.items.len();
                         let after = t.items.len();
+                        let older = after > before && prepended(old, &t);
+                        if self.desk.scrolled && t.focus.is_none() && after > before && !older {
+                            self.desk.below += t.items[before..]
+                                .iter()
+                                .filter(|m| matches!(m, TimelineItem::Message(_)))
+                                .count()
+                        }
                         if before != after {
-                            if after > before && prepended(old, &t) {
+                            if older {
                                 let top = self.history.logical_scroll_top();
                                 self.history.splice(1..1, after - before);
                                 if top.item_ix == 0 && before > 0 {
@@ -270,6 +331,12 @@ impl Salve {
                                     });
                                 }
                             } else {
+                                if after > before
+                                    && t.focus.is_some()
+                                    && self.history.logical_scroll_top().item_ix == self.history.item_count()
+                                {
+                                    self.history.scroll_by(-self.history.viewport_bounds().size.height);
+                                }
                                 self.history
                                     .splice(before.min(after) + 1..before + 1, after.saturating_sub(before));
                             }
@@ -287,12 +354,23 @@ impl Salve {
                     } else {
                         self.receipts.remove(&t.room);
                     }
+                    if let Some(Dialog::Message(m) | Dialog::Info(m, _)) = &mut self.dialog
+                        && let Some(updated) = t.items.iter().find_map(|item| match item {
+                            TimelineItem::Message(next) if messages::same_message(m, next) => Some(next),
+                            _ => None,
+                        })
+                    {
+                        *m = updated.clone();
+                    }
                     self.last_locked = t.items.iter().rposition(messages::locked);
                     self.timeline = Some(t);
+                    self.after_timeline();
                 }
             }
             Event::Notify(n) => {
-                if self.room(&n.room).is_some_and(|r| r.muted) {
+                if self.room(&n.room).is_some_and(|r| {
+                    r.notify == NotifyMode::Muted || (r.notify == NotifyMode::MentionsOnly && !n.mention)
+                }) {
                     return;
                 }
                 if active(w) && self.chat.as_ref() == Some(&n.room) && self.chat_visible() {
@@ -312,6 +390,16 @@ impl Salve {
                 }
             }
             Event::CallNotAnswered { room, reason } => self.unanswered = Some((room, reason)),
+            Event::Ignored(list) => self.desk.ignored = list,
+            Event::CallFailed { room, failure } => {
+                self.requests
+                    .pending
+                    .borrow_mut()
+                    .retain(|_, op| !matches!(op,Pending::JoinCall(id) if id==&room));
+                self.desk.failure = Some((room, failure.kind));
+                self.desk.leave_at = None;
+                self.disconnected_sound()
+            }
             Event::Call(call) => self.call_changed(call, w, cx),
             Event::IncomingCall(v) => {
                 if let Some(call) = &v
@@ -330,19 +418,62 @@ impl Salve {
                 self.ringing()
             }
             Event::SharePicker(picker) => self.refresh_picker(picker, cx),
-            Event::MediaDevices(v) => self.devices = v,
+            Event::MediaDevices(v) => {
+                if v.speaker != self.devices.speaker || !self.desk.output_applied {
+                    self.platform.set_output_device(v.speaker.as_ref());
+                    self.desk.output_applied = true;
+                }
+                self.devices = v
+            }
             Event::Finished { request, result } => {
                 let Some(pending) = self.requests.finish(request) else { return };
                 match result {
                     Ok(v) => self.outcome(pending, v, w, cx),
                     Err(f) => match pending {
                         Pending::Media(id) => self.media.fail(id),
+                        Pending::Results(room, n) => {
+                            if self.desk.query_id == n && self.chat.as_ref() == Some(&room) {
+                                self.desk.busy = false;
+                                self.desk.result_error = Some(f.kind)
+                            }
+                        }
+                        Pending::JoinCall(room) => {
+                            if self.desk.failure.is_none()
+                                && self.desk.last_call.borrow().as_ref().is_some_and(|v| v.0 == room)
+                            {
+                                self.desk.failure = Some((room, f.kind))
+                            }
+                        }
+                        Pending::SeekEvent(room, event) => {
+                            if self.chat.as_ref() == Some(&room)
+                                && matches!(&self.desk.jump,Some(Jump::Requested(id)) if *id==event)
+                            {
+                                self.desk.jump = None;
+                                self.error = Some(f.kind)
+                            }
+                        }
+                        Pending::Voice(room, rec, reply) => {
+                            if self.chat.as_ref() == Some(&room) {
+                                self.desk.to_live = false
+                            }
+                            self.desk.failed_voice.push((room, rec, reply));
+                            self.error = Some(f.kind)
+                        }
+                        Pending::Live(room) => {
+                            if self.chat.as_ref() == Some(&room) {
+                                self.desk.to_live = false;
+                                self.error = Some(f.kind)
+                            }
+                        }
                         Pending::Open(room) => {
                             if self.chat.as_ref() == Some(&room) {
                                 self.open_error = Some(f.kind)
                             }
                         }
                         Pending::Post(room, draft) => {
+                            if self.chat.as_ref() == Some(&room) {
+                                self.desk.to_live = false
+                            }
                             self.failed_post(room, draft, w, cx);
                             self.error = Some(f.kind)
                         }
@@ -377,6 +508,7 @@ impl Salve {
         self.ringing();
         self.platform.player().pause();
         self.cancel_recorder();
+        self.desk = Desk::new(&*self.platform);
         self.media.clear(cx);
         self.compose = Compose::New;
         self.set_attachment(None, cx);
@@ -388,10 +520,37 @@ impl Salve {
 
     fn outcome(&mut self, op: Pending, v: Outcome, w: &mut Window, cx: &mut Cx) {
         match v {
+            Outcome::Messages(found) => {
+                if let Pending::Results(room, n) = op
+                    && self.chat.as_ref() == Some(&room)
+                    && n == self.desk.query_id
+                {
+                    let scan = found.items.is_empty()
+                        && self.desk.pane == Some(Pane::Search)
+                        && found.next.is_some()
+                        && found.next != self.desk.next;
+                    self.desk.results.extend(found.items.iter().cloned());
+                    self.desk.next = found.next;
+                    self.desk.busy = false;
+                    if scan {
+                        self.search_page(true, cx)
+                    }
+                }
+            }
+            Outcome::Profile(p) => {
+                if matches!(&self.dialog,Some(Dialog::Person(v)) if v.id==p.person.id)
+                    && matches!(op,Pending::Profile(id) if id==p.person.id)
+                {
+                    self.desk.profile = Some(p)
+                }
+            }
+            Outcome::Link(url) if matches!(op, Pending::CopyLink) => self.copy_text(url.to_string(), cx),
             Outcome::Done => match op {
                 Pending::Recovery if matches!(self.dialog, Some(Dialog::Recover)) => self.close(w, cx),
-                Pending::Deafen(v) => self.deafened = v,
-                Pending::Post(room, _) if self.chat.as_ref() == Some(&room) => self.history.scroll_to_end(),
+                Pending::Pin(id) if self.chat.as_ref() == Some(&id) && self.desk.pane == Some(Pane::Pins) => {
+                    self.load_pins(id)
+                }
+
                 _ => {}
             },
             Outcome::Provider(p) => {
@@ -406,20 +565,28 @@ impl Salve {
                 }
             }
             Outcome::Room(_) | Outcome::Link(_)
-                if !matches!(op, Pending::Navigate(_)) || matches!(self.dialog, Some(Dialog::Key(_))) => {}
+                if !matches!(op, Pending::Navigate(_) | Pending::JoinLink(_))
+                    || matches!(self.dialog, Some(Dialog::Key(_))) => {}
             Outcome::Room(id) => {
                 self.close(w, cx);
                 if self.space(&id).is_some() {
                     self.choose_space(id, w, cx)
                 } else {
-                    let Pending::Navigate(parent) = op else { return };
+                    let (parent, event) = match op {
+                        Pending::Navigate(p) => (p, None),
+                        Pending::JoinLink(e) => (None, Some(e)),
+                        _ => return,
+                    };
                     self.community = parent.or_else(|| {
                         self.communities
                             .iter()
                             .find(|s| s.categories.iter().any(|cat| cat.channels.iter().any(|c| c.id == id)))
                             .map(|s| s.id.clone())
                     });
-                    self.open_chat(id, w, cx)
+                    self.open_chat(id, w, cx);
+                    if let Some(event) = event {
+                        self.jump(event)
+                    }
                 }
             }
             Outcome::People(v) => {
@@ -448,6 +615,11 @@ impl Salve {
                     })
                     .detach()
                 }
+                Pending::Seek(m, pos) => {
+                    let player = self.platform.player();
+                    player.play_audio(m.id.as_str(), &m.mime, bytes, pos);
+                    player.set_speed(audio::SPEEDS[self.desk.speed])
+                }
                 Pending::Play(media, video) => {
                     let player = self.platform.player();
                     if video {
@@ -459,7 +631,8 @@ impl Salve {
                                 s.id.as_ref() == media.id.as_str() && Some(s.position_ms) < media.duration_ms
                             })
                             .map_or(0, |s| s.position_ms);
-                        player.play_audio(media.id.as_str(), &media.mime, bytes, position)
+                        player.play_audio(media.id.as_str(), &media.mime, bytes, position);
+                        player.set_speed(audio::SPEEDS[self.desk.speed])
                     }
                 }
                 _ => {}

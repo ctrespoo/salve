@@ -26,13 +26,11 @@ pub enum OpusError {
 /// Codificador de voz mono que escreve um arquivo Ogg em memória.
 pub struct VoiceEncoder {
     encoder: NonNull<unsafe_libopus::OpusEncoder>,
-    ogg: PacketWriter<'static, Vec<u8>>,
     pending: Vec<f32>,
-    /// Um quadro pronto é retido para que o último possa ser marcado como fim.
-    held: Option<Vec<u8>>,
+    /// Quadros prontos. O arquivo é montado na hora, para uma prévia não encerrar a gravação.
+    packets: Vec<Box<[u8]>>,
     lookahead: u64,
     samples: u64,
-    frames: u64,
 }
 
 impl VoiceEncoder {
@@ -62,30 +60,26 @@ impl VoiceEncoder {
                 unsafe_libopus::varargs!(&mut lookahead),
             );
         }
-        let mut encoder = Self {
+        Ok(Self {
             encoder,
-            ogg: PacketWriter::new(Vec::new()),
             pending: Vec::with_capacity(FRAME * 2),
-            held: None,
+            packets: Vec::new(),
             lookahead: u64::try_from(lookahead).unwrap_or(0),
             samples: 0,
-            frames: 0,
-        };
-        encoder.write_headers()?;
-        Ok(encoder)
+        })
     }
 
-    fn write_headers(&mut self) -> Result<(), OpusError> {
+    fn write_headers(&self, ogg: &mut PacketWriter<'_, Vec<u8>>) -> Result<(), OpusError> {
         let mut head = b"OpusHead\x01\x01".to_vec();
         head.extend_from_slice(&u16::try_from(self.lookahead).unwrap_or(0).to_le_bytes());
         head.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
         head.extend_from_slice(&[0, 0, 0]);
-        self.ogg.write_packet(head, SERIAL, PacketWriteEndInfo::EndPage, 0)?;
+        ogg.write_packet(head, SERIAL, PacketWriteEndInfo::EndPage, 0)?;
         let mut tags = b"OpusTags".to_vec();
         tags.extend_from_slice(&5u32.to_le_bytes());
         tags.extend_from_slice(b"Salve");
         tags.extend_from_slice(&0u32.to_le_bytes());
-        self.ogg.write_packet(tags, SERIAL, PacketWriteEndInfo::EndPage, 0)?;
+        ogg.write_packet(tags, SERIAL, PacketWriteEndInfo::EndPage, 0)?;
         Ok(())
     }
 
@@ -116,27 +110,44 @@ impl VoiceEncoder {
             )
         };
         packet.truncate(usize::try_from(length).map_err(|_| OpusError::Codec(length))?);
-        if let Some(previous) = self.held.replace(packet) {
-            self.frames += 1;
-            let granule = self.frames * FRAME as u64;
-            self.ogg.write_packet(previous, SERIAL, PacketWriteEndInfo::NormalPacket, granule)?;
-        }
+        self.packets.push(packet.into_boxed_slice());
         Ok(())
+    }
+
+    fn encoded(&self) -> u64 {
+        self.packets.len() as u64 * FRAME as u64
+    }
+
+    /// O arquivo com os quadros prontos, terminando na amostra `end`.
+    fn file(&self, end: u64) -> Result<Vec<u8>, OpusError> {
+        let mut ogg = PacketWriter::new(Vec::new());
+        self.write_headers(&mut ogg)?;
+        for (index, packet) in self.packets.iter().enumerate() {
+            let (info, granule) = if index + 1 == self.packets.len() {
+                (PacketWriteEndInfo::EndStream, end)
+            } else {
+                (PacketWriteEndInfo::NormalPacket, (index as u64 + 1) * FRAME as u64)
+            };
+            ogg.write_packet(&packet[..], SERIAL, info, granule)?;
+        }
+        Ok(std::mem::take(ogg.inner_mut()))
+    }
+
+    /// O que já foi codificado, sem encerrar.
+    pub fn preview(&self) -> Result<Vec<u8>, OpusError> {
+        self.file(self.encoded())
     }
 
     /// Completa o último quadro e devolve o arquivo.
     pub fn finish(mut self) -> Result<Vec<u8>, OpusError> {
         let end = self.samples + self.lookahead;
         // Silêncio suficiente para escoar o atraso do codificador.
-        while self.frames * (FRAME as u64) + u64::from(self.held.is_some()) * (FRAME as u64) < end {
+        while self.encoded() < end {
             self.pending.resize(FRAME, 0.0);
             self.encode(0)?;
             self.pending.clear();
         }
-        if let Some(last) = self.held.take() {
-            self.ogg.write_packet(last, SERIAL, PacketWriteEndInfo::EndStream, end)?;
-        }
-        Ok(std::mem::take(self.ogg.inner_mut()))
+        self.file(end)
     }
 }
 

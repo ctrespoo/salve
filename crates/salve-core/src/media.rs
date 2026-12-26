@@ -9,7 +9,7 @@ use matrix_sdk::{
     Client,
     attachment::Thumbnail,
     media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings},
-    ruma::{MxcUri, OwnedMxcUri, UInt, events::room::MediaSource},
+    ruma::{MxcUri, OwnedMxcUri, UInt, events::room::MediaSource, media::Method},
 };
 use salve_api::{Failure, FailureKind, MediaId, Outcome, Upload};
 use std::{cell::RefCell, collections::HashMap, io::Cursor};
@@ -58,7 +58,12 @@ impl Session {
         let (source, side) = entry.ok_or_else(|| error::not_found(id))?;
         let format = side.map_or(MediaFormat::File, |side| {
             let side = UInt::from(side);
-            MediaFormat::Thumbnail(MediaThumbnailSettings::new(side, side))
+            let mut settings = MediaThumbnailSettings::new(side, side);
+            // Avatar é quadrado: cortar, em vez de entregar na proporção do original.
+            if id.as_str().starts_with('a') {
+                settings.method = Method::Crop;
+            }
+            MediaFormat::Thumbnail(settings)
         });
         let request = MediaRequestParameters { source, format };
         let bytes = self.client.media().get_media_content(&request, true).await.map_err(error::sdk)?;

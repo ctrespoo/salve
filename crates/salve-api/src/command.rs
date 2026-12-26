@@ -93,10 +93,41 @@ pub enum Command {
         topic: Option<Arc<str>>,
         access: Option<Access>,
     },
-    SetMuted {
+    SetRoomAvatar {
         room: RoomId,
-        muted: bool,
+        image: Option<Upload>,
     },
+    /// Não há como desfazer. A interface confirma antes.
+    EnableEncryption(RoomId),
+    SetHistoryAccess {
+        room: RoomId,
+        history: HistoryAccess,
+    },
+    SetNotifications {
+        room: RoomId,
+        mode: NotifyMode,
+    },
+    SetFavourite {
+        room: RoomId,
+        favourite: bool,
+    },
+    SetUnread {
+        room: RoomId,
+        unread: bool,
+    },
+    /// Denuncia a mensagem ou, sem `event`, a sala inteira aos responsáveis pelo servidor.
+    Report {
+        room: RoomId,
+        event: Option<EventId>,
+        reason: Arc<str>,
+    },
+    /// As mensagens de quem é ignorado somem. Atualiza `Event::Ignored`.
+    SetIgnored {
+        user: UserId,
+        ignored: bool,
+    },
+    /// Responde `Outcome::Profile`.
+    LoadProfile(UserId),
     /// Passa a receber `Event::Members` desta sala.
     WatchMembers(RoomId),
     UnwatchMembers(RoomId),
@@ -125,6 +156,38 @@ pub enum Command {
     OpenTimeline(RoomId),
     CloseTimeline(RoomId),
     LoadOlder(RoomId),
+    /// Só tem efeito quando a linha do tempo está em um ponto antigo.
+    LoadNewer(RoomId),
+    /// Leva a linha do tempo aberta até a mensagem, com as que estão em volta dela.
+    FocusMessage {
+        room: RoomId,
+        event: EventId,
+    },
+    /// Volta às mensagens mais recentes.
+    FocusLatest(RoomId),
+    /// Da mais nova para a mais antiga. `from` continua uma busca. Responde `Outcome::Messages`.
+    SearchMessages {
+        room: RoomId,
+        query: Arc<str>,
+        from: Option<Arc<str>>,
+    },
+    /// Responde `Outcome::Messages`.
+    LoadPinned(RoomId),
+    SetPinned {
+        room: RoomId,
+        event: EventId,
+        pinned: bool,
+    },
+    /// Responde `Outcome::Link`.
+    MakeMessageLink {
+        room: RoomId,
+        event: EventId,
+    },
+    Forward {
+        from: RoomId,
+        message: MessageId,
+        to: Vec<RoomId>,
+    },
     MarkRead(RoomId),
     SetTyping {
         room: RoomId,
@@ -133,6 +196,7 @@ pub enum Command {
     SendText {
         room: RoomId,
         text: Arc<str>,
+        mentions: Mentions,
         reply_to: Option<MessageId>,
     },
     SendFile {
@@ -150,6 +214,7 @@ pub enum Command {
         room: RoomId,
         message: MessageId,
         text: Arc<str>,
+        mentions: Mentions,
     },
     DeleteMessage {
         room: RoomId,
@@ -207,6 +272,14 @@ pub enum Command {
     SelectMicrophone(Option<MediaDeviceId>),
     SelectSpeaker(Option<MediaDeviceId>),
     SelectCamera(Option<MediaDeviceId>),
+}
+
+/// Quem o texto cita. No texto, cada pessoa aparece como `@nome`, e a sala inteira, como `@sala` ou
+/// `@room`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Mentions {
+    pub people: Vec<Person>,
+    pub everyone: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

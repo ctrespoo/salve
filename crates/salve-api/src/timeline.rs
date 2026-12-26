@@ -1,4 +1,4 @@
-use crate::{Failure, MediaId, MessageId, Person, RoomId};
+use crate::{EventId, Failure, MediaId, MessageId, Person, PreviewContent, RoomId};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -7,6 +7,10 @@ pub struct Timeline {
     /// Do mais antigo para o mais novo.
     pub items: Arc<[TimelineItem]>,
     pub history: History,
+    /// Mensagem que levou a linha do tempo a um ponto antigo. `None` nas mais recentes.
+    pub focus: Option<EventId>,
+    /// Mensagens mais novas que as de `items`. Nas mais recentes, sempre `Complete`.
+    pub newer: History,
     pub typing: Arc<[Person]>,
 }
 
@@ -14,7 +18,7 @@ pub struct Timeline {
 pub enum History {
     Idle,
     Loading,
-    /// Não há mensagens mais antigas.
+    /// Não há mais nada nesta direção.
     Complete,
     Failed(Failure),
 }
@@ -42,18 +46,50 @@ pub enum Notice {
     Joined,
     Left,
     Invited(Person),
+    InviteDeclined,
     Removed(Person),
     Banned(Person),
-    RoomRenamed(Arc<str>),
+    Unbanned(Person),
+    RoomRenamed {
+        old: Option<Arc<str>>,
+        new: Arc<str>,
+    },
     TopicChanged(Arc<str>),
+    RoomAvatarChanged,
+    /// Permissões, acesso, histórico ou endereço.
+    SettingsChanged,
+    PinsChanged,
     EncryptionEnabled,
     CallStarted,
-    ProfileChanged,
+    /// `None`: sem nome próprio.
+    NameChanged {
+        old: Option<Arc<str>>,
+        new: Option<Arc<str>>,
+    },
+    AvatarChanged,
+}
+
+/// Resultado de busca ou mensagem fixada.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoundMessage {
+    pub event: EventId,
+    pub sender: Person,
+    pub timestamp_ms: i64,
+    pub content: PreviewContent,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FoundMessages {
+    pub items: Arc<[FoundMessage]>,
+    /// Continua a busca. `None` quando toda a conversa foi percorrida.
+    pub next: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
     pub id: MessageId,
+    /// `None` até o servidor aceitar a mensagem.
+    pub event: Option<EventId>,
     pub sender: Person,
     pub mine: bool,
     pub timestamp_ms: i64,
@@ -61,6 +97,12 @@ pub struct Message {
     pub reply_to: Option<Reply>,
     pub reactions: Arc<[Reaction]>,
     pub edited: bool,
+    pub pinned: bool,
+    /// Pessoas citadas. No texto aparecem como `@nome` ou pelo ID.
+    pub mentions: Arc<[Person]>,
+    pub mentions_me: bool,
+    /// Quem leu até esta mensagem, sem esta conta.
+    pub read_by: Arc<[Person]>,
     pub delivery: Delivery,
     pub can_edit: bool,
     pub can_delete: bool,
@@ -99,15 +141,16 @@ pub struct Media {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reply {
     pub id: MessageId,
+    pub event: EventId,
     pub sender: Option<Person>,
     /// `None` enquanto a mensagem original não foi carregada.
-    pub preview: Option<crate::PreviewContent>,
+    pub preview: Option<PreviewContent>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reaction {
     pub key: Arc<str>,
-    pub count: u32,
+    pub people: Arc<[Person]>,
     pub mine: bool,
 }
 

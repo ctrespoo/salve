@@ -79,6 +79,8 @@ pub enum EngineEvent {
     Quality(CallQuality),
     /// Falta a chave para decifrar o que este participante envia.
     MissingKey(ParticipantId),
+    /// A chave que faltava chegou.
+    KeyRecovered(ParticipantId),
     /// Estado real do próprio microfone.
     Microphone(bool),
     /// A própria câmera: a faixa serve para mostrar a prévia.

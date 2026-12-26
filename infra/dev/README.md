@@ -29,6 +29,21 @@ $env:SALVE_E2E = "localhost:18008"
 cargo test -p salve-core --test scenario -- --ignored --nocapture --test-threads=1
 ```
 
+### Chamadas
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -WithSfu
+cargo build -p salve-core --example call_client
+cargo build -p salve-core --example call_web --target wasm32-unknown-unknown
+node crates/salve-core/tests/calls/run.mjs        # precisa do playwright-core de salve-calls/tests/interop
+$env:SALVE_TLS = "1"; node crates/salve-core/tests/calls/run.mjs
+```
+
+Com `SALVE_TLS=1` o roteiro sobe o `tls-proxy.mjs`: tudo passa por `https://` e `wss://` com uma
+autoridade própria (em `.data/tls`, gerada com o `openssl` do PATH) e o provedor recusa eventos
+adiados (MSC4140), como muitos provedores reais. A conexão com o homeserver continua em `http://`: o
+matrix-sdk só confia no repositório de certificados do Windows.
+
 A entrada OAuth (`--test browser_login`) pede também `up.ps1 -Mas`, `SALVE_E2E_OAUTH=localhost:18009`
 e `SALVE_PUPPETEER` apontando para a pasta `node_modules/puppeteer-core` (`npm i puppeteer-core`
 em qualquer pasta temporária).

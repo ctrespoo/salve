@@ -1,4 +1,4 @@
-use crate::{MediaId, RoomId, UserId};
+use crate::{EventId, MediaId, RoomId, UserId};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,7 +29,14 @@ pub struct Room {
     pub encryption: Encryption,
     pub unread: u32,
     pub mentions: u32,
-    pub muted: bool,
+    /// A pessoa marcou a conversa como não lida, sem haver mensagem nova.
+    pub marked_unread: bool,
+    pub favourite: bool,
+    pub notify: NotifyMode,
+    /// `None` quando a regra da sala não corresponde a nenhuma opção do Salve.
+    pub access: Option<Access>,
+    pub history: Option<HistoryAccess>,
+    pub pinned: Arc<[EventId]>,
     pub latest: Option<Preview>,
     pub member_count: u32,
     pub permissions: Permissions,
@@ -112,6 +119,38 @@ pub struct Permissions {
     pub change_settings: bool,
     pub manage_channels: bool,
     pub join_call: bool,
+    pub enable_encryption: bool,
+    pub pin: bool,
+    /// Citar a sala inteira.
+    pub mention_everyone: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotifyMode {
+    All,
+    MentionsOnly,
+    Muted,
+}
+
+/// A partir de quando um novo participante lê a conversa.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryAccess {
+    /// Tudo, para quem participa.
+    Everything,
+    SinceInvited,
+    SinceJoined,
+    /// Tudo, até para quem não participa.
+    Anyone,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    pub person: Person,
+    pub presence: Presence,
+    pub ignored: bool,
+    /// A identidade desta pessoa foi confirmada por esta conta.
+    pub verified: bool,
+    pub shared_rooms: Arc<[RoomId]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -121,6 +160,7 @@ pub struct Community {
     pub topic: Option<Arc<str>>,
     pub avatar: Option<MediaId>,
     pub membership: Membership,
+    pub access: Option<Access>,
     pub member_count: u32,
     pub permissions: Permissions,
     /// Na ordem definida pelos responsáveis.

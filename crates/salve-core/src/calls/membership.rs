@@ -25,7 +25,7 @@ pub(super) const RESTART_EVERY_MS: i64 = 4_000;
 /// Validade anunciada quando o servidor cuida da saída de quem sumiu.
 const EXPIRES_MS: i64 = 4 * 60 * 60 * 1000;
 /// Sem eventos adiados a validade é curta, para um aparelho que caiu não ficar horas na chamada.
-const SHORT_EXPIRES_MS: i64 = 10 * 60 * 1000;
+const SHORT_EXPIRES_MS: i64 = 5 * 60 * 1000;
 /// Renova a participação esta margem antes de vencer.
 const RENEW_MARGIN_MS: i64 = 2 * 60 * 1000;
 

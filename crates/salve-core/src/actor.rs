@@ -316,7 +316,15 @@ async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {
         C::UpdateRoom { room, name, topic, access } => {
             ctx.session()?.update_room(&room, name, topic, access).await
         }
-        C::SetMuted { room, muted } => ctx.session()?.set_muted(&room, muted).await,
+        C::SetRoomAvatar { room, image } => ctx.session()?.set_room_avatar(&room, image).await,
+        C::EnableEncryption(room) => ctx.session()?.enable_encryption(&room).await,
+        C::SetHistoryAccess { room, history } => ctx.session()?.set_history_access(&room, history).await,
+        C::SetNotifications { room, mode } => ctx.session()?.set_notifications(&room, mode).await,
+        C::SetFavourite { room, favourite } => ctx.session()?.set_favourite(&room, favourite).await,
+        C::SetUnread { room, unread } => ctx.session()?.set_unread(&room, unread).await,
+        C::Report { room, event, reason } => ctx.session()?.report(&room, event.as_ref(), &reason).await,
+        C::SetIgnored { user, ignored } => people::set_ignored(&ctx.session()?, &user, ignored).await,
+        C::LoadProfile(user) => people::load_profile(&*ctx.session()?, &user).await,
         C::WatchMembers(room) => ctx.session()?.watch_members(ctx, &room),
         C::UnwatchMembers(room) => ctx.session()?.unwatch_members(&room),
         C::SetRole { room, user, role } => ctx.session()?.set_role(&room, &user, role).await,
@@ -327,19 +335,31 @@ async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {
         C::OpenTimeline(room) => ctx.session()?.open_timeline(ctx, &room).await,
         C::CloseTimeline(room) => ctx.session()?.close_timeline(&room).await,
         C::LoadOlder(room) => ctx.session()?.load_older(&room).await,
+        C::LoadNewer(room) => ctx.session()?.load_newer(ctx, &room).await,
+        C::FocusMessage { room, event } => ctx.session()?.focus_message(ctx, &room, &event).await,
+        C::FocusLatest(room) => ctx.session()?.focus_latest(ctx, &room).await,
+        C::SearchMessages { room, query, from } => {
+            ctx.session()?.search_messages(&room, &query, from.as_deref()).await
+        }
+        C::LoadPinned(room) => ctx.session()?.load_pinned(&room).await,
+        C::SetPinned { room, event, pinned } => ctx.session()?.set_pinned(&room, &event, pinned).await,
+        C::MakeMessageLink { room, event } => ctx.session()?.message_link(&room, &event).await,
+        C::Forward { from, message, to } => ctx.session()?.forward(ctx, &from, &message, &to).await,
         C::MarkRead(room) => ctx.session()?.mark_read(&room).await,
         C::SetTyping { room, typing } => ctx.session()?.set_typing(&room, typing).await,
-        C::SendText { room, text, reply_to } => {
-            ctx.session()?.send_text(&room, &text, reply_to.as_ref()).await
+        C::SendText { room, text, mentions, reply_to } => {
+            ctx.session()?.send_text(ctx, &room, &text, &mentions, reply_to.as_ref()).await
         }
         C::SendFile { room, file, caption, reply_to } => {
             let session = ctx.session()?;
-            session.send_file(&room, file, caption.as_deref(), reply_to.as_ref()).await
+            session.send_file(ctx, &room, file, caption.as_deref(), reply_to.as_ref()).await
         }
         C::SendVoice { room, recording, reply_to } => {
-            ctx.session()?.send_voice(&room, recording, reply_to.as_ref()).await
+            ctx.session()?.send_voice(ctx, &room, recording, reply_to.as_ref()).await
         }
-        C::EditMessage { room, message, text } => ctx.session()?.edit_message(&room, &message, &text).await,
+        C::EditMessage { room, message, text, mentions } => {
+            ctx.session()?.edit_message(&room, &message, &text, &mentions).await
+        }
         C::DeleteMessage { room, message, reason } => {
             ctx.session()?.delete_message(&room, &message, reason.as_deref()).await
         }

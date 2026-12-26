@@ -11,6 +11,34 @@ pub struct Demo {
     members: RefCell<Vec<Member>>,
     devices: RefCell<MediaDevices>,
     serial: Cell<u64>,
+    muted_by_deafen: Cell<bool>,
+    past: RefCell<Option<RoomId>>,
+}
+fn older_page() -> Vec<TimelineItem> {
+    [
+        "A pista já abriu?",
+        "Já! A largada é na orla.",
+        "Qual é a primeira curva?",
+        "Treino de sábado · Curva do Sol",
+        "Vou testar o carro novo.",
+        "Avisa quando entrar!",
+        "Já estou na sala.",
+        "Bom treino!",
+        "Nos vemos na pista.",
+        "Vou chamar a Yumi.",
+        "Entrei também.",
+        "Bora!",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, text)| {
+        let mut m = message(if i % 2 == 0 { 4 } else { 0 }, 430 - i as i64 * 10, text);
+        if i == 3 {
+            m.event = Some(EventId::new("old"))
+        }
+        TimelineItem::Message(Arc::new(m))
+    })
+    .collect()
 }
 impl Demo {
     pub fn new(tx: UnboundedSender<Event>) -> Self {
@@ -24,13 +52,26 @@ impl Demo {
             account: RefCell::new(account()),
             members: RefCell::new(members().to_vec()),
             devices: RefCell::new(MediaDevices {
+                speakers: Arc::from([
+                    MediaDevice { id: MediaDeviceId::new("fonte-1"), name: "Headset".into() },
+                    MediaDevice { id: MediaDeviceId::new("fonte-2"), name: "Monitor".into() },
+                ]),
+                speaker: flag("saida").then(|| MediaDeviceId::new("fonte-1")),
                 microphones: Arc::from([MediaDevice { id: MediaDeviceId::new("1"), name: "Headset".into() }]),
                 ..Default::default()
             }),
             serial: Cell::new(0),
+            muted_by_deafen: Cell::new(false),
+            past: RefCell::default(),
         }
     }
     pub fn animate(&self, n: usize) {
+        if flag("reconectar") && matches!(n, 4..=7) {
+            self.change_call(|c| {
+                c.phase = if n == 7 { CallPhase::Connected } else { CallPhase::Reconnecting };
+                Arc::make_mut(&mut c.participants)[0].microphone = n == 7;
+            })
+        }
         if flag("miniaturas") && self.call.borrow().is_some() {
             let _ = self.handle(Command::RefreshShareSources);
         }
@@ -157,8 +198,19 @@ impl Demo {
     fn history(&self, id: RoomId, edit: impl FnOnce(&mut Vec<TimelineItem>)) {
         let mut map = self.messages.borrow_mut();
         let items = map.entry(id.clone()).or_insert_with(|| timeline(&id));
+        if self.past.borrow().as_ref() == Some(&id) {
+            self.past.replace(None);
+            for item in items.iter_mut() {
+                if let TimelineItem::Message(m) = item {
+                    let m = Arc::make_mut(m);
+                    m.id = MessageId::new(format!("live-{}", m.id.as_str()))
+                }
+            }
+        }
         edit(items);
         self.emit(Event::Timeline(Arc::new(Timeline {
+            focus: None,
+            newer: History::Complete,
             room: id,
             history: History::Complete,
             typing: Arc::default(),
@@ -185,8 +237,14 @@ impl Demo {
         self.history(id, |items| {
             let mut m = message(4, 0, "");
             m.id = MessageId::new(format!("post{}", self.serial.get()));
+            m.event = Some(EventId::new(m.id.as_str()));
             m.body = body;
-            m.reply_to = reply_to.map(|id| Reply { id, sender: None, preview: None });
+            m.reply_to = reply_to.map(|id| Reply {
+                event: EventId::new(id.as_str()),
+                id,
+                sender: None,
+                preview: None,
+            });
             if flag("offline") {
                 m.delivery = Delivery::Queued
             } else if flag("envio") && self.serial.get() == 1 {
@@ -210,9 +268,165 @@ impl Demo {
     fn members(&self, room: RoomId) {
         self.emit(Event::Members { room, members: self.members.borrow().clone().into() })
     }
+    fn results(&self, id: RoomId, q: Option<&str>) -> Outcome {
+        let mut items = Vec::new();
+        if let Some(list) = self.messages.borrow().get(&id) {
+            for v in list.iter().rev() {
+                if let TimelineItem::Message(m) = v
+                    && let Body::Text(text) = &m.body
+                    && let Some(event) = &m.event
+                    && q.map_or(m.pinned, |q| text.to_lowercase().contains(&q.to_lowercase()))
+                {
+                    items.push(FoundMessage {
+                        sender: m.sender.clone(),
+                        timestamp_ms: m.timestamp_ms,
+                        event: event.clone(),
+                        content: PreviewContent::Text(text.clone()),
+                    })
+                }
+            }
+        }
+        if q.is_some_and(|q| {
+            "treino de sábado · curva do sol".contains(&q.to_lowercase()) || q.to_lowercase() == "sabado"
+        }) {
+            items.push(FoundMessage {
+                sender: user(0),
+                timestamp_ms: NOW - 24000000,
+                event: EventId::new("old"),
+                content: PreviewContent::Text("Treino de sábado · Curva do Sol".into()),
+            })
+        }
+        Outcome::Messages(FoundMessages { items: items.into(), next: None })
+    }
     fn handle(&self, cmd: Command) -> Result<Outcome, Failure> {
         use Command::*;
         match cmd {
+            SetDeafened(b) => self.change_call(|c| {
+                if b && !c.deafened {
+                    self.muted_by_deafen.set(c.microphone);
+                    c.microphone = false
+                }
+                if !b && self.muted_by_deafen.replace(false) {
+                    c.microphone = true
+                }
+                c.deafened = b;
+                Arc::make_mut(&mut c.participants)[0].microphone = c.microphone;
+            }),
+            LoadProfile(id) => {
+                if let Some(m) = self.members.borrow().iter().find(|m| m.person.id == id) {
+                    return Ok(Outcome::Profile(Profile {
+                        person: m.person.clone(),
+                        presence: m.presence,
+                        verified: false,
+                        ignored: false,
+                        shared_rooms: self.rooms.borrow().iter().take(3).map(|r| r.id.clone()).collect(),
+                    }));
+                }
+            }
+            SetIgnored { user, ignored } => self.emit(Event::Ignored(
+                self.members
+                    .borrow()
+                    .iter()
+                    .filter(|m| ignored && m.person.id == user)
+                    .map(|m| m.person.clone())
+                    .collect(),
+            )),
+            MakeMessageLink { room, event } => {
+                return Ok(Outcome::Link(format!("https://matrix.to/#/{room}/{event}").into()));
+            }
+            Report { .. } => {}
+            Forward { from, to, message } => {
+                let body = self.messages.borrow().get(&from).and_then(|list| {
+                    list.iter().find_map(|i| match i {
+                        TimelineItem::Message(m) if m.id == message => Some(m.body.clone()),
+                        _ => None,
+                    })
+                });
+                if let Some(body) = body {
+                    for target in to {
+                        self.post(target, body.clone(), None)
+                    }
+                }
+            }
+            FocusLatest(id) => self.history(id, |_| {}),
+            LoadNewer(id) => self.history(id, |v| {
+                if flag("ancora") {
+                    let mut page = older_page();
+                    for item in &mut page {
+                        if let TimelineItem::Message(m) = item {
+                            let m = Arc::make_mut(m);
+                            m.id = MessageId::new(format!("live-{}", m.id.as_str()))
+                        }
+                    }
+                    v.splice(0..0, page);
+                }
+            }),
+            FocusMessage { room, event } => {
+                if self.messages.borrow().get(&room).is_some_and(|v| {
+                    v.iter().any(|i| matches!(i,TimelineItem::Message(m) if m.event.as_ref()==Some(&event)))
+                }) {
+                    return Ok(Outcome::Done);
+                }
+                self.past.replace(Some(room.clone()));
+                let mut m = message(0, 400, "Treino de sábado · Curva do Sol");
+                m.event = Some(event.clone());
+                self.emit(Event::Timeline(Arc::new(Timeline {
+                    room,
+                    focus: Some(event),
+                    history: History::Complete,
+                    newer: History::Idle,
+                    items: if flag("ancora") {
+                        older_page().into()
+                    } else {
+                        Arc::from([TimelineItem::Message(Arc::new(m))])
+                    },
+                    typing: Arc::default(),
+                })))
+            }
+            SetPinned { room, event, pinned } => self.history(room, |items| {
+                for i in items {
+                    if let TimelineItem::Message(m) = i
+                        && m.event.as_ref() == Some(&event)
+                    {
+                        Arc::make_mut(m).pinned = pinned
+                    }
+                }
+            }),
+            SearchMessages { from: None, .. } if flag("trechos") => {
+                return Ok(Outcome::Messages(FoundMessages {
+                    items: Arc::default(),
+                    next: Some("mais".into()),
+                }));
+            }
+            SearchMessages { room, query, .. } => return Ok(self.results(room, Some(&query))),
+            LoadPinned(id) => return Ok(self.results(id, None)),
+            SetRoomAvatar { ref room, image } if self.spaces.borrow().iter().any(|v| v.id == *room) => {
+                if let Some(c) = self.spaces.borrow_mut().iter_mut().find(|v| v.id == *room) {
+                    Arc::make_mut(c).avatar = image.map(|_| MediaId::new("game"))
+                }
+                self.refresh_rooms()
+            }
+            EnableEncryption(ref room)
+            | SetRoomAvatar { ref room, .. }
+            | SetHistoryAccess { ref room, .. }
+            | SetFavourite { ref room, .. }
+            | SetUnread { ref room, .. } => {
+                if let Some(r) = self.rooms.borrow_mut().iter_mut().find(|v| v.id == *room) {
+                    let r = Arc::make_mut(r);
+                    match cmd {
+                        SetUnread { unread, .. } => {
+                            r.marked_unread = unread;
+                            r.unread = 0
+                        }
+                        SetFavourite { favourite, .. } => r.favourite = favourite,
+                        SetRoomAvatar { image, .. } => r.avatar = image.map(|_| MediaId::new("game")),
+                        SetHistoryAccess { history, .. } => r.history = Some(history),
+                        _ => r.encryption = Encryption::Encrypted,
+                    }
+                }
+                self.refresh_rooms()
+            }
+
             DiscoverProvider { server } => {
                 return Ok(Outcome::Provider(Provider {
                     registration: if server.as_ref() == "matrix.org" {
@@ -366,9 +580,30 @@ impl Demo {
                 self.refresh_rooms()
             }
             MakeInviteLink(id) => return Ok(Outcome::Link(format!("https://matrix.to/#/{id}").into())),
-            UpdateRoom { room, name, topic, .. } => {
+            UpdateRoom { room, name, topic, access } => {
+                for c in self.spaces.borrow_mut().iter_mut() {
+                    if c.id == room {
+                        let c = Arc::make_mut(c);
+                        if let Some(n) = &name {
+                            c.name = n.clone()
+                        }
+                        if topic.is_some() {
+                            c.topic = topic.clone()
+                        }
+                        c.access = access.or(c.access)
+                    } else if let Some(n) = &name {
+                        for cat in Arc::make_mut(&mut Arc::make_mut(c).categories) {
+                            for ch in Arc::make_mut(&mut cat.channels) {
+                                if ch.id == room {
+                                    ch.name = n.clone()
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(r) = self.rooms.borrow_mut().iter_mut().find(|v| v.id == room) {
                     let r = Arc::make_mut(r);
+                    r.access = access.or(r.access);
                     if topic.is_some() {
                         r.topic = topic;
                     }
@@ -378,9 +613,9 @@ impl Demo {
                 }
                 self.refresh_rooms()
             }
-            SetMuted { room, muted } => {
+            SetNotifications { room, mode } => {
                 if let Some(r) = self.rooms.borrow_mut().iter_mut().find(|v| v.id == room) {
-                    Arc::make_mut(r).muted = muted
+                    Arc::make_mut(r).notify = mode
                 }
                 self.refresh_rooms()
             }
@@ -407,7 +642,7 @@ impl Demo {
                 }
                 self.history(id, |_| {})
             }
-            SendText { room, text, reply_to } => self.post(room, Body::Text(text), reply_to),
+            SendText { room, text, reply_to, .. } => self.post(room, Body::Text(text), reply_to),
             SendFile { room, caption, reply_to, .. } => {
                 if flag("anexo") && self.serial.replace(1) == 0 {
                     return Err(Failure::new(FailureKind::FileTooLarge { limit_bytes: None }, "demo"));
@@ -424,7 +659,7 @@ impl Demo {
             EditMessage { .. } if flag("edicao") && self.serial.replace(1) == 0 => {
                 return Err(Failure::new(FailureKind::Offline, "demo"));
             }
-            EditMessage { room, message, text } => self.edit(room, message, |m| {
+            EditMessage { room, message, text, .. } => self.edit(room, message, |m| {
                 m.body = Body::Text(text);
                 m.edited = true
             }),
@@ -437,11 +672,17 @@ impl Demo {
                 let mut v = m.reactions.to_vec();
                 if let Some(r) = v.iter_mut().find(|r| r.key == key) {
                     r.mine = !r.mine;
-                    if r.mine { r.count += 1 } else { r.count -= 1 }
+                    let mut people = r.people.to_vec();
+                    if r.mine {
+                        people.push(user(4))
+                    } else {
+                        people.retain(|p| p.id != user(4).id)
+                    }
+                    r.people = people.into()
                 } else {
-                    v.push(Reaction { key, count: 1, mine: true })
+                    v.push(Reaction { key, people: Arc::from([user(4)]), mine: true })
                 }
-                v.retain(|r| r.count > 0);
+                v.retain(|r| !r.people.is_empty());
                 m.reactions = v.into()
             }),
             LoadMedia(id) => {
@@ -458,7 +699,24 @@ impl Demo {
             }
             JoinCall { room, microphone, camera, .. } => {
                 self.emit(Event::IncomingCall(None));
+                if flag("queda") && self.serial.replace(1) == 0 {
+                    self.emit(Event::Call(None));
+                    self.emit(Event::CallFailed {
+                        room,
+                        failure: Failure::new(FailureKind::ConnectionLost, "demo"),
+                    });
+                    return Err(Failure::new(FailureKind::ConnectionLost, "demo"));
+                }
                 let mut c = call(room);
+                c.microphone = microphone;
+                if flag("conectando") {
+                    c.phase = CallPhase::Connecting
+                }
+                if flag("outro") {
+                    let p = &mut Arc::make_mut(&mut c.participants)[1];
+                    p.person = user(4);
+                    p.volume_percent = 0;
+                }
                 let me = &mut Arc::make_mut(&mut c.participants)[0];
                 me.microphone = microphone;
                 me.camera = camera.then(|| TrackId::new("cam"));
@@ -503,7 +761,14 @@ impl Demo {
                 self.publish_call()
             }
             DeclineCall(_) => self.emit(Event::IncomingCall(None)),
-            SetMicrophone(on) => self.change_call(|c| Arc::make_mut(&mut c.participants)[0].microphone = on),
+            SetMicrophone(on) => self.change_call(|c| {
+                if on {
+                    c.deafened = false
+                }
+                self.muted_by_deafen.set(false);
+                c.microphone = on;
+                Arc::make_mut(&mut c.participants)[0].microphone = on
+            }),
             SetCamera(on) => self.change_call(|c| {
                 Arc::make_mut(&mut c.participants)[0].camera = on.then(|| TrackId::new("cam"))
             }),
@@ -542,7 +807,7 @@ impl Demo {
             StopWatching => self.change_call(|c| c.watching = None),
             SetParticipantVolume { user, percent } => self.change_call(|c| {
                 for v in Arc::make_mut(&mut c.participants) {
-                    if v.person.id == user {
+                    if !v.me && v.person.id == user {
                         v.volume_percent = percent
                     }
                 }
@@ -602,7 +867,7 @@ impl Demo {
             DiscardFailed { room, message } => self.history(room, |items| {
                 items.retain(|i| !matches!(i,TimelineItem::Message(m) if m.id==message))
             }),
-            CloseTimeline(_) | SetTyping { .. } | UnwatchMembers(_) | SetDeafened(_) | LoadOlder(_) => {}
+            CloseTimeline(_) | SetTyping { .. } | UnwatchMembers(_) | LoadOlder(_) => {}
         }
         Ok(Outcome::Done)
     }
@@ -624,12 +889,16 @@ impl Backend for Demo {
 
 #[cfg(all(test, feature = "driver", not(target_arch = "wasm32")))]
 #[test]
-fn pasting_an_image_keeps_it_local_until_enter() {
+fn paste_images_and_open_a_matrix_message_link() {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{ClipboardItem, Image, ImageFormat, TestAppContext, VisualTestContext};
     let cx = TestAppContext::single();
     let (tx, events) = unbounded();
     let backend = Rc::new(Demo::new(tx));
+    let room_id = RoomId::new("!cafe:salve.test");
+    let mut cafe = room("Café", RoomKind::Group);
+    cafe.id = room_id.clone();
+    backend.rooms.borrow_mut().push(Arc::new(cafe));
     backend.boot();
     let platform = Rc::new(Desktop {
         start: Instant::now(),
@@ -646,6 +915,8 @@ fn pasting_an_image_keeps_it_local_until_enter() {
     cx.write_to_clipboard(ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, GAME.to_vec())));
     window.simulate_keystrokes("ctrl-v");
     window.run_until_parked();
+    window.simulate_keystrokes("ctrl-v");
+    window.run_until_parked();
     assert_eq!(backend.serial.get(), 0);
     window.update(|w, app| {
         w.render_frame(app);
@@ -653,13 +924,22 @@ fn pasting_an_image_keeps_it_local_until_enter() {
     });
     window.simulate_keystrokes("enter");
     window.run_until_parked();
-    assert_eq!(backend.serial.get(), 1);
+    assert_eq!(backend.serial.get(), 2);
     window.update(|w, app| {
         w.render_frame(app);
         assert!(w.try_find("upload-preview").is_none());
     });
-    let messages = backend.messages.borrow();
-    assert!(messages.values().any(
+    assert!(backend.messages.borrow().values().any(
         |items| matches!(items.last(),Some(TimelineItem::Message(m)) if matches!(m.body, Body::Image(_)))
     ));
+    // O link sozinho navega e não vira texto a enviar.
+    cx.write_to_clipboard(ClipboardItem::new_string(
+        "https://matrix.to/#/%21cafe%3Asalve.test/%24old?via=salve.test".into(),
+    ));
+    window.simulate_keystrokes("ctrl-v");
+    window.run_until_parked();
+    assert_eq!(backend.past.borrow().as_ref(), Some(&room_id));
+    window.simulate_keystrokes("enter");
+    window.run_until_parked();
+    assert_eq!(backend.serial.get(), 2);
 }

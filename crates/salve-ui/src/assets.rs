@@ -38,6 +38,6 @@ fn packaged_resources_exclude_demo_data() {
     for name in ["marca/simbolo.png", "arte/lajes.png", "icones/mic.svg", "fontes/Manrope.ttf"] {
         assert!(Assets.load(name).unwrap().is_some_and(|b| !b.is_empty()), "{name}");
     }
-    assert_eq!(FILES.iter().filter(|v| v.0.ends_with(".wav")).count(), 9);
+    assert_eq!(FILES.iter().filter(|v| v.0.ends_with(".wav")).count(), 12);
     assert!(!FILES.iter().any(|v| matches!(v.0, "arte/curva.png" | "arte/retratos.png")));
 }

@@ -75,7 +75,7 @@ impl Salve {
             .px(px((pad - 12.).max(0.)))
             .h(px(if short { 48. } else { 76. }))
             .child(
-                self.btn("globe", self.lang.name(), Self::switch_lang)
+                self.btn("globe", self.lang.name(), show(Dialog::Language))
                     .bg(rgb(p.bg))
                     .text_color(rgb(p.sub))
                     .child(icon("chevron-down", 14., p.sub)),

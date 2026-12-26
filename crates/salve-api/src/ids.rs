@@ -35,6 +35,8 @@ text_id!(
     DeviceId,
     /// Item da linha do tempo. Continua o mesmo entre o envio local e a confirmação.
     MessageId,
+    /// Mensagem já aceita pelo servidor. Vale em qualquer aparelho e em links.
+    EventId,
     /// Mídia que o núcleo sabe baixar e, se preciso, decifrar. Opaco para a interface.
     MediaId,
     /// Vídeo de câmera ou de tela em uma chamada.

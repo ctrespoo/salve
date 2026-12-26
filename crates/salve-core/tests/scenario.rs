@@ -27,7 +27,12 @@ fn register(name: &'static str, user: &str, dir: &std::path::Path) -> Device {
 }
 
 fn say(device: &mut Device, room: &RoomId, text: &str) {
-    device.ok(Command::SendText { room: room.clone(), text: text.into(), reply_to: None });
+    device.ok(Command::SendText {
+        room: room.clone(),
+        text: text.into(),
+        mentions: Mentions::default(),
+        reply_to: None,
+    });
 }
 
 fn open(device: &mut Device, room: &RoomId) {
@@ -197,6 +202,7 @@ fn community_messages_media_moderation_and_recovery() {
     bob.ok(Command::SendText {
         room: general.clone(),
         text: "salve!".into(),
+        mentions: Default::default(),
         reply_to: Some(first.id.clone()),
     });
     let reply = see(&mut alice, &general, "salve!");
@@ -208,7 +214,7 @@ fn community_messages_media_moderation_and_recovery() {
             .text(&general, "salve, turma")?
             .reactions
             .iter()
-            .any(|r| &*r.key == "👍" && r.count == 1 && !r.mine)
+            .any(|r| &*r.key == "👍" && r.people.len() == 1 && !r.mine)
             .then_some(())
     });
     let mine = see(&mut alice, &general, "salve, turma");
@@ -216,6 +222,7 @@ fn community_messages_media_moderation_and_recovery() {
         room: general.clone(),
         message: mine.id.clone(),
         text: "salve, galera".into(),
+        mentions: Mentions::default(),
     });
     let edited = see(&mut bob, &general, "salve, galera");
     assert!(edited.edited);
@@ -404,8 +411,9 @@ fn community_messages_media_moderation_and_recovery() {
     });
     alice.ok(Command::Unban { room: community.clone(), user: carol_id });
     alice.ok(Command::UnwatchMembers(community.clone()));
-    alice.ok(Command::SetMuted { room: group.clone(), muted: true });
-    alice.wait("silenciado", |state| state.room(&group).filter(|r| r.muted).map(|_| ()));
+    alice.ok(Command::SetNotifications { room: group.clone(), mode: NotifyMode::Muted });
+    alice
+        .wait("silenciado", |state| state.room(&group).filter(|r| r.notify == NotifyMode::Muted).map(|_| ()));
     bob.ok(Command::Leave(community.clone()));
     bob.wait("saiu", |state| state.community(&community).is_none().then_some(()));
 

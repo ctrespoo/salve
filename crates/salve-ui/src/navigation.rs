@@ -2,22 +2,34 @@ use super::*;
 use gpui_kit::component::tooltip::Tooltip;
 
 impl Salve {
+    fn watch_members(&mut self, id: Option<RoomId>) {
+        if self.desk.member_room == id {
+            return;
+        }
+        if let Some(old) = self.desk.member_room.take() {
+            self.send(Command::UnwatchMembers(old))
+        }
+        self.members = None;
+        self.desk.member_room = id.clone();
+        if let Some(id) = id {
+            self.send(Command::WatchMembers(id))
+        }
+    }
     pub(super) fn page(&mut self, page: Page, w: &mut Window, cx: &mut Cx) {
-        self.cancel_recorder();
         self.requests.clear_dialog();
-        if let Page::Members(id) = &self.page {
-            self.send(Command::UnwatchMembers(id.clone()));
-            self.members = None
-        }
         if let Page::Members(id) = &page {
-            self.send(Command::WatchMembers(id.clone()));
+            self.watch_members(Some(id.clone()));
             self.role_filter = None;
+            self.desk.banned = false;
             self.set(Field::Query, "", w, cx)
+        } else {
+            self.watch_members(self.chat.clone())
         }
-        if page == Page::Settings(Tab::Profile)
+        if matches!(page, Page::Settings(_))
+            && !matches!(self.page, Page::Settings(_))
             && let Some(a) = self.account()
         {
-            self.set(Field::Name, &a.display_name, w, cx)
+            self.set(Field::DisplayName, &a.display_name, w, cx)
         }
         if page == Page::Settings(Tab::Devices) {
             self.send(Command::RefreshMediaDevices)
@@ -38,7 +50,7 @@ impl Salve {
             .iter()
             .flat_map(|c| c.channels.iter())
             .filter(|c| c.access == ChannelAccess::Joined && c.kind != ChannelKind::Voice)
-            .min_by_key(|c| c.kind != ChannelKind::Text)
+            .min_by_key(|c| (self.desk.last_channel.get(&id) != Some(&c.id), c.kind != ChannelKind::Text))
             .map(|c| c.id.clone());
         self.community = Some(id);
         self.page(Page::Chat, w, cx);
@@ -46,6 +58,15 @@ impl Salve {
         self.drawer = self.narrow()
     }
     pub(super) fn open_chat(&mut self, id: RoomId, w: &mut Window, cx: &mut Cx) {
+        if let Some(space) = &self.community
+            && self.space(space).is_some_and(|c| {
+                c.categories
+                    .iter()
+                    .any(|k| k.channels.iter().any(|ch| ch.id == id && ch.kind != ChannelKind::Voice))
+            })
+        {
+            self.desk.last_channel.insert(space.clone(), id.clone());
+        }
         self.select_chat(Some(id), w, cx);
         if self.page == Page::Call && self.side_chat {
             self.drawer = false;
@@ -59,7 +80,13 @@ impl Salve {
             return;
         }
         self.stop_typing();
-        self.cancel_recorder();
+        self.desk.pane = None;
+        self.desk.jump = None;
+        self.desk.to_live = false;
+        self.desk.query_id += 1;
+        self.desk.expanded.clear();
+        self.desk.below = 0;
+        self.watch_members(id.clone());
         if let Some(old) = self.chat.take() {
             let value = self.draft(cx);
             if !value.empty() {
@@ -71,7 +98,7 @@ impl Salve {
         self.open_error = None;
         self.timeline = None;
         self.raw_history = None;
-        self.expanded_activity = false;
+        self.desk.scrolled = false;
         self.read_marker = None;
         self.history.reset(0);
         self.compose = Compose::New;
@@ -108,6 +135,8 @@ impl Salve {
             self.expanded = false
         } else if self.drawer {
             self.drawer = false
+        } else if self.page == Page::Chat && self.desk.pane.take().is_some() {
+            self.composer.update(cx, |i, cx| i.focus(w, cx))
         } else if self.page != Page::Chat {
             self.page(Page::Chat, w, cx)
         } else if !matches!(self.compose, Compose::New) {
@@ -116,19 +145,75 @@ impl Salve {
             self.drawer = self.narrow()
         }
     }
+    pub(super) fn edit_last(&mut self, w: &mut Window, cx: &mut Cx) -> bool {
+        if !self.chat_visible()
+            || !self.composer.read(cx).value().is_empty()
+            || self.focused_field.is_some()
+            || self.recorder.is_some()
+        {
+            return false;
+        }
+        if let Some(m) = self.timeline.as_ref().and_then(|t| {
+            t.items.iter().rev().find_map(|i| match i {
+                TimelineItem::Message(m) if m.mine && m.can_edit && matches!(m.body, Body::Text(_)) => {
+                    Some(m)
+                }
+                _ => None,
+            })
+        }) {
+            Self::edit_message(m)(self, w, cx);
+            true
+        } else {
+            false
+        }
+    }
     pub(super) fn keyboard(&mut self, e: &gpui_kit::KeyDownEvent, w: &mut Window, cx: &mut Cx) {
         let k = &e.keystroke;
+        if !k.modifiers.shift && k.key == "tab" && self.suggestion_key("tab", w, cx) {
+            cx.stop_propagation();
+            w.prevent_default();
+            cx.notify();
+            return;
+        }
         match k.key.as_str() {
             "escape" => self.back(w, cx),
-            "k" if k.modifiers.control && self.dialog.is_none() && self.account().is_some() => {
-                let field = if matches!(self.page, Page::Members(_)) {
-                    Field::Query
-                } else {
-                    self.home(w, cx);
-                    Field::Search
-                };
-                self.fields[&field].update(cx, |i, cx| i.focus(w, cx))
+            "f" if k.modifiers.control
+                && self.dialog.is_none()
+                && self.desk.pane == Some(Pane::Search)
+                && self.page == Page::Chat =>
+            {
+                self.fields[&Field::History].update(cx, |i, cx| i.focus(w, cx));
             }
+            "," if k.modifiers.control && self.dialog.is_none() && self.account().is_some() => {
+                self.page(Page::Settings(Tab::Appearance), w, cx)
+            }
+            "m" | "d" if k.modifiers.control && k.modifiers.shift && self.call.is_some() => {
+                if let Some(c) = &self.call {
+                    self.send(if k.key == "m" {
+                        Command::SetMicrophone(!c.microphone)
+                    } else {
+                        Command::SetDeafened(!c.deafened)
+                    })
+                }
+            }
+            "+" | "=" | "-" | "0"
+                if matches!(self.dialog, Some(Dialog::Image(_) | Dialog::AttachmentPreview)) =>
+            {
+                self.desk.zoom = match k.key.as_str() {
+                    "0" => 1.,
+                    "-" => (self.desk.zoom - 0.5).max(1.),
+                    _ => (self.desk.zoom + 0.5).min(5.),
+                };
+            }
+            "k" if k.modifiers.control && self.dialog.is_none() && self.account().is_some() => {
+                self.show(Dialog::Jump, w, cx)
+            }
+            "f" if k.modifiers.control && self.dialog.is_none() && self.chat.is_some() => {
+                self.toggle_pane(Pane::Search, w, cx)
+            }
+            "e" if k.modifiers.control && self.chat_visible() => self.show(Dialog::Emoji, w, cx),
+            "up" if self.edit_last(w, cx) => {}
+            "end" if k.modifiers.control && self.chat_visible() => self.latest(),
             "tab" if self.dialog.is_some() => {
                 if k.modifiers.shift {
                     w.focus_prev(cx)
@@ -167,9 +252,38 @@ impl Salve {
                     .border_r_1()
                     .border_color(rgb(self.p.line))
                     .when(only_side, |d| d.flex_1())
-                    .when(!only_side, |d| d.w(px(if self.width < 1200. { 280. } else { 326. })).flex_none())
+                    .when(!only_side, |d| {
+                        d.w(px(self.desk.width.min(
+                            (self.width - if self.desk.pane.is_some() { 786. } else { 580. }).max(240.),
+                        )))
+                        .flex_none()
+                    })
                     .child(side)
                     .when_some(self.call.as_ref(), |d, c| d.child(self.call_summary(c))),
+            );
+        }
+        if show_side && !only_side {
+            let weak = self.weak.clone();
+            area = area.child(
+                div()
+                    .w(px(5.))
+                    .flex_none()
+                    .cursor_col_resize()
+                    .hover({
+                        let p = self.p;
+                        move |d| d.bg(rgb(p.edge))
+                    })
+                    .on_mouse_down(gpui_kit::MouseButton::Left, move |e, _, cx| {
+                        let _ = weak.update(cx, |s, cx| {
+                            if e.click_count == 2 {
+                                s.desk.width = 318.;
+                                s.platform.write_setting("sidebar", "318");
+                                cx.notify()
+                            } else {
+                                s.desk.resizing = true
+                            }
+                        });
+                    }),
             );
         }
         if only_side {
@@ -188,6 +302,11 @@ impl Salve {
             Page::Settings(t) => self.settings(*t, cx),
             Page::Members(id) => self.members_page(id, cx),
         });
+        if self.page == Page::Chat
+            && let Some(pane) = self.desk.pane
+        {
+            return area.when(!self.small(), |d| d.child(main)).child(self.panel(pane, cx));
+        }
         area.child(main)
     }
     fn rail(&self) -> Div {
@@ -226,19 +345,41 @@ impl Salve {
             let id = c.id.clone();
             let name = self.name(&c.id).to_string();
             let active = self.community.as_ref() == Some(&id) && !matches!(self.page, Page::Settings(_));
-            let badge = self.community_avatar(c, 46.);
+            let unread = !active
+                && c.categories.iter().flat_map(|cat| cat.channels.iter()).any(|ch| {
+                    self.room(&ch.id)
+                        .is_some_and(|r| r.notify != NotifyMode::Muted && (r.unread > 0 || r.marked_unread))
+                });
+            let mentions: u32 = c
+                .categories
+                .iter()
+                .flat_map(|cat| cat.channels.iter())
+                .filter_map(|ch| self.room(&ch.id))
+                .map(|r| r.mentions)
+                .sum();
+            let badge = self.community_avatar(c, 46.).relative().when(mentions > 0, |d| {
+                d.child(pill(mentions.to_string(), WHITE, RED).absolute().bottom(px(-4.)).right(px(-4.)))
+            });
             items = items.child(
-                marker(active).child(
-                    self.hit(format!("space-{id}"), name.clone(), move |s, w, cx| {
-                        s.choose_space(id.clone(), w, cx)
+                marker(active)
+                    .when(unread, |d| {
+                        d.child(div().absolute().left_0().rounded_full().h(px(9.)).w(px(4.)).bg(rgb(p.fg)))
                     })
-                    .rounded(px(19.))
-                    .when(active, |d| d.border_2().border_color(rgb(SUN)).p(px(3.)))
-                    .child(badge)
-                    .when(self.dialog.is_none(), |d| {
-                        d.tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx))
-                    }),
-                ),
+                    .child(
+                        self.hit(format!("space-{id}"), name.clone(), move |s, w, cx| {
+                            s.choose_space(id.clone(), w, cx)
+                        })
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Right,
+                            context_menu(self.weak.clone(), Dialog::SpaceQuick(c.id.clone())),
+                        )
+                        .rounded(px(19.))
+                        .when(active, |d| d.border_2().border_color(rgb(SUN)).p(px(3.)))
+                        .child(badge)
+                        .when(self.dialog.is_none(), |d| {
+                            d.tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx))
+                        }),
+                    ),
             );
         }
         items = items.child(
@@ -297,7 +438,10 @@ impl Salve {
     pub(super) fn community_avatar(&self, c: &Community, size: f32) -> Div {
         let id = c.avatar.as_ref();
         if let Some(i) = id.and_then(|m| self.picture(m)) {
-            center().size(px(size)).child(img(i).size_full().rounded(px(15.)))
+            center()
+                .size(px(size))
+                .flex_none()
+                .child(img(i).size(px(size)).object_fit(ObjectFit::Cover).rounded(px(15.)))
         } else {
             self.avatar_fallback(c.id.as_str(), self.name(&c.id), id, size, true)
         }
@@ -319,7 +463,7 @@ impl Salve {
         let invited = matches!(room.membership, Membership::Invited { .. });
         let mut preview_row = row().gap_1();
         if !invited && let Some(v) = preview {
-            let tone = if room.unread > 0 { p.fg } else { p.sub };
+            let tone = if room.unread > 0 || room.marked_unread { p.fg } else { p.sub };
             if v.mine {
                 // Preview não carrega recibos. Só confirme leitura quando a linha do tempo corresponde.
                 let delivery = self
@@ -352,17 +496,32 @@ impl Salve {
                 preview_row = preview_row.child(icon(ic, 15., tone));
             }
         }
+        if let Some(draft) = self.drafts.get(&room.id) {
+            txt = format!("{} · {}", t.draft, draft.text);
+            preview_row = row().gap_1().child(icon("pencil", 14., p.accent))
+        }
+        if room.favourite {
+            preview_row = preview_row.child(icon("heart", 14., p.accent))
+        }
+        if room.notify == NotifyMode::Muted {
+            preview_row = preview_row.child(icon("bell-off", 14., p.sub))
+        }
         let online = matches!(room.kind, RoomKind::Direct { presence: Presence::Online, .. });
 
-        self.hit(format!("room-{id}"), self.name(&room.id).to_string(), move |s, w, cx| {
+        self.interactive(format!("room-{id}"), self.name(&room.id).to_string(), move |s, w, cx| {
             s.open_chat(id.clone(), w, cx)
         })
         .w_full()
+        .on_mouse_down(
+            gpui_kit::MouseButton::Right,
+            context_menu(self.weak.clone(), Dialog::Room(room.id.clone())),
+        )
         .h(px(75.))
         .flex_none()
         .px_3()
         .gap_3()
         .rounded(px(16.))
+        .hover(move |d| d.bg(rgb(if selected { p.tint } else { p.hover })))
         .when(selected, |d| d.bg(rgb(p.tint)))
         .child(div().relative().flex_none().child(self.room_avatar(room, 46.)).when(online, |d| {
             d.child(
@@ -388,19 +547,28 @@ impl Salve {
                             d.child(label(
                                 self.when(v.timestamp_ms),
                                 12.,
-                                if room.unread > 0 { p.accent } else { p.sub },
+                                if room.unread > 0 || room.marked_unread { p.accent } else { p.sub },
                             ))
                         }),
                 )
                 .child(
                     preview_row
                         .child(
-                            label(txt, 14., if room.unread > 0 { p.fg } else { p.sub })
+                            label(txt, 14., if room.unread > 0 || room.marked_unread { p.fg } else { p.sub })
                                 .flex_1()
                                 .truncate()
-                                .when(room.unread > 0, |d| d.font_family("Salve Display")),
+                                .when(room.unread > 0 || room.marked_unread, |d| {
+                                    d.font_family("Salve Display")
+                                }),
                         )
-                        .when(room.unread > 0, |d| d.child(pill(room.unread.to_string(), INK, SUN))),
+                        .when(room.mentions > 0, |d| d.child(pill(format!("@{}", room.mentions), WHITE, RED)))
+                        .when(room.mentions == 0 && (room.unread > 0 || room.marked_unread), |d| {
+                            d.child(pill(
+                                if room.unread == 0 { "•".to_string() } else { room.unread.to_string() },
+                                INK,
+                                SUN,
+                            ))
+                        }),
                 ),
         )
     }
@@ -433,7 +601,7 @@ impl Salve {
     fn chats(&self, cx: &App) -> Div {
         let t = self.t;
         let p = self.p;
-        let query = self.value(Field::Search, cx).to_lowercase();
+        let query = picker::fold(&self.value(Field::Search, cx));
         let mut rooms = fill().id("chats").overflow_hidden().px_3().on_key_down(|e, w, cx| {
             match e.keystroke.key.as_str() {
                 "down" => w.focus_next(cx),
@@ -453,7 +621,7 @@ impl Salve {
                 )
             }
         }
-        let indices: Vec<_> = self
+        let mut indices: Vec<_> = self
             .rooms
             .iter()
             .enumerate()
@@ -462,12 +630,13 @@ impl Salve {
                     && (!self.communities.iter().any(|space| {
                         space.categories.iter().any(|cat| cat.channels.iter().any(|c| c.id == r.id))
                     }) || matches!(r.membership, Membership::Invited { .. }))
-                    && (self.filter != Filter::Unread || r.unread > 0)
+                    && (self.filter != Filter::Unread || r.unread > 0 || r.marked_unread)
                     && (self.filter != Filter::Groups || r.kind == RoomKind::Group)
-                    && (query.is_empty() || r.name.to_lowercase().contains(&query))
+                    && (query.is_empty() || picker::fold(self.name(&r.id)).contains(&query) || matches!(&r.kind,RoomKind::Direct{with,..} if with.id.as_str().to_lowercase().contains(&query)))
             })
             .map(|(i, _)| i)
             .collect();
+        indices.sort_by_key(|&i| !self.rooms[i].favourite);
         let invitations: Vec<_> = self
             .communities
             .iter()
@@ -536,7 +705,12 @@ impl Salve {
                             .child(div().flex_1().min_w_0().child(
                                 Input::new(&self.fields[&Field::Search]).appearance(false).bordered(false),
                             ))
-                            .when(self.width >= 1200., |d| d.child(pill("Ctrl K", p.sub, p.soft))),
+                            .when(self.width >= 1200., |d| {
+                                d.child(
+                                    self.hit("jump", t.switcher, show(Dialog::Jump))
+                                        .child(pill("Ctrl K", p.sub, p.soft)),
+                                )
+                            }),
                     )
                     .child(
                         row().flex_wrap().gap_1().children(
@@ -568,7 +742,31 @@ impl Salve {
                 } else {
                     display_name(&cat.name, t.channels)
                 };
-                list = list.child(self.section(title).ml_3());
+                let key = (c.id.clone(), cat.id.clone(), title.to_string());
+                let closed = self.desk.collapsed.contains(&key);
+                list = list.child(
+                    self.hit(
+                        format!("cat-{:?}-{voice}-{title}", cat.id),
+                        title.to_string(),
+                        move |s, _, _| s.fold(&key),
+                    )
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Right,
+                        context_menu(
+                            self.weak.clone(),
+                            Dialog::CategoryMenu(c.id.clone(), cat.id.clone(), title.into()),
+                        ),
+                    )
+                    .mt_2()
+                    .h(px(36.))
+                    .px_2()
+                    .gap_2()
+                    .child(icon(if closed { "chevron-right" } else { "chevron-down" }, 14., p.sub))
+                    .child(bold(title.to_uppercase(), 12., p.sub).truncate()),
+                );
+                if closed {
+                    continue;
+                }
                 for channel in channels {
                     let room = self.room(&channel.id);
                     let cid = channel.id.clone();
@@ -579,14 +777,14 @@ impl Salve {
                     };
                     let color = if active {
                         p.accent
-                    } else if room.is_some_and(|r| r.unread > 0) {
+                    } else if room.is_some_and(|r| r.unread > 0 || r.marked_unread) {
                         p.fg
                     } else {
                         p.sub
                     };
                     let access = channel.access;
                     list = list.child(
-                        self.hit(
+                        self.interactive(
                             format!("channel-{cid}"),
                             display_name(&channel.name, t.channel).to_string(),
                             move |s, w, cx| match access {
@@ -596,10 +794,22 @@ impl Salve {
                                 ChannelAccess::Joined => s.open_chat(cid.clone(), w, cx),
                             },
                         )
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Right,
+                            context_menu(
+                                self.weak.clone(),
+                                if access == ChannelAccess::Joined {
+                                    Dialog::Room(channel.id.clone())
+                                } else {
+                                    Dialog::Restricted
+                                },
+                            ),
+                        )
                         .flex_none()
                         .h(px(44.))
                         .px_3()
                         .gap_3()
+                        .hover(move |d| d.bg(rgb(if active { p.tint } else { p.hover })))
                         .when(active, |d| d.bg(rgb(p.tint)))
                         .child(icon(
                             match channel.kind {
@@ -615,35 +825,101 @@ impl Salve {
                                 .truncate()
                                 .flex_1(),
                         )
+                        .when_some(room, |d, r| {
+                            d.when(r.favourite, |d| d.child(icon("heart", 13., p.accent)))
+                                .when(self.drafts.contains_key(&r.id), |d| {
+                                    d.child(icon("pencil", 13., p.accent))
+                                })
+                                .when(r.notify == NotifyMode::Muted, |d| {
+                                    d.child(icon("bell-off", 14., p.sub))
+                                })
+                                .when(r.mentions > 0, |d| {
+                                    d.child(pill(format!("@{}", r.mentions), WHITE, RED))
+                                })
+                                .when(r.marked_unread && r.mentions == 0 && r.unread == 0, |d| {
+                                    d.child(pill("•", INK, SUN))
+                                })
+                        })
                         .when(channel.restricted, |d| d.child(icon("lock-keyhole", 14., color)))
-                        .when_some(room.filter(|r| r.unread > 0), |d, r| {
+                        .when_some(room.filter(|r| r.mentions == 0 && r.unread > 0), |d, r| {
                             d.child(pill(r.unread.to_string(), INK, SUN))
                         }),
                     );
+                    let local = self.call.as_ref().filter(|ca| ca.room == channel.id);
+                    if voice
+                        && let Some(c) = local
+                        && c.phase == CallPhase::Connected
+                        && matches!(c.share, ShareState::On { .. })
+                        && let Some(me) = c.participants.iter().find(|v| v.me)
+                        && !room
+                            .and_then(|r| r.call.as_ref())
+                            .is_some_and(|call| call.participants.iter().any(|p| p.person.id == me.person.id))
+                    {
+                        list = list.child(
+                            self.person_button(&me.person, format!("broadcast-{}", c.room))
+                                .ml_10()
+                                .mr_3()
+                                .h(px(38.))
+                                .gap_2()
+                                .child(self.face(&me.person, 28.))
+                                .child(label(t.you, 14., p.fg).flex_1())
+                                .child(live(t.live)),
+                        )
+                    }
                     if voice && let Some(call) = room.and_then(|v| v.call.as_ref()) {
                         for m in call.participants.iter() {
                             let participant =
-                                self.call.as_ref().filter(|ca| ca.room == channel.id).and_then(|ca| {
-                                    ca.participants.iter().find(|v| v.person.id == m.person.id)
+                                local.filter(|c| c.phase == CallPhase::Connected).and_then(|ca| {
+                                    ca.participants
+                                        .iter()
+                                        .find(|v| v.me && v.person.id == m.person.id)
+                                        .or_else(|| {
+                                            ca.participants.iter().find(|v| v.person.id == m.person.id)
+                                        })
                                 });
                             list = list.child(
-                                row()
-                                    .ml_10()
-                                    .mr_3()
-                                    .h(px(38.))
-                                    .gap_2()
-                                    .child(self.face(&m.person, 28.))
-                                    .child(label(m.person.name.to_string(), 14., p.fg).flex_1().truncate())
-                                    .when(m.sharing == Some(true), |d| d.child(live(t.live)))
-                                    .when_some(participant, |d, v| {
-                                        if v.speaking {
-                                            d.child(icon("audio-lines", 16., p.ok))
-                                        } else if !v.microphone {
-                                            d.child(icon("mic-off", 16., p.sub))
+                                self.interactive(
+                                    format!("voice-{}-{}", channel.id, m.person.id),
+                                    m.person.name.to_string(),
+                                    show(Dialog::Person(m.person.clone())),
+                                )
+                                .on_mouse_down(
+                                    gpui_kit::MouseButton::Right,
+                                    context_menu(
+                                        self.weak.clone(),
+                                        participant.filter(|v| !v.me).map_or_else(
+                                            || Dialog::Person(m.person.clone()),
+                                            |v| Dialog::Volume(v.person.id.clone(), v.device.clone()),
+                                        ),
+                                    ),
+                                )
+                                .ml_10()
+                                .mr_3()
+                                .h(px(38.))
+                                .gap_2()
+                                .child(self.face(&m.person, 28.))
+                                .child(label(m.person.name.to_string(), 14., p.fg).flex_1().truncate())
+                                .when(
+                                    participant.map_or(m.sharing == Some(true), |v| {
+                                        if v.me {
+                                            self.call
+                                                .as_ref()
+                                                .is_some_and(|c| matches!(c.share, ShareState::On { .. }))
                                         } else {
-                                            d
+                                            v.share.is_some()
                                         }
                                     }),
+                                    |d| d.child(live(t.live)),
+                                )
+                                .when_some(participant, |d, v| {
+                                    if v.speaking {
+                                        d.child(icon("audio-lines", 16., p.ok))
+                                    } else if !v.microphone {
+                                        d.child(icon("mic-off", 16., p.sub))
+                                    } else {
+                                        d
+                                    }
+                                }),
                             );
                         }
                     }
@@ -654,33 +930,29 @@ impl Salve {
             .pb_3()
             .gap_2()
             .child(
-                self.hit("space-options", self.name(&c.id).to_string(), show(Dialog::Room(id.clone())))
-                    .h(px(80.))
-                    .flex_none()
-                    .px_5()
-                    .gap_3()
-                    .child(self.community_avatar(c, 38.))
-                    .child(self.title(self.name(&c.id).to_string(), 19.).truncate().flex_1())
-                    .child(icon("chevron-down", 18., p.sub)),
+                self.hit("space-options", self.name(&c.id).to_string(), {
+                    let room = id.clone();
+                    move |s, w, cx| {
+                        s.show(Dialog::Room(room.clone()), w, cx);
+                        s.desk.anchor = (if s.small() { 68. } else { 87. }, 77.)
+                    }
+                })
+                .on_mouse_down(
+                    gpui_kit::MouseButton::Right,
+                    context_menu(self.weak.clone(), Dialog::Room(id.clone())),
+                )
+                .h(px(80.))
+                .flex_none()
+                .px_5()
+                .gap_3()
+                .child(self.community_avatar(c, 38.))
+                .child(self.title(self.name(&c.id).to_string(), 19.).truncate().flex_1())
+                .child(icon("chevron-down", 18., p.sub)),
             )
             .when(c.permissions.invite, |d| {
                 d.child(self.btn("user-plus", t.invite_people, show(Dialog::Invite(id.clone()))).mx_5())
             })
             .child(list)
-            .child(
-                self.btn("users", t.members, move |s, w, cx| s.page(Page::Members(id.clone()), w, cx))
-                    .mx_3()
-                    .justify_start()
-                    .bg(rgb(p.side))
-                    .child(space())
-                    .child(c.member_count.to_string()),
-            )
-            .child(
-                self.btn("settings", t.community_settings, show(Dialog::Room(c.id.clone())))
-                    .mx_3()
-                    .justify_start()
-                    .bg(rgb(p.side)),
-            )
     }
     pub(super) fn loading(&self) -> bool {
         self.rooms.is_empty() && matches!(self.connection, Connection::Connecting | Connection::Syncing)

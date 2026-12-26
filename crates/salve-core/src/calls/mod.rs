@@ -26,8 +26,8 @@ use matrix_sdk::{
         call::member::CallMemberEventContent,
     },
 };
-use salve_api::{Command, Event, Failure, FailureKind, Outcome};
-use std::{rc::Rc, sync::Arc};
+use salve_api::{Command, Event, Failure, FailureKind, Outcome, RoomCallMember, RoomId, UserId};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::Arc};
 
 enum Msg {
     Command(Command, oneshot::Sender<Result<Outcome>>),
@@ -68,9 +68,25 @@ pub(crate) async fn occupants(room: &Room) -> Option<Occupants> {
     Some(Occupants { started_ms, expires_ms, users })
 }
 
+/// Quem transmite na chamada em curso, para o retrato das salas.
+pub(crate) type Sharing = Rc<RefCell<Option<(RoomId, HashMap<UserId, bool>)>>>;
+
+/// Preenche `sharing` na sala da chamada em curso; fora dela só se conhece a presença.
+pub(crate) fn mark_sharing(sharing: &Sharing, room: &mut salve_api::Room) {
+    let sharing = sharing.borrow();
+    let Some((_, users)) = sharing.as_ref().filter(|(current, _)| *current == room.id) else { return };
+    let Some(call) = &mut room.call else { return };
+    call.participants = call
+        .participants
+        .iter()
+        .map(|member| RoomCallMember { sharing: users.get(&member.person.id).copied(), ..member.clone() })
+        .collect();
+}
+
 pub(crate) struct Calls {
     /// `None` sem motor de mídia.
     inbox: Option<(UnboundedSender<Msg>, UnboundedSender<Signal>)>,
+    pub(crate) sharing: Sharing,
 }
 
 impl Calls {
@@ -80,12 +96,13 @@ impl Calls {
         events: UnboundedSender<Event>,
         secrets: Arc<dyn SecretStore>,
     ) -> (Self, Option<LocalBoxFuture<'static, ()>>) {
-        let Some(setup) = setup else { return (Self { inbox: None }, None) };
+        let sharing = Sharing::default();
+        let Some(setup) = setup else { return (Self { inbox: None, sharing }, None) };
         let (inbox, queue) = mpsc::unbounded();
         let (signals, signal_queue) = mpsc::unbounded();
         let task: LocalBoxFuture<'static, ()> =
-            Box::pin(actor::run(setup, secrets, events, queue, signal_queue));
-        (Self { inbox: Some((inbox, signals)) }, Some(task))
+            Box::pin(actor::run(setup, secrets, events, Rc::clone(&sharing), queue, signal_queue));
+        (Self { inbox: Some((inbox, signals)), sharing }, Some(task))
     }
 
     /// Recebe só os pedidos da seção "Chamadas" de [`Command`].

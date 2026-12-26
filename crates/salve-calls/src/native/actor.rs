@@ -675,6 +675,12 @@ impl Actor {
                     .then(|| lost_connection(format!("{reason:?}")));
                 self.drop_link(&connection, failure);
             }
+            RoomEvent::E2eeStateChanged {
+                participant: Participant::Remote(participant),
+                state: EncryptionState::Ok,
+            } => {
+                self.emit(EngineEvent::KeyRecovered(participant_id(&participant.identity())));
+            }
             // Os demais eventos não mudam a mídia da chamada.
             _ => {}
         }

@@ -22,6 +22,7 @@ pub struct State {
     pub security: Option<Security>,
     pub verification: Option<Verification>,
     pub notifications: Vec<Notification>,
+    pub ignored: Vec<Person>,
     finished: HashMap<RequestId, Vec<Result<Outcome, Failure>>>,
 }
 
@@ -111,7 +112,9 @@ impl Device {
                 Event::Finished { request, result } => {
                     state.finished.entry(request).or_default().push(result);
                 }
+                Event::Ignored(people) => state.ignored = people.to_vec(),
                 Event::Call(_)
+                | Event::CallFailed { .. }
                 | Event::CallNotAnswered { .. }
                 | Event::IncomingCall(_)
                 | Event::SharePicker(_)

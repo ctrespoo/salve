@@ -10,7 +10,7 @@ use salve_api::{Failure, FailureKind, LocalFuture, Recorder, Recording, Upload};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread,
@@ -25,6 +25,13 @@ struct Meter {
     /// Amplitude atual como bits de `f32`.
     level: AtomicU32,
     elapsed_ms: AtomicU64,
+    paused: AtomicBool,
+}
+
+/// O que chega à thread do codificador, na ordem.
+enum Input {
+    Block(Vec<f32>),
+    Preview(oneshot::Sender<Result<Encoded, OpusError>>),
 }
 
 /// Reamostra o que o dispositivo entrega para 48 kHz, por interpolação linear.
@@ -57,8 +64,28 @@ impl Resampler {
     }
 }
 
+/// A gravação pronta para enviar, quando o codificador responder.
+async fn recording(encoded: oneshot::Receiver<Result<Encoded, OpusError>>) -> Result<Recording, Failure> {
+    let encoded = encoded
+        .await
+        .map_err(|_| Failure::new(FailureKind::Unexpected, "o codificador de voz parou"))?
+        .map_err(|error| Failure::new(FailureKind::Unexpected, error.to_string()))?;
+    if encoded.samples == 0 {
+        return Err(Failure::new(FailureKind::DeviceNotFound, "o microfone não entregou áudio"));
+    }
+    Ok(Recording {
+        audio: Upload {
+            file_name: "mensagem-de-voz.ogg".into(),
+            mime: "audio/ogg".into(),
+            bytes: encoded.bytes.into(),
+        },
+        duration_ms: encoded.samples / u64::from(SAMPLE_RATE / 1_000),
+        waveform: waveform(&encoded.peaks).into(),
+    })
+}
+
 /// Resume os picos de cada quadro em no máximo 100 barras de 0 a 255.
-pub fn waveform(peaks: &[f32]) -> Vec<u8> {
+fn waveform(peaks: &[f32]) -> Vec<u8> {
     let bars = peaks.len().min(WAVEFORM_BARS);
     (0..bars)
         .map(|bar| {
@@ -75,13 +102,26 @@ struct Encoded {
     peaks: Vec<f32>,
 }
 
-fn encode(blocks: mpsc::Receiver<Vec<f32>>, rate: u32, meter: &Meter) -> Result<Encoded, OpusError> {
+fn encode(inputs: mpsc::Receiver<Input>, rate: u32, meter: &Meter) -> Result<Encoded, OpusError> {
     let mut encoder = VoiceEncoder::new()?;
     let mut resampler = Resampler::new(rate);
     let (mut resampled, mut peaks) = (Vec::new(), Vec::new());
     let mut samples = 0u64;
     let (mut peak, mut in_frame) = (0.0f32, 0usize);
-    for block in blocks {
+    for input in inputs {
+        let block = match input {
+            Input::Block(block) => block,
+            Input::Preview(reply) => {
+                let mut heard = peaks.clone();
+                if in_frame > 0 {
+                    heard.push(peak);
+                }
+                let preview = encoder.preview().map(|bytes| Encoded { bytes, samples, peaks: heard });
+                // Quem pediu pode ter desistido de ouvir.
+                let _ = reply.send(preview);
+                continue;
+            }
+        };
         resampler.push(&block, &mut resampled);
         if samples >= MAX_SAMPLES {
             continue;
@@ -108,7 +148,7 @@ fn encode(blocks: mpsc::Receiver<Vec<f32>>, rate: u32, meter: &Meter) -> Result<
 fn capture<T: SizedSample>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
-    blocks: mpsc::Sender<Vec<f32>>,
+    blocks: mpsc::Sender<Input>,
     meter: Arc<Meter>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
@@ -118,6 +158,10 @@ where
     device.build_input_stream(
         config,
         move |data: &[T], _| {
+            // Uma pausa ainda pode entregar o que estava no buffer do aparelho.
+            if meter.paused.load(Ordering::Relaxed) {
+                return;
+            }
             let mono: Vec<f32> = data
                 .chunks_exact(channels)
                 .map(|frame| frame.iter().map(|&s| f32::from_sample(s)).sum::<f32>() / channels as f32)
@@ -125,7 +169,7 @@ where
             let peak = mono.iter().fold(0.0f32, |peak, s| peak.max(s.abs())).min(1.0);
             meter.level.store(peak.to_bits(), Ordering::Relaxed);
             // O receptor só some quando a gravação termina.
-            let _ = blocks.send(mono);
+            let _ = blocks.send(Input::Block(mono));
         },
         |error| log::warn!("microfone: {error}"),
         None,
@@ -143,6 +187,7 @@ fn device_failure(detail: impl std::fmt::Display) -> Failure {
 pub struct MicRecorder {
     stream: cpal::Stream,
     meter: Arc<Meter>,
+    inputs: mpsc::Sender<Input>,
     encoded: oneshot::Receiver<Result<Encoded, OpusError>>,
 }
 
@@ -166,6 +211,7 @@ impl MicRecorder {
             })
             .map_err(|error| Failure::new(FailureKind::Unexpected, error.to_string()))?;
         let meter_in = Arc::clone(&meter);
+        let inputs = blocks.clone();
         let stream = match supported.sample_format() {
             SampleFormat::F32 => capture::<f32>(&device, &config, blocks, meter_in),
             SampleFormat::I16 => capture::<i16>(&device, &config, blocks, meter_in),
@@ -180,7 +226,7 @@ impl MicRecorder {
         }
         .map_err(device_failure)?;
         stream.play().map_err(device_failure)?;
-        Ok(Self { stream, meter, encoded })
+        Ok(Self { stream, meter, inputs, encoded })
     }
 }
 
@@ -193,28 +239,38 @@ impl Recorder for MicRecorder {
         self.meter.elapsed_ms.load(Ordering::Relaxed)
     }
 
+    fn paused(&self) -> bool {
+        self.meter.paused.load(Ordering::Relaxed)
+    }
+
+    fn pause(&self) {
+        self.meter.paused.store(true, Ordering::Relaxed);
+        self.meter.level.store(0, Ordering::Relaxed);
+        // Parar o aparelho apaga o aviso de microfone em uso do Windows.
+        if let Err(error) = self.stream.pause() {
+            log::warn!("o microfone não pausou: {error}");
+        }
+    }
+
+    fn resume(&self) {
+        match self.stream.play() {
+            Ok(()) => self.meter.paused.store(false, Ordering::Relaxed),
+            Err(error) => log::warn!("a gravação não continuou: {error}"),
+        }
+    }
+
+    fn preview(&self) -> LocalFuture<Result<Recording, Failure>> {
+        let (reply, preview) = oneshot::channel();
+        // Sem o codificador a resposta é descartada e a espera falha.
+        let _ = self.inputs.send(Input::Preview(reply));
+        Box::pin(recording(preview))
+    }
+
     fn finish(self: Box<Self>) -> LocalFuture<Result<Recording, Failure>> {
-        let Self { stream, encoded, .. } = *self;
-        // Fechar a captura encerra o canal, e o codificador termina o arquivo.
-        drop(stream);
-        Box::pin(async move {
-            let encoded = encoded
-                .await
-                .map_err(|_| Failure::new(FailureKind::Unexpected, "o codificador de voz parou"))?
-                .map_err(|error| Failure::new(FailureKind::Unexpected, error.to_string()))?;
-            if encoded.samples == 0 {
-                return Err(Failure::new(FailureKind::DeviceNotFound, "o microfone não entregou áudio"));
-            }
-            Ok(Recording {
-                audio: Upload {
-                    file_name: "mensagem-de-voz.ogg".into(),
-                    mime: "audio/ogg".into(),
-                    bytes: encoded.bytes.into(),
-                },
-                duration_ms: encoded.samples / u64::from(SAMPLE_RATE / 1_000),
-                waveform: waveform(&encoded.peaks).into(),
-            })
-        })
+        let Self { stream, inputs, encoded, .. } = *self;
+        // Fechar a captura e este remetente encerra o canal, e o codificador termina o arquivo.
+        drop((stream, inputs));
+        Box::pin(recording(encoded))
     }
 
     fn cancel(self: Box<Self>) {}
@@ -236,6 +292,25 @@ mod tests {
             .sum();
         assert!((47_999..=48_001).contains(&total), "{total}");
         assert_eq!(output.last(), Some(&0.25));
+    }
+
+    #[test]
+    fn preview_does_not_end_the_recording() {
+        let meter = Meter::default();
+        let (blocks, inputs) = mpsc::channel();
+        let (reply, preview) = oneshot::channel();
+        for input in [Input::Block(vec![0.2; 48_000]), Input::Preview(reply), Input::Block(vec![0.2; 48_000])]
+        {
+            blocks.send(input).unwrap();
+        }
+        drop(blocks);
+        let whole = encode(inputs, 48_000, &meter).unwrap();
+        let so_far = futures_util::FutureExt::now_or_never(preview).unwrap().unwrap().unwrap();
+        assert_eq!((so_far.samples, whole.samples), (48_000, 96_000));
+        assert!(crate::opus::is_ogg_opus(&so_far.bytes));
+        assert!(so_far.bytes.len() < whole.bytes.len());
+        let heard = crate::opus::OpusSource::new(so_far.bytes.into(), 0).unwrap().count();
+        assert!((47_000..=48_000).contains(&heard), "{heard}");
     }
 
     #[test]

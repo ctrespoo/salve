@@ -147,7 +147,14 @@ mod smoke {
                 let room = device.room("Web").await?;
                 device.ok(Command::Join(room.clone())).await?;
                 device.ok(Command::OpenTimeline(room.clone())).await?;
-                device.ok(Command::SendText { room, text: "oi do convidado".into(), reply_to: None }).await?;
+                device
+                    .ok(Command::SendText {
+                        room,
+                        text: "oi do convidado".into(),
+                        mentions: Default::default(),
+                        reply_to: None,
+                    })
+                    .await?;
                 device.see("oi do anfitrião").await?;
                 Ok("convidado recebeu".into())
             }
@@ -168,6 +175,7 @@ mod smoke {
                     .ok(Command::SendText {
                         room: room.clone(),
                         text: "oi do anfitrião".into(),
+                        mentions: Default::default(),
                         reply_to: None,
                     })
                     .await?;

@@ -4,16 +4,18 @@ use crate::{
     DefaultChannels,
     actor::Ctx,
     error::{self, Result},
-    media, rooms,
+    media, presence, rooms,
     session::Session,
     spaces::{self, CALL_ROOM_TYPE},
 };
+use futures_util::{FutureExt, select};
 use matrix_sdk::{
     Room as SdkRoom, RoomMemberships, RoomState,
     notification_settings::RoomNotificationMode,
     ruma::{
-        Int, MatrixToUri, MatrixUri, MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedServerName, OwnedUserId,
-        RoomAliasId, RoomId as SdkRoomId, RoomOrAliasId, UserId as SdkUserId,
+        EventId as SdkEventId, Int, MatrixToUri, MatrixUri, MilliSecondsSinceUnixEpoch, OwnedEventId,
+        OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId as SdkRoomId, RoomOrAliasId,
+        UserId as SdkUserId,
         api::client::room::{
             Visibility,
             create_room::{self, v3::CreationContent, v3::RoomPreset},
@@ -35,8 +37,8 @@ use matrix_sdk::{
     },
 };
 use salve_api::{
-    Access, ChannelKind, Event, Failure, FailureKind, Member, MemberState, Outcome, Presence, Role, RoomId,
-    Upload, UserId,
+    Access, ChannelKind, Event, EventId, Failure, FailureKind, HistoryAccess, Member, MemberState,
+    NotifyMode, Outcome, Role, RoomId, Upload, UserId,
 };
 use serde_json::json;
 use std::{rc::Rc, sync::Arc};
@@ -47,6 +49,10 @@ const MODERATOR: i64 = 50;
 
 pub(crate) fn parse_room(id: &RoomId) -> Result<OwnedRoomId> {
     SdkRoomId::parse(id.as_str()).map_err(error::not_found)
+}
+
+pub(crate) fn parse_event(id: &EventId) -> Result<OwnedEventId> {
+    SdkEventId::parse(id.as_str()).map_err(error::not_found)
 }
 
 pub(crate) fn parse_user(id: &UserId) -> Result<OwnedUserId> {
@@ -403,17 +409,90 @@ impl Session {
         Ok(current)
     }
 
-    pub(crate) async fn set_muted(&self, id: &RoomId, muted: bool) -> Result<Outcome> {
-        let id = parse_room(id)?;
-        let settings = self.client.notification_settings().await;
-        let result = if muted {
-            settings.set_room_notification_mode(&id, RoomNotificationMode::Mute).await
-        } else {
-            settings.delete_user_defined_room_rules(&id).await
+    pub(crate) async fn set_room_avatar(&self, id: &RoomId, image: Option<Upload>) -> Result<Outcome> {
+        let room = self.room(id)?;
+        match image {
+            Some(image) => {
+                let url = media::upload(&self.client, &image).await?;
+                room.set_avatar_url(&url, None).await.map_err(error::sdk)?;
+            }
+            None => {
+                room.remove_avatar().await.map_err(error::sdk)?;
+            }
+        }
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn enable_encryption(&self, id: &RoomId) -> Result<Outcome> {
+        let room = self.room(id)?;
+        if !room.latest_encryption_state().await.map_err(error::sdk)?.is_encrypted() {
+            room.enable_encryption().await.map_err(error::sdk)?;
+        }
+        let _ = self.rooms_dirty.unbounded_send(Some(room.room_id().to_owned()));
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn set_history_access(&self, id: &RoomId, history: HistoryAccess) -> Result<Outcome> {
+        let visibility = match history {
+            HistoryAccess::Everything => HistoryVisibility::Shared,
+            HistoryAccess::SinceInvited => HistoryVisibility::Invited,
+            HistoryAccess::SinceJoined => HistoryVisibility::Joined,
+            HistoryAccess::Anyone => HistoryVisibility::WorldReadable,
         };
-        result.map_err(error::unexpected)?;
+        let content = RoomHistoryVisibilityEventContent::new(visibility);
+        self.room(id)?.send_state_event(content).await.map_err(error::sdk)?;
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn set_notifications(&self, id: &RoomId, mode: NotifyMode) -> Result<Outcome> {
+        let id = parse_room(id)?;
+        let mode = match mode {
+            NotifyMode::All => RoomNotificationMode::AllMessages,
+            NotifyMode::MentionsOnly => RoomNotificationMode::MentionsAndKeywordsOnly,
+            NotifyMode::Muted => RoomNotificationMode::Mute,
+        };
+        let settings = self.client.notification_settings().await;
+        settings.set_room_notification_mode(&id, mode).await.map_err(error::unexpected)?;
         let _ = self.rooms_dirty.unbounded_send(Some(id));
         Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn set_favourite(&self, id: &RoomId, favourite: bool) -> Result<Outcome> {
+        self.room(id)?.set_is_favourite(favourite, None).await.map_err(error::sdk)?;
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn set_unread(&self, id: &RoomId, unread: bool) -> Result<Outcome> {
+        self.room(id)?.set_unread_flag(unread).await.map_err(error::sdk)?;
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn report(&self, id: &RoomId, event: Option<&EventId>, reason: &str) -> Result<Outcome> {
+        let room = self.room(id)?;
+        match event {
+            Some(event) => {
+                let event = parse_event(event)?;
+                room.report_content(event, Some(reason.to_owned())).await.map_err(error::sdk)?;
+            }
+            None => {
+                room.report_room(reason.to_owned()).await.map_err(error::sdk)?;
+            }
+        }
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn set_pinned(&self, id: &RoomId, event: &EventId, pinned: bool) -> Result<Outcome> {
+        let room = self.room(id)?;
+        let event = parse_event(event)?;
+        let result = if pinned { room.pin_event(&event).await } else { room.unpin_event(&event).await };
+        result.map_err(error::sdk)?;
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn message_link(&self, id: &RoomId, event: &EventId) -> Result<Outcome> {
+        let event = parse_event(event)?;
+        let link = self.room(id)?.matrix_to_event_permalink(event).await.map_err(error::sdk)?;
+        Ok(Outcome::Link(link.to_string().into()))
     }
 
     /// Salas em que uma ação sobre a comunidade também vale.
@@ -499,9 +578,11 @@ impl Session {
     }
 
     pub(crate) fn unwatch_members(&self, id: &RoomId) -> Result<Outcome> {
-        if let Some(task) = self.members.borrow_mut().remove(&parse_room(id)?) {
+        let id = parse_room(id)?;
+        if let Some(task) = self.members.borrow_mut().remove(&id) {
             task.abort();
         }
+        self.presence.unwatch(&id);
         Ok(Outcome::Done)
     }
 
@@ -523,7 +604,7 @@ impl Session {
                         avatar: self.avatar_id(member.avatar_url()),
                     },
                     role: role(level),
-                    presence: Presence::Unknown,
+                    presence: self.presence.get(member.user_id()),
                     state: match member.membership().as_str() {
                         "ban" => MemberState::Banned,
                         "invite" => MemberState::Invited,
@@ -534,6 +615,13 @@ impl Session {
             })
             .collect();
         list.sort_by(|a, b| b.role.cmp(&a.role).then_with(|| a.person.name.cmp(&b.person.name)));
+        let watched = list
+            .iter()
+            .filter(|member| member.state == MemberState::Joined)
+            .take(presence::MAX_MEMBERS)
+            .filter_map(|member| SdkUserId::parse(member.person.id.as_str()).ok())
+            .collect();
+        self.presence.watch(room.room_id().to_owned(), watched);
         Ok(list.into())
     }
 }
@@ -560,6 +648,7 @@ fn restricted_to(space: &SdkRoomId) -> RoomJoinRulesEventContent {
 
 async fn publish_members(session: &Session, room: &SdkRoom) {
     let mut updates = session.client.subscribe_to_room_updates(room.room_id());
+    let mut presence = session.presence.changed.subscribe();
     let mut published = None;
     loop {
         match session.members_of(room).await {
@@ -572,9 +661,12 @@ async fn publish_members(session: &Session, room: &SdkRoom) {
             }
             Err(failure) => log::warn!("membros de {} indisponíveis: {failure}", room.room_id()),
         }
-        match updates.recv().await {
-            Ok(_) | Err(RecvError::Lagged(_)) => {}
-            Err(RecvError::Closed) => return,
+        select! {
+            update = updates.recv().fuse() => match update {
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+            },
+            _ = presence.recv().fuse() => {}
         }
     }
 }

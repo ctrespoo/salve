@@ -19,6 +19,7 @@ serde_json.workspace = true
 url.workspace = true
 image.workspace = true
 mime.workspace = true
+unicode-normalization = "0.1"
 getrandom.workspace = true
 log.workspace = true
 

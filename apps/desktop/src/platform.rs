@@ -6,11 +6,11 @@ use crate::{
 };
 use futures_channel::mpsc::UnboundedSender;
 use salve_api::{
-    Failure, FileFilter, LocalFuture, Platform, PlatformKind, Player, PlayerStatus, Recorder, Sound, Updater,
-    Upload,
+    Failure, FileFilter, LocalFuture, MediaDeviceId, Platform, PlatformKind, Player, PlayerStatus, Recorder,
+    Sound, Updater, Upload,
 };
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
@@ -37,6 +37,10 @@ impl Player for DesktopPlayer {
 
     fn status(&self) -> Option<PlayerStatus> {
         self.audio.voice_status()
+    }
+
+    fn set_speed(&self, speed: f32) {
+        self.audio.set_speed(speed);
     }
 }
 
@@ -95,6 +99,10 @@ impl Platform for Desktop {
         files::pick(system::active_window(), filter, multiple)
     }
 
+    fn read_files(&self, paths: Vec<PathBuf>) -> LocalFuture<Result<Vec<Upload>, Failure>> {
+        files::read_all(paths)
+    }
+
     fn save_file(&self, file: Upload) -> LocalFuture<Result<(), Failure>> {
         files::save(system::active_window(), file)
     }
@@ -105,6 +113,10 @@ impl Platform for Desktop {
 
     fn stop_sound(&self, sound: Sound) {
         self.audio.stop_sound(sound);
+    }
+
+    fn set_output_device(&self, device: Option<&MediaDeviceId>) {
+        self.audio.set_output_device(device.map(MediaDeviceId::as_str));
     }
 
     fn player(&self) -> Rc<dyn Player> {

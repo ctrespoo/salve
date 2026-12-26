@@ -1,5 +1,5 @@
 use super::*;
-use gpui_kit::{AnyWindowHandle, Global, MouseButton, relative};
+use gpui_kit::{AnyWindowHandle, Global, relative};
 
 /// Estado da inicialização do aplicativo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +38,7 @@ struct Splash {
     colors: Palette,
     light: bool,
     reduced: bool,
+    windows: bool,
     step: u32,
 }
 
@@ -65,10 +66,13 @@ pub fn open_splash(
     };
     let reduced = platform.read_setting("reduced").as_deref() == Some("1");
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(408.), px(316.)), cx))),
-        titlebar: None,
         is_resizable: false,
-        is_minimizable: false,
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(408.), px(316.)), cx))),
+        titlebar: Some(TitlebarOptions {
+            appears_transparent: true,
+            title: Some("Salve".into()),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let opening = gpui_kit::open_window(options, cx, move |w, cx| {
@@ -81,6 +85,7 @@ pub fn open_splash(
             colors: Palette::new(light),
             light,
             reduced,
+            windows: platform.kind() == PlatformKind::Windows,
             step: 0,
         })
     });
@@ -147,21 +152,6 @@ impl Render for Splash {
         } else {
             0.34 * (1. - (self.step as f32 * std::f32::consts::PI / 20.).cos())
         };
-        let close = div()
-            .id("close-splash")
-            .role(gpui_kit::Role::Button)
-            .aria_label(t.close)
-            .tab_index(0)
-            .cursor_pointer()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(34.))
-            .rounded(px(10.))
-            .hover(move |d| d.bg(rgb(p.hover)))
-            .focus_visible(move |d| d.border_2().border_color(rgb(p.focus)))
-            .child(icon("x", 18., p.sub))
-            .on_click(|_, w, _| w.remove_window());
         col()
             .track_focus(&self.focus)
             .on_key_down(|e, w, cx| {
@@ -174,18 +164,7 @@ impl Render for Splash {
             .font_family("Salve Text")
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
-            .child(
-                row()
-                    .h(px(52.))
-                    .px_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_move()),
-                    )
-                    .child(close),
-            )
+            .when(self.windows, |d| d.child(surface::caption(p, t, None)))
             .child(
                 fill()
                     .items_center()

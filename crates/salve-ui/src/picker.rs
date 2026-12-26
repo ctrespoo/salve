@@ -1,0 +1,417 @@
+use super::*;
+use std::sync::OnceLock;
+
+struct Emoji {
+    group: usize,
+    glyph: &'static str,
+    pt: &'static str,
+    en: &'static str,
+    tags: &'static str,
+    skins: Vec<&'static str>,
+}
+impl Emoji {
+    fn value(&self, tone: usize) -> &'static str {
+        self.skins.get(tone.wrapping_sub(1)).copied().unwrap_or(self.glyph)
+    }
+    fn label(&self, l: Language) -> &'static str {
+        if l == Language::English { self.en } else { self.pt }
+    }
+}
+pub(super) fn folded(c: char) -> impl Iterator<Item = char> {
+    c.to_lowercase().filter_map(|c| {
+        Some(match c {
+            'á' | 'à' | 'ã' | 'â' | 'ä' => 'a',
+            'é' | 'ê' | 'è' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ô' | 'õ' | 'ö' | 'ò' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ç' => 'c',
+            '\u{0300}'..='\u{036f}' => return None,
+            _ => c,
+        })
+    })
+}
+pub(super) fn fold(q: &str) -> String {
+    q.chars().flat_map(folded).collect()
+}
+fn catalog() -> &'static [Emoji] {
+    static ALL: OnceLock<Vec<Emoji>> = OnceLock::new();
+    ALL.get_or_init(|| {
+        include_str!("emoji.tsv")
+            .lines()
+            .filter_map(|row| {
+                let mut f = row.split('\t');
+                Some(Emoji {
+                    group: f.next()?.parse().ok()?,
+                    glyph: f.next()?,
+                    pt: f.next()?,
+                    en: f.next()?,
+                    tags: f.next()?,
+                    skins: f.collect(),
+                })
+            })
+            .collect()
+    })
+}
+fn has_tag(text: &str, tag: &str) -> bool {
+    text.match_indices(tag).any(|(i, _)| {
+        text[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric())
+            && text[i + tag.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')
+    })
+}
+struct Suggestion {
+    value: String,
+    label: String,
+    person: Option<Person>,
+}
+impl Salve {
+    pub(super) fn mentions(&self, text: &str) -> Mentions {
+        let mut people = Vec::new();
+        for v in self.desk.tagged.iter().chain(match &self.compose {
+            Compose::Edit(m, _) => m.mentions.iter(),
+            _ => [].iter(),
+        }) {
+            if has_tag(text, &format!("@{}", v.name)) && !people.iter().any(|p: &Person| p.id == v.id) {
+                people.push(v.clone())
+            }
+        }
+        Mentions {
+            people,
+            everyone: self.current().is_some_and(|r| r.permissions.mention_everyone)
+                && (has_tag(text, "@sala") || has_tag(text, "@room")),
+        }
+    }
+    pub(super) fn focus_palette(&self, w: &mut Window, cx: &mut Cx) {
+        self.fields[&Field::PaletteQuery].update(cx, |i, cx| i.focus(w, cx))
+    }
+    pub(super) fn remember(&mut self, key: &str) {
+        self.desk.recent.retain(|s| s != key);
+        self.desk.recent.insert(0, key.to_string());
+        self.desk.recent.truncate(32);
+        self.platform.write_setting("recent", &self.desk.recent.join(" "))
+    }
+    fn use_emoji(&mut self, value: &str, id: Option<&MessageId>, w: &mut Window, cx: &mut Cx) {
+        self.remember(value);
+        let keep = id.is_none() && w.modifiers().shift;
+        if !keep {
+            self.close(w, cx);
+        }
+        if let Some(id) = id {
+            if let Some(room) = self.chat.clone() {
+                self.send(Command::ToggleReaction { room, message: id.clone(), key: value.into() })
+            }
+        } else {
+            self.composer.update(cx, |i, cx| {
+                if !keep {
+                    i.focus(w, cx);
+                }
+                i.replace(value.to_string(), w, cx)
+            });
+            if keep {
+                self.focus_palette(w, cx)
+            }
+        }
+    }
+    fn supported(&self, key: &str, cx: &App) -> bool {
+        if self.platform.kind() != PlatformKind::Windows {
+            return true;
+        }
+        // DirectWrite sometimes returns the missing-glyph box instead of None.
+        let sys = cx.text_system();
+        let font = sys.resolve_font(&gpui_kit::font("Segoe UI Emoji"));
+        key.chars().filter(|c| *c as u32 >= 0x1f000).all(|ch| {
+            !matches!(
+                ch,
+                '🫫' | '🫪'
+                    | '🫯'
+                    | '🫹'
+                    | '🫺'
+                    | '🫈'
+                    | '🫍'
+                    | '🫌'
+                    | '🫝'
+                    | '🛘'
+                    | '🛙'
+                    | '🪋'
+                    | '🪊'
+                    | '🪎'
+                    | '🪌'
+                    | '🪍'
+                    | '🫩'
+                    | '🫟'
+                    | '🫜'
+                    | '🫆'
+                    | '🪏'
+                    | '🪉'
+                    | '🪾'
+            ) && sys
+                .typographic_bounds(font, px(24.), ch)
+                .is_ok_and(|bounds| Some(bounds) != sys.typographic_bounds(font, px(24.), '\u{10ffff}').ok())
+        })
+    }
+    fn emoji_results(&self, q: &str, cx: &App) -> Vec<(&'static str, &'static str)> {
+        if q.is_empty() && self.desk.group == 10 {
+            self.desk
+                .recent
+                .iter()
+                .filter_map(|key| {
+                    catalog().iter().find_map(|e| {
+                        std::iter::once(e.glyph)
+                            .chain(e.skins.iter().copied())
+                            .find(|s| *s == key)
+                            .map(|v| (v, e.label(self.lang)))
+                    })
+                })
+                .filter(|(s, _)| self.supported(s, cx))
+                .collect()
+        } else {
+            catalog()
+                .iter()
+                .filter(|e| {
+                    if q.is_empty() { e.group == self.desk.group } else { e.tags.contains(q) || e.glyph == q }
+                })
+                .map(|e| (e.value(self.desk.tone), e.label(self.lang)))
+                .filter(|(s, _)| self.supported(s, cx))
+                .collect()
+        }
+    }
+    pub(super) fn emoji_picker(&self, msg: Option<&MessageId>, cx: &App) -> Div {
+        let p = self.p;
+        let t = self.t;
+        let q = fold(self.value(Field::PaletteQuery, cx).trim());
+        let mut tabs = row().justify_between();
+        let mut name = t.results;
+        for (i, key, title) in [
+            (10, "🕘", t.recent),
+            (0, "😀", t.faces),
+            (1, "👋", t.people_label),
+            (3, "🐶", t.animals),
+            (4, "🍕", t.food),
+            (5, "🚗", t.travel),
+            (6, "🎮", t.games),
+            (7, "💡", t.objects),
+            (8, "💛", t.symbols),
+            (9, "🏳️", t.flags),
+        ] {
+            let active = i == self.desk.group && q.is_empty();
+            if active {
+                name = title
+            }
+            tabs = tabs.child(
+                self.hit(format!("tab-{i}"), title, move |s, w, cx| {
+                    s.desk.group = i;
+                    s.set(Field::PaletteQuery, "", w, cx);
+                    s.focus_palette(w, cx)
+                })
+                .justify_center()
+                .size(px(if self.width < 380. { 29. } else { 33. }))
+                .text_size(px(19.))
+                .child(key)
+                .when(active, |d| d.bg(rgb(p.tint)))
+                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(title).build(w, cx)),
+            )
+        }
+        let entries = self.emoji_results(&q, cx);
+        let width = (self.width - 42.).min(360.);
+        let columns = if width < 338. { 7 } else { 8 };
+        let mut grid = col().gap_1();
+        for chunk in entries.chunks(columns) {
+            grid = grid.child(row().flex_none().children(chunk.iter().map(|&(value, title)| {
+                let id = msg.cloned();
+                let weak = self.weak.clone();
+                self.hit(format!("emoji-{value}"), title, move |s, w, cx| {
+                    s.use_emoji(value, id.as_ref(), w, cx)
+                })
+                .size(px(width / columns as f32))
+                .justify_center()
+                .text_size(px(24.))
+                .child(value)
+                .on_hover(move |over, _, cx| {
+                    let _ = weak.update(cx, |s, cx| {
+                        if *over {
+                            s.desk.emoji_hover = Some((value, title));
+                        } else if s.desk.emoji_hover == Some((value, title)) {
+                            s.desk.emoji_hover = None;
+                        }
+                        cx.notify()
+                    });
+                })
+            })))
+        }
+        if entries.is_empty() {
+            grid = grid.child(self.hint(t.none).p_4())
+        }
+        let tones = ["👋", "👋🏻", "👋🏼", "👋🏽", "👋🏾", "👋🏿"];
+        let mut d = col().gap_2().child(
+            row().gap_2().child(fill().child(self.field(Field::PaletteQuery, "search", ""))).child(
+                self.hit("tone", t.tone, |s, w, cx| {
+                    s.desk.tone_open = !s.desk.tone_open;
+                    s.focus_palette(w, cx)
+                })
+                .gap_1()
+                .px_2()
+                .h(px(44.))
+                .text_size(px(21.))
+                .child(tones[self.desk.tone])
+                .child(icon("chevron-down", 14., p.sub)),
+            ),
+        );
+        if self.desk.tone_open {
+            d = d.child(row().justify_center().gap_2().p_1().bg(rgb(p.soft)).rounded(px(10.)).children(
+                tones.into_iter().enumerate().map(|(i, key)| {
+                    self.hit(format!("tone-{i}"), t.tone, move |s, w, cx| {
+                        s.desk.tone = i;
+                        s.desk.tone_open = false;
+                        s.focus_palette(w, cx);
+                        s.platform.write_setting("tone", &i.to_string())
+                    })
+                    .size(px(36.))
+                    .text_size(px(20.))
+                    .justify_center()
+                    .child(key)
+                    .when(i == self.desk.tone, |d| d.bg(rgb(p.tint)))
+                }),
+            ))
+        } else {
+            d = d.child(tabs)
+        }
+        d.child(bold(name, 13., p.sub).ml_2())
+            .child(
+                div()
+                    .id(format!("glyphs-{}-{q}", self.desk.group))
+                    .overflow_y_scroll()
+                    .h(px((self.height - 325.).clamp(112., 236.)))
+                    .child(grid),
+            )
+            .child(line(p.line))
+            .child(
+                row().px_2().gap_2().h(px(30.)).when_some(
+                    self.desk.emoji_hover.or_else(|| entries.first().copied()),
+                    |d, (key, title)| {
+                        d.child(label(key, 21., p.fg)).child(bold(title, 14., p.sub).truncate())
+                    },
+                ),
+            )
+    }
+    fn suggestions(&self, cx: &App) -> Option<(usize, Vec<Suggestion>)> {
+        if !self.composer_focused || !self.chat_visible() || self.desk.suggestion == usize::MAX {
+            return None;
+        }
+        let state = self.composer.read(cx);
+        let text = state.value();
+        let prefix = text.get(..state.cursor())?;
+        let token = prefix.split_whitespace().next_back()?;
+        if !prefix.ends_with(token) {
+            return None;
+        }
+        let q = fold(token.get(1..)?);
+        let mut list = Vec::new();
+        if token.starts_with('@') {
+            let everyone = if self.lang == Language::English { "@room" } else { "@sala" };
+            if self.current()?.permissions.mention_everyone && !q.is_empty() && everyone.contains(&q) {
+                list.push(Suggestion { value: everyone.into(), label: self.t.everyone.into(), person: None })
+            }
+            if let Some(members) = &self.members {
+                for m in members
+                    .iter()
+                    .filter(|m| {
+                        m.state == MemberState::Joined
+                            && (fold(&m.person.name).contains(&q) || m.person.id.as_str().contains(&q))
+                    })
+                    .take(5)
+                {
+                    list.push(Suggestion {
+                        value: format!("@{}", m.person.name),
+                        label: m.person.id.to_string(),
+                        person: Some(m.person.clone()),
+                    })
+                }
+            }
+        } else if token.starts_with(':') && !q.is_empty() {
+            for e in catalog().iter().filter(|e| e.tags.contains(&q) && self.supported(e.glyph, cx)).take(5) {
+                list.push(Suggestion {
+                    value: e.value(self.desk.tone).into(),
+                    label: e.label(self.lang).into(),
+                    person: None,
+                })
+            }
+        }
+        (!list.is_empty()).then_some((prefix.len() - token.len(), list))
+    }
+    fn insert_suggestion(&mut self, start: usize, item: &Suggestion, w: &mut Window, cx: &mut Cx) {
+        if let Some(v) = &item.person {
+            self.desk.tagged.retain(|p| p.name != v.name);
+            self.desk.tagged.push(v.clone())
+        } else if !item.value.starts_with('@') {
+            self.remember(&item.value)
+        }
+        self.composer.update(cx, |i, cx| {
+            i.focus(w, cx);
+            i.set_selected_range(start..i.cursor(), cx);
+            i.replace(format!("{} ", item.value), w, cx)
+        })
+    }
+    pub(super) fn suggestion_key(&mut self, key: &str, w: &mut Window, cx: &mut Cx) -> bool {
+        if key == "enter" && matches!(self.dialog, Some(Dialog::Emoji | Dialog::React(_))) {
+            let q = fold(self.value(Field::PaletteQuery, cx).trim());
+            if let Some(&(key, _)) = self.emoji_results(&q, cx).first() {
+                let id = if let Some(Dialog::React(id)) = &self.dialog { Some(id.clone()) } else { None };
+                self.use_emoji(key, id.as_ref(), w, cx)
+            }
+            return true;
+        }
+        if matches!(self.dialog, Some(Dialog::Jump | Dialog::Forward(_))) && matches!(key, "up" | "down") {
+            let n = self.jump_rooms(cx, matches!(self.dialog, Some(Dialog::Forward(_)))).len().max(1);
+            self.desk.destination = (self.desk.destination + if key == "up" { n - 1 } else { 1 }) % n;
+            return true;
+        }
+        let Some((start, list)) = self.suggestions(cx) else { return false };
+        let n = list.len();
+        let i = self.desk.suggestion % n;
+        match key {
+            "up" => self.desk.suggestion = (i + n - 1) % n,
+            "down" => self.desk.suggestion = (i + 1) % n,
+            "escape" => self.desk.suggestion = usize::MAX,
+            "enter" | "tab" => self.insert_suggestion(start, &list[i], w, cx),
+            _ => return false,
+        }
+        true
+    }
+    pub(super) fn suggestion_view(&self, cx: &App) -> Option<Div> {
+        let (start, list) = self.suggestions(cx)?;
+        let selected = self.desk.suggestion % list.len();
+        let p = self.p;
+        Some(col().rounded(px(14.)).bg(rgb(p.panel)).p_2().children(list.into_iter().enumerate().map(
+            |(i, item)| {
+                let value = item.value.clone();
+                let name = item.label.clone();
+                let person = item.person.clone();
+                self.hit(format!("suggest-{i}"), name.clone(), move |s, w, cx| {
+                    s.insert_suggestion(start, &item, w, cx)
+                })
+                .px_3()
+                .h(px(39.))
+                .gap_2()
+                .when(i == selected, |d| d.bg(rgb(p.tint)))
+                .when_some(person, |d, v| d.child(self.face(&v, 28.)))
+                .child(bold(value, 16., p.fg).truncate())
+                .child(self.hint(name).truncate())
+            },
+        )))
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn search_both_languages() {
+        assert!(catalog().len() > 1800);
+        assert!(catalog().iter().any(|e| e.tags.contains(&fold("Coração")) && e.tags.contains("heart")));
+        assert!(catalog().iter().all(|e| !e.pt.is_empty() && !e.en.is_empty()));
+    }
+    #[test]
+    fn mentions_only_whole_names() {
+        assert!(!has_tag("a@ana @anabela", "@ana"));
+        assert!(has_tag("@Ana Maria!", "@Ana Maria"))
+    }
+}

@@ -189,28 +189,37 @@ fn sharing(c: &Call) -> bool {
     matches!(c.share, ShareState::On { .. })
 }
 fn mic(c: &Call) -> bool {
-    c.participants.first().is_some_and(|p| p.microphone)
+    c.microphone
 }
 fn sound_change(old: Option<&Call>, new: Option<&Call>) -> Option<Sound> {
     match (old, new) {
         (Some(a), Some(b)) => {
+            if b.phase == CallPhase::Connected && a.phase != b.phase {
+                return Some(Sound::JoinRoom);
+            }
+            if b.phase == CallPhase::Reconnecting && a.phase != b.phase {
+                return Some(Sound::Disconnected);
+            }
+            if b.deafened != a.deafened {
+                return Some(if b.deafened { Sound::Deafened } else { Sound::Undeafened });
+            }
+            if mic(a) != mic(b) {
+                return Some(if mic(b) { Sound::MicrophoneOn } else { Sound::MicrophoneOff });
+            }
+            if b.phase == CallPhase::Connected && a.participants.len() != b.participants.len() {
+                return Some(if a.participants.len() < b.participants.len() {
+                    Sound::JoinRoom
+                } else {
+                    Sound::LeaveRoom
+                });
+            }
             if sharing(a) != sharing(b) {
                 return Some(if sharing(b) { Sound::ShareStarted } else { Sound::ShareEnded });
             }
-            if mic(a) != mic(b) && !a.participants.is_empty() && !b.participants.is_empty() {
-                return Some(if mic(b) { Sound::MicrophoneOn } else { Sound::MicrophoneOff });
-            }
+
             let count = |c: &Call| c.participants.iter().filter(|v| v.share.is_some()).count();
             if count(a) != count(b) {
                 return Some(if count(b) > count(a) { Sound::ShareStarted } else { Sound::ShareEnded });
-            }
-            if b.phase == CallPhase::Connected {
-                if a.phase != CallPhase::Connected || b.participants.len() > a.participants.len() {
-                    return Some(Sound::JoinRoom);
-                }
-                if b.participants.len() < a.participants.len() {
-                    return Some(Sound::LeaveRoom);
-                }
             }
             None
         }
@@ -220,12 +229,26 @@ fn sound_change(old: Option<&Call>, new: Option<&Call>) -> Option<Sound> {
     }
 }
 impl Salve {
+    pub(super) fn disconnected_sound(&mut self) {
+        let now = self.platform.now_ms();
+        if self.desk.last_drop.is_none_or(|n| now - n > 1200) {
+            self.play(Sound::Disconnected);
+            self.desk.last_drop = Some(now)
+        }
+    }
     pub(super) fn call_changed(&mut self, next: Option<Arc<Call>>, w: &mut Window, cx: &mut Cx) {
         let old = std::mem::replace(&mut self.call, next);
         if old.as_ref().map(|c| &c.room) != self.call.as_ref().map(|c| &c.room) {
             self.call_clock = CallClock::Idle;
         }
         if let Some(call) = &self.call {
+            self.desk.failure = None;
+            if let Some((room, _, microphone, _)) = &mut *self.desk.last_call.borrow_mut()
+                && room == &call.room
+            {
+                *microphone = call.microphone
+            }
+            self.desk.leave_at = None;
             self.call_clock.update(call.phase, call.connected_at_ms, self.platform.now_ms());
         }
         if let Some(c) = &self.call
@@ -239,9 +262,16 @@ impl Salve {
             self.stream_ended = false;
         }
         self.ringing();
-        if let Some(sound) = sound_change(old.as_deref(), self.call.as_deref()) {
+        if self.desk.failure.is_none()
+            && let Some(sound) = sound_change(old.as_deref(), self.call.as_deref())
+        {
             let now = self.platform.now_ms();
-            if !matches!(sound, Sound::JoinRoom | Sound::LeaveRoom) {
+            if sound == Sound::Disconnected {
+                self.desk.last_drop = Some(now);
+                self.play(sound)
+            } else if sound == Sound::LeaveRoom && self.call.is_none() {
+                self.desk.leave_at = Some(now + 160)
+            } else if !matches!(sound, Sound::JoinRoom | Sound::LeaveRoom) {
                 self.play(sound)
             } else if now - self.last_room >= 400 {
                 self.play(sound);
@@ -251,6 +281,9 @@ impl Salve {
         if let Some(c) = &self.call {
             if old.as_ref().is_none_or(|v| v.problem != c.problem) {
                 self.problem_hidden = false
+            }
+            if sharing(c) && old.as_deref().is_none_or(|a| !sharing(a)) {
+                self.preview = true
             }
             if !sharing(c) {
                 self.preview = false;
@@ -266,6 +299,7 @@ impl Salve {
                 self.watch_user = None;
             }
             if c.watching.is_some() && old.as_ref().is_none_or(|prev| prev.watching.is_none()) {
+                self.preview = false;
                 self.side_chat = true
             }
             if old.is_none() {
@@ -292,7 +326,6 @@ impl Salve {
                 self.page(Page::Call, w, cx);
             }
         } else {
-            self.deafened = false;
             self.preview = false;
             self.side_chat = false;
             self.expanded = false;
@@ -349,6 +382,15 @@ impl Salve {
             CallPhase::Connecting => self.t.connecting,
         }
     }
+    fn headset(&self, c: &Call) -> Button {
+        self.tinted_tool(
+            if c.deafened { "volume-x" } else { "headphones" },
+            if c.deafened { self.t.listen } else { self.t.deafen },
+            if c.deafened { self.p.bad } else { self.p.fg },
+            send(Command::SetDeafened(!c.deafened)),
+        )
+        .bg(rgb(self.p.soft))
+    }
     fn microphone(&self, c: &Call) -> Button {
         let active = mic(c);
         self.tinted_tool(
@@ -360,8 +402,48 @@ impl Salve {
         .bg(rgb(if active { self.p.soft } else { self.p.risk }))
         .text_color(rgb(if active { self.p.fg } else { self.p.bad }))
     }
+    pub(super) fn call_failure(&self, room: &RoomId, reason: FailureKind) -> Div {
+        let p = self.p;
+        let t = self.t;
+        let room = room.clone();
+        let retry = self.btn("refresh-cw", t.retry, move |s, _, _| {
+            s.desk.failure = None;
+            let (ring, microphone, camera) = s
+                .desk
+                .last_call
+                .borrow()
+                .as_ref()
+                .filter(|v| v.0 == room)
+                .map_or((false, false, false), |v| (v.1, v.2, v.3));
+            s.send(Command::JoinCall { room: room.clone(), ring, microphone, camera })
+        });
+        let close = self.tool("x", t.close, |s, _, _| s.desk.failure = None).id("close-call-failure");
+        let mut banner = col().flex_none().bg(rgb(p.risk)).gap_1().px_3().py_1();
+        let title = row().gap_2().child(icon("phone-off", 18., p.bad));
+        if self.small() {
+            banner = banner
+                .child(title.child(bold(t.call_failed, 15., p.fg).flex_1()).child(close))
+                .child(label(self.failure(reason), 14., p.fg))
+                .child(row().justify_end().child(retry));
+        } else {
+            banner = banner.child(
+                title
+                    .child(bold(t.call_failed, 14., p.fg))
+                    .child(label(self.failure(reason), 14., p.fg).min_w_0().flex_1())
+                    .child(retry)
+                    .child(close),
+            );
+        }
+        banner
+    }
     pub(super) fn call_summary(&self, c: &Call) -> Div {
         let p = self.p;
+        let tone = match c.phase {
+            CallPhase::Connected if c.problem.is_some() => p.bad,
+            CallPhase::Connected => p.ok,
+            CallPhase::Reconnecting => p.bad,
+            _ => p.accent,
+        };
         row()
             .flex_none()
             .gap_1()
@@ -373,14 +455,15 @@ impl Salve {
                 self.hit("return-call", self.phase(c), |s, w, cx| s.page(Page::Call, w, cx))
                     .flex_1()
                     .gap_2()
-                    .child(icon("signal", 18., p.ok))
+                    .child(icon("signal", 18., tone))
                     .child(
                         fill()
-                            .child(bold(self.phase(c), 13., p.ok).truncate())
+                            .child(bold(self.phase(c), 13., tone).truncate())
                             .child(label(self.name(&c.room).to_owned(), 12., p.sub).truncate()),
                     ),
             )
-            .child(self.microphone(c).id("summary-mic"))
+            .child(self.microphone(c).id("summary-mic").size(px(32.)))
+            .child(self.headset(c).id("summary-ear").size(px(32.)))
             .child(
                 self.tool("phone-off", self.t.leave, send(Command::LeaveCall))
                     .id("summary-leave")
@@ -495,7 +578,8 @@ impl Salve {
             {
                 header = header.child(self.hint(format!("· {}", group.name)).truncate())
             }
-            let quality = match c.quality {
+            let quality = match if c.phase == CallPhase::Connected { c.quality } else { CallQuality::Unknown }
+            {
                 CallQuality::Good => p.ok,
                 CallQuality::Fair => p.accent,
                 CallQuality::Poor => p.bad,
@@ -526,6 +610,26 @@ impl Salve {
                 t.chat,
                 |s, _, _| s.side_chat = !s.side_chat,
             )));
+            if let Some(v) = c.participants.iter().find(|v| {
+                !v.me && v.volume_percent == 0 && self.account().is_some_and(|a| a.user_id == v.person.id)
+            }) {
+                main = main.child(
+                    row()
+                        .flex_none()
+                        .gap_3()
+                        .px_4()
+                        .py_2()
+                        .bg(rgb(p.tint))
+                        .child(icon("volume-x", 18., p.accent))
+                        .child(label(t.echo_hint, 14., p.fg).flex_1().min_w_0())
+                        .child(self.tinted_tool(
+                            "settings",
+                            t.volume,
+                            p.accent,
+                            show(Dialog::Volume(v.person.id.clone(), v.device.clone())),
+                        )),
+                );
+            }
             if self.stream_ended {
                 main = main.child(
                     row()
@@ -547,12 +651,14 @@ impl Salve {
                     .gap_2()
                     .child(icon(ic, 18., p.accent))
                     .child(bold(self.failure(problem.kind), 14., p.accent).flex_1());
-                let retry = matches!(
-                    problem.kind,
-                    FailureKind::CaptureDenied | FailureKind::ShareSourceClosed | FailureKind::Unexpected
-                );
-                let again = || self.btn("monitor-up", t.choose_again, show(Dialog::Picker));
-                if retry && !compact {
+                let again = || match problem.kind {
+                    FailureKind::CameraDenied => self.btn("video", t.retry, send(Command::SetCamera(true))),
+                    FailureKind::MicrophoneDenied => {
+                        self.btn("mic", t.retry, send(Command::SetMicrophone(true)))
+                    }
+                    _ => self.btn("monitor-up", t.choose_again, show(Dialog::Picker)),
+                };
+                if !compact {
                     bar = bar.child(again())
                 }
                 main = main.child(
@@ -562,7 +668,7 @@ impl Salve {
                         .flex_none()
                         .bg(rgb(p.tint))
                         .child(bar.child(self.tool("x", t.close, |s, _, _| s.problem_hidden = true)))
-                        .when(retry && compact, |d| d.child(again())),
+                        .when(compact, |d| d.child(again())),
                 )
             }
             if let ShareState::On { title, preview, audio } = &c.share {
@@ -602,12 +708,24 @@ impl Salve {
             self.tile(i, &c.participants[i], strip)
         };
         let mut stage = fill().px(px(pad));
-        if let Some(track) = track {
+        if matches!(c.phase, CallPhase::Connecting | CallPhase::Reconnecting) {
+            stage = stage
+                .items_center()
+                .justify_center()
+                .gap_4()
+                .child(center().size(px(88.)).rounded_full().bg(rgb(p.tint)).child(icon(
+                    "headphones",
+                    36.,
+                    p.accent,
+                )))
+                .child(self.title(self.phase(c), 24.))
+                .child(self.hint(self.name(&c.room).to_owned()));
+        } else if let Some(track) = track {
             let owner = c
                 .participants
                 .iter()
                 .enumerate()
-                .find(|(_, v)| v.share.as_ref().is_some_and(|s| s.track == *track));
+                .find(|(_, v)| !self.preview && v.share.as_ref().is_some_and(|s| s.track == *track));
             let mut info = row()
                 .h(px(if compact { 44. } else { 65. }))
                 .flex_none()
@@ -616,6 +734,7 @@ impl Salve {
                     d.child(self.face(&v.person, 32.))
                         .child(bold(t.screen_of.replace("{}", &v.person.name), 15., p.fg).truncate())
                 })
+                .when(self.preview, |d| d.child(bold(t.you, 14., p.fg)))
                 .child(live(t.live))
                 .child(space());
             if let Some((_, v)) = owner
@@ -711,8 +830,25 @@ impl Salve {
         } else {
             [0x2c292f, 0x202634, 0x292437, 0x2a292f]
         }[palette_index];
-        let name = if v.me { t.you.to_string() } else { v.person.name.to_string() };
+        let name = if v.me {
+            t.you
+        } else if self.account().is_some_and(|a| a.user_id == v.person.id) {
+            if self.small() { t.short_device } else { t.other_device }
+        } else {
+            v.person.name.as_ref()
+        };
         let mut d = center()
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                context_menu(
+                    self.weak.clone(),
+                    if v.me {
+                        Dialog::CallOptions
+                    } else {
+                        Dialog::Volume(v.person.id.clone(), v.device.clone())
+                    },
+                ),
+            )
             .relative()
             .flex_1()
             .min_h_0()
@@ -752,11 +888,11 @@ impl Salve {
         } else if strip && let Some(cam) = &v.camera {
             d = d.child(
                 div()
-                    .size(px(56.))
+                    .size(px(48.))
                     .flex_none()
-                    .rounded(px(14.))
+                    .rounded_full()
                     .overflow_hidden()
-                    .child(self.video.view(cam, 14.)),
+                    .child(self.video.view(cam, 24.)),
             )
         } else if !strip && let Some(cam) = &v.camera {
             let video = self.video.view(cam, 16.);
@@ -788,18 +924,21 @@ impl Salve {
             .gap_2()
             .px_3()
             .py_2()
+            .when(self.small(), |d| d.px_2().gap_1())
             .rounded(px(10.))
             .when(!strip, |d| {
                 d.absolute()
                     .left_3()
                     .bottom_3()
-                    .max_w(gpui_kit::relative(if self.small() { 0.59 } else { 0.75 }))
+                    .when(self.small(), |d| d.left_2().bottom_2())
+                    .max_w(gpui_kit::relative(if self.small() { 0.66 } else { 0.75 }))
                     .bg(rgba(0x17181edc))
             })
+            .when(v.undecryptable, |d| d.child(icon("lock-keyhole", 16., p.bad)))
             .when(v.speaking, |d| d.child(icon("audio-lines", 16., p.ok)))
             .when(!v.microphone, |d| d.child(icon("mic-off", 16., color)))
-            .child(bold(name, 14., color).truncate())
-            .when(v.share.is_some(), |d| d.child(icon("monitor-up", 16., color)));
+            .child(bold(name.to_owned(), if self.small() { 12. } else { 14. }, color).truncate())
+            .when(v.share.is_some() && !self.small(), |d| d.child(icon("monitor-up", 16., color)));
         if !strip || self.width >= 1200. {
             d = d.child(info)
         }
@@ -817,14 +956,16 @@ impl Salve {
         }
         if !v.me && !strip {
             d = d.child(
-                self.tool(
-                    "volume-2",
-                    format!("{} · {}", t.volume, v.person.name),
+                self.tinted_tool(
+                    if v.volume_percent == 0 { "volume-x" } else { "volume-2" },
+                    format!("{} · {} · {}%", t.volume, name, v.volume_percent),
+                    WHITE,
                     show(Dialog::Volume(v.person.id.clone(), v.device.clone())),
                 )
                 .absolute()
                 .right_3()
                 .bottom_3()
+                .when(self.small(), |d| d.size(px(30.)).right_2().bottom_2())
                 .bg(rgba(0x17181edc))
                 .text_color(rgb(WHITE)),
             )
@@ -840,6 +981,10 @@ impl Salve {
             .h(px(if compact { 62. } else { 106. }))
             .flex_none()
             .child(self.microphone(c))
+            .when(self.width >= 420., |d| {
+                d.child(self.tool("chevron-down", t.mic, show(Dialog::Devices(false))).size(px(25.)))
+            })
+            .child(self.headset(c))
             .child(
                 self.tinted_tool(
                     if cam { "video" } else { "video-off" },
@@ -850,6 +995,9 @@ impl Salve {
                 .bg(rgb(if cam { p.soft } else { p.risk }))
                 .text_color(rgb(if cam { p.fg } else { p.bad })),
             );
+        if self.width >= 420. {
+            d = d.child(self.tool("chevron-down", t.camera, show(Dialog::Devices(true))).size(px(25.)))
+        }
         let (ic, name) = match c.share {
             ShareState::On { .. } | ShareState::Starting => ("screen-share-off", t.stop_share),
             ShareState::Off => ("screen-share", t.share),
@@ -923,6 +1071,8 @@ mod tests {
     #[test]
     fn sound_only_on_transition() {
         let mut call = Call {
+            microphone: true,
+            deafened: false,
             room: RoomId::new("!r:test"),
             phase: CallPhase::Connected,
             connected_at_ms: None,
@@ -936,6 +1086,18 @@ mod tests {
         assert_eq!(sound_change(None, Some(&call)), Some(Sound::JoinRoom));
         assert_eq!(sound_change(Some(&call), Some(&call)), None);
         let before = call.clone();
+        call.microphone = false;
+        assert_eq!(sound_change(Some(&before), Some(&call)), Some(Sound::MicrophoneOff));
+        assert_eq!(sound_change(Some(&call), Some(&before)), Some(Sound::MicrophoneOn));
+        call.deafened = true;
+        assert_eq!(sound_change(Some(&before), Some(&call)), Some(Sound::Deafened));
+        assert_eq!(sound_change(Some(&call), Some(&before)), Some(Sound::Undeafened));
+        call.deafened = false;
+        call.microphone = true;
+        call.phase = CallPhase::Reconnecting;
+        assert_eq!(sound_change(Some(&call), Some(&call)), None);
+        assert_eq!(sound_change(Some(&before), Some(&call)), Some(Sound::Disconnected));
+        call.phase = CallPhase::Connected;
         call.share = ShareState::On { title: None, preview: None, audio: ShareAudio::None };
         assert_eq!(sound_change(Some(&before), Some(&call)), Some(Sound::ShareStarted));
         assert_eq!(sound_change(Some(&call), Some(&before)), Some(Sound::ShareEnded));

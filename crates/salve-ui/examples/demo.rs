@@ -26,7 +26,7 @@ fn main() {
         let (tx, events) = unbounded();
         let backend = Rc::new(Demo::new(tx));
         backend.boot();
-        if ["miniaturas", "fim", "recusou", "expirou", "atendeu"].into_iter().any(flag) {
+        if ["miniaturas", "fim", "recusou", "expirou", "atendeu", "reconectar"].into_iter().any(flag) {
             let demo = backend.clone();
             cx.spawn(async move |cx| {
                 for i in 1..=15 {
@@ -99,6 +99,9 @@ impl Updater for Update {
 #[derive(Default)]
 struct Playback(RefCell<Option<(Instant, PlayerStatus)>>);
 impl Player for Playback {
+    fn set_speed(&self, speed: f32) {
+        println!("speed {speed}")
+    }
     fn play_audio(&self, id: &str, _: &str, _: Arc<[u8]>, from_ms: u64) {
         self.0.replace(Some((
             Instant::now(),
@@ -126,15 +129,29 @@ impl Player for Playback {
 fn ready<T: 'static>(v: T) -> LocalFuture<Result<T, Failure>> {
     Box::pin(async move { Ok(v) })
 }
-struct Mic(Instant);
+struct Mic(Instant, Cell<Option<Instant>>, Cell<std::time::Duration>);
 impl Recorder for Mic {
     fn elapsed_ms(&self) -> u64 {
-        self.0.elapsed().as_millis() as u64
+        (self.1.get().unwrap_or_else(Instant::now) - self.0 - self.2.get()).as_millis() as u64
     }
     fn level(&self) -> f32 {
         self.0.elapsed().as_secs_f32().sin().abs()
     }
+    fn paused(&self) -> bool {
+        self.1.get().is_some()
+    }
+    fn pause(&self) {
+        self.1.set(Some(Instant::now()))
+    }
+    fn resume(&self) {
+        if let Some(start) = self.1.take() {
+            self.2.set(self.2.get() + start.elapsed())
+        }
+    }
     fn finish(self: Box<Self>) -> LocalFuture<Result<Recording, Failure>> {
+        self.preview()
+    }
+    fn preview(&self) -> LocalFuture<Result<Recording, Failure>> {
         ready(Recording {
             audio: Upload { file_name: "voz.wav".into(), mime: "audio/wav".into(), bytes: Arc::default() },
             duration_ms: self.elapsed_ms(),
@@ -144,6 +161,14 @@ impl Recorder for Mic {
     fn cancel(self: Box<Self>) {}
 }
 impl Platform for Desktop {
+    fn set_output_device(&self, device: Option<&MediaDeviceId>) {
+        if flag("saida") {
+            eprintln!("output {device:?}")
+        }
+    }
+    fn read_files(&self, _: Vec<std::path::PathBuf>) -> LocalFuture<Result<Vec<Upload>, Failure>> {
+        self.pick_files(FileFilter::Any, true)
+    }
     fn kind(&self) -> PlatformKind {
         if flag("web") { PlatformKind::Web } else { PlatformKind::Windows }
     }
@@ -186,7 +211,7 @@ impl Platform for Desktop {
         self.player.clone()
     }
     fn start_recording(&self) -> LocalFuture<Result<Box<dyn Recorder>, Failure>> {
-        ready(Box::new(Mic(Instant::now())))
+        ready(Box::new(Mic(Instant::now(), Cell::default(), Cell::default())))
     }
     fn notify(&self, title: &str, body: &str) {
         println!("{title} · {body}")

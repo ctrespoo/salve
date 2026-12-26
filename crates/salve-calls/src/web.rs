@@ -210,6 +210,9 @@ enum Wire {
     MissingKey {
         participant: String,
     },
+    KeyRecovered {
+        participant: String,
+    },
     Microphone {
         on: bool,
     },
@@ -321,6 +324,7 @@ fn translate(wire: Wire, speaking: &mut Speaking) -> Option<EngineEvent> {
             Quality::Poor => CallQuality::Poor,
         }),
         Wire::MissingKey { participant: who } => EngineEvent::MissingKey(participant(&who)),
+        Wire::KeyRecovered { participant: who } => EngineEvent::KeyRecovered(participant(&who)),
         Wire::Microphone { on } => EngineEvent::Microphone(on),
         Wire::Camera { track } => EngineEvent::Camera(track.map(TrackId::new)),
         Wire::ShareStarting => EngineEvent::Share(ShareState::Starting),
