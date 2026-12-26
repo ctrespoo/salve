@@ -1,0 +1,150 @@
+/* Cores de design/tokens.json. */
+:root {
+  --bg: #22232c;
+  --fg: #f7f7fa;
+  --sub: #b2b4c4;
+  --line: #383a46;
+  --accent: #ffd052;
+  --on-accent: #17181e;
+  color-scheme: dark;
+}
+
+:root[data-theme='light'] {
+  --bg: #ffffff;
+  --fg: #191a22;
+  --sub: #56596b;
+  --line: #e2e2e9;
+  --accent: #845100;
+  --on-accent: #ffffff;
+  color-scheme: light;
+}
+
+html,
+body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--bg);
+  color: var(--fg);
+  font: 500 15px/1.46 Manrope, system-ui, 'Segoe UI', Roboto, sans-serif;
+}
+
+#boot,
+#crash {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 24px;
+  box-sizing: border-box;
+  text-align: center;
+  background: var(--bg);
+}
+
+#boot p,
+#crash p {
+  max-width: 32ch;
+  margin: 0;
+  color: var(--sub);
+}
+
+#boot-progress {
+  width: 180px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+#boot-progress::after {
+  content: '';
+  display: block;
+  width: 40%;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--accent);
+  animation: boot-slide 1.1s ease-in-out infinite;
+}
+
+@keyframes boot-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #boot-progress::after {
+    width: 100%;
+    animation: none;
+    opacity: 0.6;
+  }
+}
+
+#boot button,
+#crash button {
+  border: 0;
+  border-radius: 12px;
+  padding: 10px 20px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+#boot a,
+.noscript a {
+  color: var(--accent);
+}
+
+#boot [hidden] {
+  display: none;
+}
+
+.noscript {
+  position: fixed;
+  inset: auto 0 20%;
+  z-index: 11;
+  margin: 0;
+  padding: 0 24px;
+  text-align: center;
+}
+
+/* Vídeo recebido, aberto sobre o aplicativo. */
+#salve-video {
+  box-sizing: border-box;
+  width: min(960px, 92vw);
+  max-height: 92vh;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: #14151b;
+}
+
+#salve-video::backdrop {
+  background: rgb(0 0 0 / 70%);
+}
+
+#salve-video video {
+  display: block;
+  width: 100%;
+  max-height: calc(92vh - 72px);
+}
+
+#salve-video button {
+  display: block;
+  margin: 0 0 8px auto;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 12px;
+  background: #2b2d38;
+  color: #f7f7fa;
+  font-size: 22px;
+  cursor: pointer;
+}

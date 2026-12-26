@@ -1,0 +1,412 @@
+use super::*;
+
+pub const NOW: i64 = 1_800_000_000_000 / 86_400_000 * 86_400_000 + (20 * 60 + 47) * 60_000;
+pub const NAMES: [&str; 9] =
+    ["Bia Santos", "Rafa Lima", "Yumi", "Caio Alves", "Ian", "Luna Rocha", "Biscoito", "Dani Costa", "Nico"];
+pub const GAME: &[u8] = include_bytes!("../../../../design/arte/curva.png");
+pub const PORTRAITS: &[u8] = include_bytes!("../../../../design/arte/retratos.png");
+
+pub fn user(i: usize) -> Person {
+    Person {
+        id: UserId::new(format!(
+            "@{}:matrix.org",
+            NAMES[i].split_whitespace().next().unwrap_or_default().to_lowercase()
+        )),
+        name: if flag("nomes") && i == 0 {
+            "Beatriz Santos de Albuquerque e Oliveira · Design, fotografia e direção de arte".into()
+        } else {
+            NAMES[i].into()
+        },
+        avatar: (!flag("iniciais")).then(|| MediaId::new(i.to_string())),
+    }
+}
+pub fn account() -> Account {
+    let me = user(4);
+    Account {
+        user_id: me.id,
+        device_id: DeviceId::new("DESKTOP"),
+        display_name: me.name,
+        avatar: me.avatar,
+        manage_url: None,
+    }
+}
+pub fn security() -> Security {
+    Security {
+        this_device_verified: false,
+        recovery: if flag("chave") { RecoveryState::Disabled } else { RecoveryState::Incomplete },
+        devices: Arc::from([
+            Device {
+                id: DeviceId::new("DESKTOP"),
+                name: "Windows".into(),
+                verified: false,
+                current: true,
+                last_seen_ms: Some(NOW),
+            },
+            Device {
+                id: DeviceId::new("NOTEBOOK"),
+                name: if flag("sem-nome") { "  " } else { "Notebook" }.into(),
+                verified: true,
+                current: false,
+                last_seen_ms: Some(NOW),
+            },
+        ]),
+    }
+}
+pub fn members() -> Arc<[Member]> {
+    if flag("300") {
+        return (0..300)
+            .map(|i| Member {
+                person: Person {
+                    id: UserId::new(format!("@p{i}:matrix.org")),
+                    name: format!("{} · {}", NAMES[i % 9], i + 1).into(),
+                    avatar: Some(MediaId::new(format!("member-{i}"))),
+                },
+                role: Role::Member,
+                presence: Presence::Online,
+                state: MemberState::Joined,
+                can_moderate: true,
+            })
+            .collect();
+    }
+    [0, 4, 3, 5, 1, 2, 7, 8]
+        .into_iter()
+        .map(|i| Member {
+            person: user(i),
+            role: match i {
+                0 => Role::Admin,
+                4 => Role::Moderator,
+                _ => Role::Member,
+            },
+            presence: Presence::Online,
+            state: MemberState::Joined,
+            can_moderate: !matches!(i, 0 | 4),
+        })
+        .collect()
+}
+fn perms() -> Permissions {
+    Permissions {
+        send: true,
+        invite: true,
+        redact_others: true,
+        kick: true,
+        ban: true,
+        change_roles: true,
+        change_settings: true,
+        manage_channels: true,
+        join_call: true,
+    }
+}
+pub fn room(name: &str, kind: RoomKind) -> Room {
+    Room {
+        id: RoomId::new(name),
+        name: name.into(),
+        topic: None,
+        avatar: None,
+        kind,
+        membership: Membership::Joined,
+        encryption: Encryption::Encrypted,
+        unread: 0,
+        mentions: 0,
+        muted: false,
+        latest: None,
+        member_count: 8,
+        permissions: perms(),
+        call: None,
+    }
+}
+pub fn rooms() -> Vec<Arc<Room>> {
+    let mut rooms = Vec::new();
+    for (i, who, avatar, preview, unread) in [
+        (0, "Bia Santos", "0", "Bora correr hoje?", 0),
+        (3, "Turma da laje", "laje", "Já tô na sala!", 3),
+        (1, "Rafa Lima", "1", "", 1),
+        (2, "Yumi", "2", "", 0),
+        (7, "Café das seis", "cafe", "combinado!", 0),
+        (3, "Caio Alves", "3", "Valeu!", 0),
+        (5, "Luna Rocha", "5", "Cheguei em casa", 0),
+        (8, "Praia no sábado", "onda", "8h no posto 6?", 0),
+        (7, "Dani Costa", "7", "Até amanhã!", 0),
+    ] {
+        let mut r = room(
+            who,
+            if avatar.len() > 1 {
+                RoomKind::Group
+            } else {
+                RoomKind::Direct {
+                    with: user(i),
+                    presence: if i <= 3 { Presence::Online } else { Presence::Offline },
+                }
+            },
+        );
+        if flag("nomes") && i == 0 {
+            r.name = user(i).name;
+        }
+        r.avatar = (!flag("iniciais")).then(|| MediaId::new(avatar));
+        r.unread = unread;
+        if flag("leitura") && i == 0 {
+            r.unread = 4;
+            r.muted = true
+        }
+        r.latest = Some(Preview {
+            sender: Some(user(if who == "Caio Alves" { 4 } else { i })),
+            mine: who == "Caio Alves",
+            content: match who {
+                "Bia Santos" if flag("aparelho") => PreviewContent::Undecryptable,
+                "Rafa Lima" => PreviewContent::Voice { duration_ms: 12000 },
+                "Yumi" => PreviewContent::Image,
+                _ => PreviewContent::Text(preview.into()),
+            },
+            timestamp_ms: NOW - 60_000 * (5 + rooms.len() as i64 * 11),
+        });
+        rooms.push(Arc::new(r))
+    }
+    for (name, kind) in [
+        ("avisos", RoomKind::Announcements),
+        ("geral", RoomKind::Text),
+        ("clipes", RoomKind::Text),
+        ("rolês", RoomKind::Text),
+        ("Jogando agora", RoomKind::Voice),
+        ("Varanda", RoomKind::Voice),
+    ] {
+        let mut r = room(name, kind);
+        r.encryption = Encryption::NotEncrypted;
+        match name {
+            "geral" => r.topic = Some("O ponto de encontro da turma".into()),
+            "avisos" => r.permissions.send = false,
+            "clipes" => r.unread = 3,
+            "Jogando agora" if !flag("nova") => {
+                r.call = Some(RoomCall {
+                    started_ms: Some(NOW - 1122000),
+                    participants: [0, 3, 2, 4]
+                        .into_iter()
+                        .map(|i| RoomCallMember { person: user(i), sharing: Some(i == 0) })
+                        .collect(),
+                })
+            }
+            _ => {}
+        }
+        rooms.push(Arc::new(r))
+    }
+    rooms
+}
+pub fn communities() -> Vec<Arc<Community>> {
+    [("Turma da laje", "laje"), ("Trilhas", "floresta"), ("Som", "pista")]
+        .into_iter()
+        .map(|(name, avatar)| {
+            Arc::new(Community {
+                id: RoomId::new(format!("!{name}")),
+                name: name.into(),
+                topic: (flag("convite") && avatar == "laje")
+                    .then(|| "Corridas, jogos e conversa no fim do dia.".into()),
+                avatar: (!flag("iniciais")).then(|| MediaId::new(avatar)),
+                permissions: perms(),
+                membership: if flag("convite") && avatar == "laje" {
+                    Membership::Invited { by: Some(user(0)) }
+                } else {
+                    Membership::Joined
+                },
+                member_count: if flag("300") { 300 } else { 12 },
+                categories: if avatar == "laje" {
+                    Arc::from([Category {
+                        id: None,
+                        name: "".into(),
+                        channels: ["avisos", "geral", "clipes", "rolês", "Jogando agora", "Varanda"]
+                            .into_iter()
+                            .map(|name| Channel {
+                                id: RoomId::new(name),
+                                name: name.into(),
+                                kind: match name {
+                                    "avisos" => ChannelKind::Announcements,
+                                    "Jogando agora" | "Varanda" => ChannelKind::Voice,
+                                    _ => ChannelKind::Text,
+                                },
+                                access: ChannelAccess::Joined,
+                                restricted: name == "avisos",
+                            })
+                            .collect(),
+                    }])
+                } else {
+                    Arc::default()
+                },
+            })
+        })
+        .collect()
+}
+pub fn media(id: &str, name: &str, mime: &str) -> Media {
+    Media {
+        id: MediaId::new(id),
+        thumbnail: None,
+        file_name: name.into(),
+        caption: None,
+        mime: mime.into(),
+        size_bytes: Some(128000),
+        width: None,
+        height: None,
+        duration_ms: Some(12000),
+    }
+}
+pub fn message(i: usize, minute: i64, text: &str) -> Message {
+    Message {
+        id: MessageId::new(format!("{minute}-{i}")),
+        sender: user(i),
+        mine: i == 4,
+        timestamp_ms: NOW - minute * 60000,
+        body: Body::Text(text.into()),
+        reply_to: None,
+        reactions: Arc::default(),
+        edited: false,
+        delivery: Delivery::Read { by: 1 },
+        can_edit: i == 4,
+        can_delete: true,
+    }
+}
+pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
+    let mut items = vec![TimelineItem::Day { timestamp_ms: NOW }];
+    if id.as_str() == "geral" && flag("nova") {
+        for (i, notice) in
+            [Notice::Created, Notice::Joined, Notice::RoomRenamed("geral".into()), Notice::Joined]
+                .into_iter()
+                .enumerate()
+        {
+            items.push(TimelineItem::Notice {
+                id: MessageId::new(format!("n{i}")),
+                who: user(i),
+                notice,
+                timestamp_ms: NOW,
+            });
+        }
+        return items;
+    }
+    if id.as_str() == "Bia Santos" && flag("aparelho") {
+        for i in 0..12 {
+            let mut m = message(if i % 2 == 0 { 4 } else { 0 }, 16 - i, "");
+            m.body = Body::Undecryptable;
+            items.push(TimelineItem::Message(Arc::new(m)));
+        }
+        return items;
+    }
+    if flag("markdown") {
+        for (i, text) in [
+            "**Bora correr?**",
+            "Mais detalhes em https://matrix.org",
+            "Veja [o site](https://matrix.org) ou matrix:u/ana:matrix.org",
+        ]
+        .iter()
+        .enumerate()
+        {
+            items.push(TimelineItem::Message(Arc::new(message(0, 12 - i as i64, text))))
+        }
+        return items;
+    }
+    let messages: &[(usize, i64, &str)] = match id.as_str() {
+        "Bia Santos" | "geral" if flag("longas") => &[
+            (0, 22, "Lembrei de uma coisa!"),
+            (
+                0,
+                21,
+                "O ponto de encontro mudou. A gente vai sair da praça, passar pela orla e subir pela primeira rua depois do mercado. De lá dá para ver a curva inteira.",
+            ),
+            (0, 20, "Quem chegar mais tarde pode ir direto para o terraço."),
+            (
+                2,
+                12,
+                "O nome do arquivo ficou enorme: CurvaDoSol_VersaoFinalDaEquipeDeFilmagemDaOrlaSemCortes_2026_12_26_Tomada009_ComComentarios",
+            ),
+            (4, 3, "Perfeito, vou levar a câmera."),
+            (4, 2, "Alguém consegue levar um tripé?"),
+        ],
+        "Bia Santos" | "geral" if flag("sequencia") => &[
+            (0, 22, "Vocês viram a atualização?"),
+            (0, 21, "Chegou a pista da praia!"),
+            (0, 20, "A gente pode testar hoje."),
+            (1, 12, "Vou chamar o pessoal."),
+            (4, 3, "Tô dentro."),
+            (4, 2, "Já entrei na sala."),
+        ],
+        "Bia Santos" => &[
+            (0, 16, "Consegui liberar a pista nova!"),
+            (0, 15, "game"),
+            (4, 12, "Essa é a da orla?"),
+            (0, 8, "audio"),
+            (0, 5, "Bora correr hoje?"),
+        ],
+        "geral" => &[
+            (5, 58, "Atualizei o jogo. Hoje tem corrida?"),
+            (1, 52, "Quem topa jogar hoje?"),
+            (2, 45, "Eu! Só preciso terminar uma coisa aqui."),
+            (0, 14, "A sala tá aberta, é só entrar."),
+            (3, 11, "Já tô na sala!"),
+            (0, 2, "Olha só a pista que eu liberei!"),
+            (2, 1, "A da praia? Quero ver essa curva de novo."),
+            (4, 0, "Freia depois da placa azul!"),
+        ],
+        "Café das seis" => &[
+            (7, 72, "Hoje tem café na varanda?"),
+            (1, 70, "Levo o bolo! Alguém tem a receita do pão de queijo?"),
+            (5, 67, "Tá na mão."),
+            (5, 66, "pdf"),
+            (4, 56, "Passo aí às seis. Levo o café."),
+            (7, 44, "Combinado!"),
+        ],
+        _ => &[],
+    };
+    for &(i, min, text) in messages {
+        let mut m = message(i, min, text);
+        match text {
+            "game" => m.body = Body::Image(media("game", "Curva do Sol.png", "image/png")),
+            "audio" => {
+                m.body = Body::Voice {
+                    media: media("audio", "voz.wav", "audio/wav"),
+                    waveform: (0..56).map(|i| ((i * 71 + 13) % 244) as u8).collect(),
+                }
+            }
+            "pdf" => m.body = Body::File(media("pdf", "Pão de queijo.pdf", "application/pdf")),
+            "Essa é a da orla?" => {
+                m.reply_to = Some(Reply {
+                    id: MessageId::new("16-0"),
+                    sender: Some(user(0)),
+                    preview: Some(PreviewContent::Text("Consegui liberar a pista nova!".into())),
+                })
+            }
+            _ => {}
+        }
+        if matches!(min, 15 | 45 | 1) {
+            m.reactions = Arc::from([Reaction {
+                key: if min == 1 { "🔥" } else { "❤️" }.into(),
+                mine: false,
+                count: if min == 45 { 2 } else { 1 },
+            }])
+        }
+        items.push(TimelineItem::Message(Arc::new(m)))
+    }
+    items
+}
+pub fn call(room: RoomId) -> Call {
+    Call {
+        room,
+        phase: CallPhase::Connected,
+        connected_at_ms: Some(NOW - 1122000),
+        participants: [4, 0, 3, 2]
+            .into_iter()
+            .map(|i| Participant {
+                person: user(i),
+                device: DeviceId::new(i.to_string()),
+                me: i == 4,
+                speaking: i == 3,
+                microphone: i != 2,
+                camera: (i == 2).then(|| TrackId::new("cam")),
+                share: (i == 0).then(|| RemoteShare {
+                    track: TrackId::new("race"),
+                    has_audio: true,
+                    volume_percent: 70,
+                }),
+                volume_percent: 100,
+            })
+            .collect(),
+        quality: CallQuality::Good,
+        encrypted: true,
+        share: ShareState::Off,
+        watching: None,
+        problem: None,
+    }
+}

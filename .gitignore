@@ -1,0 +1,7 @@
+/target/
+/dist/
+/.tools/
+node_modules/
+/deploy/release.env
+/deploy/keys/
+*.minisign.key

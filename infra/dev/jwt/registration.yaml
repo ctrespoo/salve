@@ -1,0 +1,13 @@
+# Registro do lk-jwt-service como application service (só desenvolvimento).
+id: lk-jwt-service
+as_token: "salve-dev-as-token"
+hs_token: "salve-dev-hs-token"
+sender_localpart: _lk_jwt_service
+namespaces:
+  users:
+    - exclusive: false
+      regex: ".*"
+url: null
+io.element.msc4502.scopes: ["urn:matrix:client:io.element.msc4502:rooms:is_joined"]
+io.element.msc4512.proxy_prefix: "rtc/livekit"
+io.element.msc4512.proxy_url: "http://salve-dev-core-jwt:8080"

@@ -1,0 +1,11 @@
+{
+  "name": "salve-calls-bridge",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "bun build.js"
+  },
+  "dependencies": {
+    "livekit-client": "2.26.3"
+  }
+}

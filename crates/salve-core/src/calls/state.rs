@@ -1,0 +1,207 @@
+//! Estado da chamada em curso e o retrato publicado à interface.
+
+use super::{
+    keys::MediaKey,
+    membership::{Member, Own, Published},
+};
+use futures_channel::oneshot;
+use matrix_sdk::{
+    Room,
+    ruma::{OwnedEventId, OwnedRoomId, OwnedUserId},
+};
+use salve_api::{
+    Call, CallPhase, CallQuality, DeviceId, Failure, Outcome, Participant, Person, RemoteShare, RoomId,
+    ShareState, TrackId, UserId,
+};
+use salve_calls::TrackSource;
+use std::{
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, HashMap, HashSet},
+    rc::Rc,
+    sync::Arc,
+};
+
+pub(super) type Reply = oneshot::Sender<Result<Outcome, Failure>>;
+
+/// Conexão com um SFU, identificada pelo endereço do serviço de tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Link {
+    Fetching,
+    Connecting,
+    Connected,
+    Reconnecting,
+    /// Caiu; tenta de novo neste instante.
+    Waiting {
+        at: i64,
+    },
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Retry {
+    pub(super) attempts: u32,
+}
+
+impl Retry {
+    /// Espera crescente, até 30 s.
+    pub(super) fn next_delay_ms(&mut self) -> i64 {
+        self.attempts = self.attempts.saturating_add(1);
+        (1_000_i64 << self.attempts.min(5)).min(30_000)
+    }
+}
+
+pub(super) struct Track {
+    pub(super) connection: String,
+    pub(super) identity: String,
+    pub(super) source: TrackSource,
+    pub(super) muted: bool,
+}
+
+/// Participação publicada, compartilhada com as tarefas que a escrevem.
+pub(super) type Announced = Rc<RefCell<Option<(Own, Published)>>>;
+
+pub(super) struct Active {
+    pub(super) generation: u64,
+    pub(super) room: Room,
+    pub(super) direct: bool,
+    pub(super) encrypted: bool,
+    pub(super) video: bool,
+    pub(super) identity: String,
+    /// A pessoa pediu o toque e ele ainda não foi enviado.
+    pub(super) ring: bool,
+    pub(super) ringing_until: Option<i64>,
+    /// Toque enviado por este aparelho, que uma recusa precisa referenciar.
+    pub(super) notification: Rc<RefCell<Option<OwnedEventId>>>,
+    pub(super) join_reply: Option<Reply>,
+    /// Saiu: as tarefas em andamento não publicam mais nada.
+    pub(super) cancelled: Rc<Cell<bool>>,
+    pub(super) announced: Announced,
+    pub(super) heartbeat_busy: bool,
+    pub(super) restart_at: i64,
+    /// Momento da própria entrada, visto no estado da sala.
+    pub(super) joined_ts: Option<i64>,
+
+    /// Serviço do SFU em que este aparelho publica.
+    pub(super) focus: Option<String>,
+    pub(super) links: BTreeMap<String, (Link, Retry)>,
+    pub(super) connected_at_ms: Option<i64>,
+
+    /// Os demais aparelhos, em ordem de entrada.
+    pub(super) members: Vec<Member>,
+    pub(super) people: HashMap<OwnedUserId, Person>,
+    pub(super) had_peers: bool,
+
+    pub(super) key: Option<MediaKey>,
+    pub(super) activate_key_at: Option<i64>,
+    /// Entrada e índice da chave que cada aparelho já recebeu.
+    pub(super) delivered: HashMap<String, (i64, u8)>,
+    pub(super) sending_keys: bool,
+    pub(super) keys_retry_at: i64,
+
+    pub(super) microphone: bool,
+    pub(super) microphone_wanted: bool,
+    pub(super) camera: Option<TrackId>,
+    pub(super) camera_wanted: bool,
+    pub(super) share: ShareState,
+    pub(super) watching: Option<TrackId>,
+    pub(super) tracks: HashMap<TrackId, Track>,
+    pub(super) speaking: HashSet<String>,
+    pub(super) share_volumes: HashMap<String, u16>,
+    pub(super) quality: CallQuality,
+    pub(super) problem: Option<Failure>,
+    pub(super) published: Option<Arc<Call>>,
+}
+
+impl Active {
+    pub(super) fn room_id(&self) -> OwnedRoomId {
+        self.room.room_id().to_owned()
+    }
+
+    /// Há onde publicar.
+    pub(super) fn connected(&self) -> bool {
+        let link = self.focus.as_ref().and_then(|focus| self.links.get(focus));
+        link.is_some_and(|(link, _)| *link == Link::Connected)
+    }
+
+    fn phase(&self) -> CallPhase {
+        let link = self.focus.as_ref().and_then(|focus| self.links.get(focus));
+        match link.map(|(link, _)| *link) {
+            Some(Link::Connected) if self.ringing_until.is_some() && self.members.is_empty() => {
+                CallPhase::Ringing
+            }
+            Some(Link::Connected) => CallPhase::Connected,
+            Some(Link::Reconnecting | Link::Waiting { .. }) => CallPhase::Reconnecting,
+            Some(Link::Fetching) if self.connected_at_ms.is_some() => CallPhase::Reconnecting,
+            Some(Link::Fetching | Link::Connecting) | None => CallPhase::Connecting,
+        }
+    }
+
+    pub(super) fn track_of(&self, identity: &str, source: TrackSource) -> Option<(&TrackId, &Track)> {
+        self.tracks.iter().find(|(_, track)| track.identity == identity && track.source == source)
+    }
+
+    fn participant(
+        &self,
+        person: Person,
+        device: &str,
+        identity: &str,
+        volumes: &HashMap<OwnedUserId, u16>,
+        user: &OwnedUserId,
+    ) -> Participant {
+        let me = identity == self.identity;
+        let microphone = if me {
+            self.microphone
+        } else {
+            self.track_of(identity, TrackSource::Microphone).is_some_and(|(_, track)| !track.muted)
+        };
+        let camera = if me {
+            self.camera.clone()
+        } else {
+            self.track_of(identity, TrackSource::Camera)
+                .filter(|(_, track)| !track.muted)
+                .map(|(id, _)| id.clone())
+        };
+        let share = (!me).then(|| self.track_of(identity, TrackSource::Screen)).flatten().map(|(id, _)| {
+            RemoteShare {
+                track: id.clone(),
+                has_audio: self.track_of(identity, TrackSource::ScreenAudio).is_some(),
+                volume_percent: self.share_volumes.get(identity).copied().unwrap_or(100),
+            }
+        });
+        Participant {
+            person,
+            device: DeviceId::new(device),
+            me,
+            speaking: self.speaking.contains(identity),
+            microphone,
+            camera,
+            share,
+            volume_percent: volumes.get(user).copied().unwrap_or(100),
+        }
+    }
+
+    pub(super) fn snapshot(&self, me: (&OwnedUserId, &str), volumes: &HashMap<OwnedUserId, u16>) -> Call {
+        let person = |user: &OwnedUserId| {
+            self.people.get(user).cloned().unwrap_or_else(|| Person {
+                id: UserId::new(user.as_str()),
+                name: user.localpart().into(),
+                avatar: None,
+            })
+        };
+        let own = self.participant(person(me.0), me.1, &self.identity, volumes, me.0);
+        let others = self.members.iter().map(|member| {
+            let identity = member.identity();
+            self.participant(person(&member.user), member.device.as_str(), &identity, volumes, &member.user)
+        });
+        Call {
+            room: RoomId::new(self.room.room_id().as_str()),
+            phase: self.phase(),
+            connected_at_ms: self.connected_at_ms,
+            participants: std::iter::once(own).chain(others).collect(),
+            quality: self.quality,
+            encrypted: self.encrypted,
+            share: self.share.clone(),
+            watching: self.watching.clone(),
+            problem: self.problem.clone(),
+        }
+    }
+}

@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Salve · Galeria de telas</title>
+<link rel="icon" href="marca/favicon.svg">
+<style>
+@font-face{font-family:Manrope;src:url(fontes/Manrope.ttf);font-weight:200 800}
+*{box-sizing:border-box}
+body{margin:0;background:#101116;color:#faf9f6;font:600 15px Manrope,sans-serif;--panel:#22232c;--text:#faf9f6;--muted:#b2b4c4;color-scheme:dark}
+body.claro{background:#e9e9f0;color:#17181e;--panel:#fff;--text:#17181e;--muted:#56596b;color-scheme:light}
+main{width:min(1440px,calc(100vw - 56px),calc((100vh - 160px)*1.6));margin:auto;min-width:min(94vw,710px);padding:16px 0}
+header,footer,nav{display:flex;align-items:center;gap:10px}header,footer{padding:8px 0 16px;flex-wrap:wrap}footer{padding:14px 0;color:var(--muted);font-size:13px}
+header>img{width:111px;margin-right:18px}
+select,button,a{border:0;border-radius:11px;font:700 14px Manrope,sans-serif;color:var(--text);background:var(--panel);padding:10px 14px;cursor:pointer}
+select{max-width:100%}nav{margin-left:auto}button[aria-pressed=true]{background:#ffca38;color:#17181e}a{color:inherit;text-decoration:none;font-size:13px}footer a:first-of-type{margin-left:auto}a:hover{text-decoration:underline}button:focus-visible,a:focus-visible,select:focus-visible{outline:3px solid #659efe;outline-offset:2px}
+figure{margin:0;overflow:auto;border-radius:14px;box-shadow:0 8px 24px #08080f15}figure img{display:block;width:100%;height:auto;cursor:zoom-in}figure.full img{width:1440px;cursor:zoom-out}
+@media(max-width:760px){header>img{width:95px}nav{margin-left:0}main{width:94%}footer a:first-of-type{margin:0}}
+</style></head>
+<body>
+<main>
+<header>
+<img id="logo" src="marca/logo-escuro.svg" alt="Salve">
+<select id="lista" aria-label="Tela"></select>
+<nav aria-label="Controles da galeria">
+<button id="voltar" aria-label="Tela anterior">←</button><button id="avancar" aria-label="Próxima tela">→</button>
+<button id="escuro" aria-pressed="true">Escuro</button><button id="claro" aria-pressed="false">Claro</button>
+</nav>
+</header>
+<figure><img width="1440" height="900" id="prancha" alt="" src="telas/escuro/06-assistir.png"></figure>
+<footer><span id="contador" aria-live="polite"></span> · <span>Use as setas para navegar e T para trocar o tema</span>
+<a href="README.md">Guia visual e sonoro</a><button id="zoom" aria-pressed="false">Ver em 100%</button><a id="png" href="telas/escuro/06-assistir.png">Abrir PNG ↗</a></footer>
+</main>
+<script>
+const telas=[
+['01-entrada','Entrada na Web'],['02-provedor','Provedor Matrix'],['21-criar-conta','Criar conta'],['28-entrar-no-navegador','Entrar no navegador'],['03-conversa','Conversa privada'],['29-novo-grupo','Criar grupo'],['20-grupo','Conversa em grupo'],['22-chamada-recebida','Chamada recebida'],['04-comunidade','Comunidade e canais'],['05-chamada','Sala de voz e vídeo'],['06-assistir','Assistir e conversar'],['07-escolher-janela','Escolher janela'],['08-escolher-tela','Escolher tela'],['26-audio-do-jogo','Incluir áudio do jogo'],['09-transmitindo','Transmitindo'],['25-falha-na-captura','Fim da captura'],['10-membros','Membros do canal'],['11-moderacao','Moderação'],['12-configuracoes','Aparência e idioma'],['27-som','Preferências de som'],['13-verificacao','Verificar dispositivo'],['14-recuperacao','Recuperar chaves'],['15-vazio','Primeiro acesso'],['16-carregando','Sincronização'],['17-erro','Erro ao carregar'],['18-sem-conexao','Sem conexão'],['19-atualizacao','Atualização no Windows'],['23-sign-in-en','Sign in · EN'],['24-watch-en','Watch and chat · EN']]
+const $=id=>document.getElementById(id)
+let tema='escuro',atual=10
+telas.forEach(([id,titulo])=>$('lista').add(new Option(titulo,id)))
+function ver(n=atual,t=tema){
+  atual=(n+telas.length)%telas.length
+  tema=t
+  const [nome,rotulo]=telas[atual]
+  document.body.className=t
+  $('lista').selectedIndex=atual
+  $('contador').textContent=(atual+1)+' / '+telas.length
+  $('logo').src='marca/logo-'+t+'.svg'
+  $('prancha').alt=rotulo+' · Tema '+t
+  $('prancha').src=$('png').href='telas/'+t+'/'+nome+'.png'
+  for(const k of ['claro','escuro'])$(k).setAttribute('aria-pressed',k===t)
+}
+function ampliar(){
+  const estado=document.querySelector('figure').classList.toggle('full')
+  $('zoom').textContent=estado?'Ajustar à janela':'Ver em 100%'
+  $('zoom').setAttribute('aria-pressed',estado)
+}
+$('prancha').onclick=$('zoom').onclick=ampliar
+$('voltar').onclick=()=>ver(atual-1)
+$('avancar').onclick=()=>ver(atual+1)
+$('lista').onchange=()=>ver($('lista').selectedIndex)
+for(const t of ['claro','escuro'])$(t).onclick=()=>ver(atual,t)
+document.addEventListener('keydown',e=>{
+  if(e.ctrlKey||e.metaKey||e.altKey)return
+  if(e.key.toLowerCase()==='t')ver(atual,tema==='escuro'?'claro':'escuro')
+  if(e.target.tagName==='SELECT')return
+  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();ver(atual+(e.key==='ArrowLeft'?-1:1))}
+})
+ver()
+</script>
+</body></html>

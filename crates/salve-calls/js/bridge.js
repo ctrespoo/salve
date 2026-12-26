@@ -1,0 +1,625 @@
+// Ponte entre o motor em Rust (src/web.rs) e o livekit-client. Pedidos entram por métodos
+// síncronos (para valer o gesto da pessoa); tudo que acontece volta como um JSON em onEvent.
+import {
+  BaseKeyProvider,
+  ConnectionQuality,
+  DisconnectReason,
+  Room,
+  RoomEvent,
+  Track,
+  createLocalScreenTracks,
+} from 'livekit-client';
+
+// Mesmo formato do Element Call: 32 bytes crus usados como material HKDF.
+class MatrixKeyProvider extends BaseKeyProvider {
+  constructor() {
+    super({ ratchetWindowSize: 10, keyringSize: 256 });
+  }
+  async setRaw(identity, index, bytes) {
+    const material = await crypto.subtle.importKey('raw', bytes, 'HKDF', false, ['deriveBits', 'deriveKey']);
+    this.onSetEncryptionKey(material, identity, index);
+  }
+}
+
+const SOURCES = {
+  [Track.Source.Microphone]: 'microphone',
+  [Track.Source.Camera]: 'camera',
+  [Track.Source.ScreenShare]: 'screen',
+  [Track.Source.ScreenShareAudio]: 'screenAudio',
+};
+
+// O token vai na URL de conexão; não pode sair em mensagens de erro.
+const detail = (error) =>
+  `${error?.name ?? 'Error'}: ${error?.message ?? error}`.replace(/access_token=[^&\s"']+/g, 'access_token=..');
+
+const isScreen = (publication) => ['screen', 'screenAudio'].includes(SOURCES[publication.source]);
+
+// Em uma conexão cifrada, mídia em claro não é recebida: o SFU poderia forjá-la.
+const trusted = (link, publication) => !link.encrypted || publication.isEncrypted;
+
+function failureKind(error, denied) {
+  if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') return denied;
+  if (error?.name === 'NotFoundError' || error?.name === 'OverconstrainedError') return 'deviceNotFound';
+  return 'unexpected';
+}
+
+export class Bridge {
+  constructor(onEvent, workerUrl) {
+    this.onEvent = onEvent;
+    this.workerUrl = workerUrl;
+    this.links = new Map();
+    this.videos = new Map();
+    this.selected = { audioinput: null, audiooutput: null, videoinput: null };
+    this.senderIndex = 0;
+    // Não volta a zero em leave(): uma captura antiga ainda pendente não pode valer de novo.
+    this.shareGeneration = 0;
+    this.#reset();
+  }
+
+  #reset() {
+    this.provider = new MatrixKeyProvider();
+    this.keys = new Map();
+    this.keyQueue = Promise.resolve();
+    this.watched = new Set();
+    this.volumes = new Map();
+    this.deafened = false;
+    this.senderIndex = 0;
+    this.microphoneWanted = false;
+    this.cameraWanted = false;
+    this.share = null;
+  }
+
+  emit(event) {
+    this.onEvent(JSON.stringify(event));
+  }
+
+  problem(kind, error) {
+    this.emit({ type: 'problem', kind, detail: detail(error) });
+  }
+
+  get publishing() {
+    return [...this.links.values()].find((link) => link.publish && link.connected);
+  }
+
+  // --- conexões ---
+
+  connect(id, url, token, publish, encrypted) {
+    this.#drop(id, null);
+    this.#audioContext();
+    const options = {
+      adaptiveStream: false,
+      dynacast: false,
+      webAudioMix: { audioContext: this.audio },
+      publishDefaults: { stopMicTrackOnMute: true },
+      stopLocalTrackOnUnpublish: true,
+    };
+    const link = { id, publish, encrypted, worker: null, connected: false };
+    try {
+      if (encrypted) {
+        link.worker = new Worker(this.workerUrl, { type: 'module' });
+        options.encryption = { keyProvider: this.provider, worker: link.worker };
+      }
+      link.room = new Room(options);
+    } catch (error) {
+      link.worker?.terminate();
+      this.emit({ type: 'disconnected', connection: id, failure: detail(error) });
+      return;
+    }
+    // Um trabalhador que não carrega (404, CSP) deixaria a entrada esperando para sempre.
+    link.worker?.addEventListener('error', (event) => {
+      if (this.links.get(id) !== link) return;
+      const failure = `trabalhador de E2EE: ${event.message || 'não carregou'}`;
+      if (link.connected) this.problem('unexpected', failure);
+      else this.#drop(id, failure);
+    });
+    this.links.set(id, link);
+    this.#listen(link);
+    this.#join(link, url, token).catch((error) => {
+      if (this.links.get(id) === link) this.#drop(id, detail(error));
+    });
+  }
+
+  async #join(link, url, token) {
+    if (link.encrypted) await link.room.setE2EEEnabled(true);
+    await link.room.connect(url, token, { autoSubscribe: false });
+    if (this.links.get(link.id) !== link) return link.room.disconnect();
+    link.connected = true;
+    this.emit({ type: 'connected', connection: link.id });
+    // Uma saída de som que sumiu não derruba a conexão.
+    if (this.selected.audiooutput) {
+      await this.#switch(link, 'audiooutput').catch((error) => this.problem('deviceNotFound', error));
+    }
+    for (const participant of link.room.remoteParticipants.values()) {
+      this.#joined(link, participant);
+      for (const publication of participant.trackPublications.values()) {
+        this.#announce(link, publication, participant);
+      }
+    }
+    if (link.publish) {
+      // O índice de envio precisa ser o último aplicado depois de o trabalhador receber as chaves.
+      await this.#applySenderKey();
+      if (this.microphoneWanted) this.setMicrophone(true);
+      if (this.cameraWanted) this.setCamera(true);
+    }
+  }
+
+  #listen(link) {
+    const current = () => this.links.get(link.id) === link;
+    const on = (event, handler) =>
+      link.room.on(event, (...args) => {
+        if (current()) handler(...args);
+      });
+    on(RoomEvent.ParticipantConnected, (participant) => this.#joined(link, participant));
+    on(RoomEvent.ParticipantDisconnected, (participant) => {
+      this.watched.delete(participant.identity);
+      this.emit({ type: 'participantLeft', connection: link.id, participant: participant.identity });
+    });
+    on(RoomEvent.TrackPublished, (publication, participant) => this.#announce(link, publication, participant));
+    on(RoomEvent.TrackUnpublished, (publication, participant) => {
+      const source = SOURCES[publication.source];
+      if (!source) return;
+      if (source === 'screen') this.watched.delete(participant.identity);
+      this.#removeVideo(publication.trackSid);
+      const track = publication.trackSid;
+      this.emit({ type: 'trackUnpublished', connection: link.id, participant: participant.identity, track, source });
+    });
+    on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
+      // A assinatura da tela pode chegar depois de a pessoa já ter desistido de assistir.
+      if (isScreen(publication) && !this.watched.has(participant.identity)) return publication.setSubscribed(false);
+      if (track.kind === Track.Kind.Video) {
+        this.#addVideo(publication.trackSid, track);
+      } else {
+        const element = track.attach();
+        element.dataset.salve = publication.trackSid;
+        document.body.appendChild(element);
+        this.#applyVolume(participant.identity);
+      }
+    });
+    on(RoomEvent.TrackUnsubscribed, (track, publication) => {
+      for (const element of track.detach()) element.remove();
+      this.#removeVideo(publication.trackSid);
+    });
+    on(RoomEvent.TrackSubscriptionFailed, (sid) => this.problem('unexpected', `faixa ${sid} não recebida`));
+    const muted = (value) => (publication, participant) => {
+      const source = SOURCES[publication.source];
+      if (!source || participant === link.room.localParticipant) return;
+      const track = publication.trackSid;
+      this.emit({ type: 'trackMuted', participant: participant.identity, track, source, muted: value });
+    };
+    on(RoomEvent.TrackMuted, muted(true));
+    on(RoomEvent.TrackUnmuted, muted(false));
+    on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
+      this.emit({ type: 'speaking', connection: link.id, participants: speakers.map((one) => one.identity) });
+    });
+    on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
+      if (!link.publish || participant !== link.room.localParticipant) return;
+      const value = {
+        [ConnectionQuality.Excellent]: 'good',
+        [ConnectionQuality.Good]: 'fair',
+        [ConnectionQuality.Poor]: 'poor',
+        [ConnectionQuality.Lost]: 'poor',
+      }[quality];
+      this.emit({ type: 'quality', quality: value ?? 'unknown' });
+    });
+    on(RoomEvent.EncryptionError, (error, participant) => {
+      const identity = participant?.identity ?? error?.participantIdentity;
+      if (identity && identity !== link.room.localParticipant.identity) {
+        this.emit({ type: 'missingKey', participant: identity });
+      }
+    });
+    on(RoomEvent.LocalTrackPublished, (publication) => this.#localPublished(publication));
+    on(RoomEvent.LocalTrackUnpublished, (publication) => this.#localUnpublished(publication));
+    on(RoomEvent.MediaDevicesChanged, () => this.refreshDevices());
+    on(RoomEvent.Reconnecting, () => this.emit({ type: 'reconnecting', connection: link.id }));
+    on(RoomEvent.Reconnected, () => this.emit({ type: 'reconnected', connection: link.id }));
+    on(RoomEvent.Disconnected, (reason) => {
+      const failure = reason === DisconnectReason.CLIENT_INITIATED ? null : `desconectado (${reason})`;
+      this.#drop(link.id, failure);
+    });
+  }
+
+  #joined(link, participant) {
+    this.emit({ type: 'participantJoined', connection: link.id, participant: participant.identity });
+  }
+
+  #announce(link, publication, participant) {
+    const source = SOURCES[publication.source];
+    if (!source) return;
+    this.emit({
+      type: 'trackPublished',
+      connection: link.id,
+      participant: participant.identity,
+      track: publication.trackSid,
+      source,
+      muted: publication.isMuted,
+      encrypted: publication.isEncrypted,
+    });
+    const wanted = !isScreen(publication) || this.watched.has(participant.identity);
+    if (wanted && trusted(link, publication)) publication.setSubscribed(true);
+  }
+
+  disconnect(id) {
+    this.#drop(id, null);
+  }
+
+  #drop(id, failure) {
+    const link = this.links.get(id);
+    if (!link) return;
+    this.links.delete(id);
+    for (const participant of link.room.remoteParticipants.values()) {
+      for (const publication of participant.trackPublications.values()) {
+        for (const element of publication.track?.detach() ?? []) element.remove();
+        this.#removeVideo(publication.trackSid);
+      }
+    }
+    if (link.publish) this.#stopLocal(link);
+    link.room.disconnect().finally(() => link.worker?.terminate());
+    this.emit({ type: 'speaking', connection: id, participants: [] });
+    this.emit({ type: 'disconnected', connection: id, failure });
+  }
+
+  #stopLocal(link) {
+    this.shareGeneration += 1;
+    for (const publication of link.room.localParticipant.trackPublications.values()) {
+      publication.track?.stop();
+      this.#removeVideo(publication.trackSid);
+    }
+    if (this.microphoneWanted) this.emit({ type: 'microphone', on: false });
+    if (this.cameraWanted) this.emit({ type: 'camera', track: null });
+    if (this.share) this.emit({ type: 'shareOff' });
+    this.microphoneWanted = false;
+    this.cameraWanted = false;
+    this.share = null;
+  }
+
+  leave() {
+    for (const id of [...this.links.keys()]) this.#drop(id, null);
+    for (const track of [...this.videos.keys()]) this.#removeVideo(track);
+    this.#reset();
+  }
+
+  // O motor foi descartado: nada mais pode chamar de volta o Rust.
+  close() {
+    this.leave();
+    this.onEvent = () => {};
+    this.audio?.close().catch(() => {});
+  }
+
+  // --- chaves ---
+
+  setKey(identity, index, bytes) {
+    // wasm-bindgen entrega uma visão da memória do wasm: copiar antes de qualquer espera.
+    const key = bytes.slice();
+    this.keys.set(`${identity}|${index}`, key);
+    const own = this.publishing?.room.localParticipant.identity;
+    // Guardar uma chave própria de outro índice não pode mudar o envio.
+    if (identity === own && index !== this.senderIndex) return;
+    this.#importKey(identity, index, key);
+  }
+
+  #importKey(identity, index, key) {
+    this.keyQueue = this.keyQueue
+      .then(() => this.provider.setRaw(identity, index, key))
+      .catch((error) => this.problem('unexpected', error));
+    return this.keyQueue;
+  }
+
+  useSenderKey(index) {
+    this.senderIndex = index;
+    this.#applySenderKey();
+  }
+
+  #applySenderKey() {
+    const own = this.publishing?.room.localParticipant.identity;
+    const key = own && this.keys.get(`${own}|${this.senderIndex}`);
+    return key ? this.#importKey(own, this.senderIndex, key) : this.keyQueue;
+  }
+
+  // --- o que este aparelho publica ---
+
+  #audioContext() {
+    this.audio ??= new AudioContext();
+    // Só funciona dentro de um gesto; fora dele é ignorado sem erro visível.
+    this.audio.resume().catch(() => {});
+  }
+
+  #capture(kind) {
+    const deviceId = this.selected[kind];
+    return deviceId ? { deviceId } : {};
+  }
+
+  setMicrophone(on) {
+    this.microphoneWanted = on;
+    this.#audioContext();
+    const link = this.publishing;
+    if (!link) {
+      if (!on) this.emit({ type: 'microphone', on: false });
+      return;
+    }
+    const capture = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...this.#capture('audioinput') };
+    const local = link.room.localParticipant;
+    local
+      .setMicrophoneEnabled(on, capture, { red: false })
+      .then(async () => {
+        if (this.links.get(link.id) !== link) return;
+        // O pedido pode ter sido desfeito enquanto o navegador pedia a permissão.
+        if (on && !this.microphoneWanted) await local.setMicrophoneEnabled(false);
+        this.emit({ type: 'microphone', on: this.microphoneWanted });
+      })
+      .catch((error) => {
+        if (this.links.get(link.id) !== link) return;
+        this.microphoneWanted = false;
+        this.problem(failureKind(error, 'microphoneDenied'), error);
+        this.emit({ type: 'microphone', on: false });
+      });
+  }
+
+  setCamera(on) {
+    this.cameraWanted = on;
+    const link = this.publishing;
+    if (!link) {
+      if (!on) this.emit({ type: 'camera', track: null });
+      return;
+    }
+    this.#applyCamera(link).catch((error) => {
+      if (this.links.get(link.id) !== link) return;
+      this.cameraWanted = false;
+      this.problem(failureKind(error, 'cameraDenied'), error);
+      this.emit({ type: 'camera', track: null });
+    });
+  }
+
+  async #applyCamera(link) {
+    const local = link.room.localParticipant;
+    const current = () => this.links.get(link.id) === link;
+    if (this.cameraWanted) {
+      const capture = { resolution: { width: 1280, height: 720, frameRate: 30 }, ...this.#capture('videoinput') };
+      await local.setCameraEnabled(true, capture);
+      // O pedido pode ter sido desfeito enquanto o navegador pedia a permissão.
+      if (this.cameraWanted && current()) return;
+    } else if (!local.getTrackPublication(Track.Source.Camera)?.track) {
+      // Espera uma publicação ainda pendente antes de retirá-la.
+      await local.setCameraEnabled(false);
+      if (this.cameraWanted) return;
+    }
+    // Desligar retira a faixa, o que apaga a luz da câmera.
+    const track = local.getTrackPublication(Track.Source.Camera)?.track;
+    if (track) await local.unpublishTrack(track, true);
+    if (current() && !this.cameraWanted) this.emit({ type: 'camera', track: null });
+  }
+
+  refreshShareSources() {
+    const supported = Boolean(navigator.mediaDevices?.getDisplayMedia);
+    // Só os navegadores baseados em Chromium entregam som junto com a tela.
+    const audio = Boolean(navigator.userAgentData);
+    this.emit({ type: 'sharePicker', supported, audio });
+  }
+
+  startShare(audio) {
+    const link = this.publishing;
+    if (!link) return this.problem('connectionLost', 'entre na chamada antes de transmitir');
+    this.stopShare();
+    const generation = ++this.shareGeneration;
+    // Precisa ser chamado ainda dentro do gesto da pessoa.
+    const capture = createLocalScreenTracks({
+      audio: audio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false,
+      resolution: { width: 1920, height: 1080, frameRate: 60 },
+      contentHint: 'motion',
+      selfBrowserSurface: 'exclude',
+      surfaceSwitching: 'include',
+      systemAudio: audio ? 'include' : 'exclude',
+      suppressLocalAudioPlayback: false,
+    });
+    this.share = { generation, audio: 'none', track: null };
+    this.emit({ type: 'shareStarting' });
+    this.#publishShare(link, generation, capture, audio).catch((error) => {
+      if (generation !== this.shareGeneration) return;
+      this.stopShare();
+      this.problem(failureKind(error, 'captureDenied'), error);
+    });
+  }
+
+  async #publishShare(link, generation, capture, wantedAudio) {
+    const tracks = await capture;
+    if (generation !== this.shareGeneration) {
+      for (const track of tracks) track.stop();
+      return;
+    }
+    const video = tracks.find((track) => track.kind === Track.Kind.Video);
+    const sound = tracks.find((track) => track.kind === Track.Kind.Audio);
+    if (sound) {
+      // Som de uma aba é só daquele programa; de uma tela inteira é o do sistema.
+      const surface = video?.mediaStreamTrack.getSettings().displaySurface;
+      this.share.audio = surface === 'screen' ? 'system' : 'application';
+    } else if (wantedAudio) {
+      this.problem('captureDenied', 'o navegador não entregou o som desta fonte');
+    }
+    this.share.tracks = tracks;
+    // Botão "parar de compartilhar" do próprio navegador.
+    video.mediaStreamTrack.addEventListener('ended', () => {
+      if (generation === this.shareGeneration) this.stopShare();
+    });
+    for (const track of tracks) {
+      if (generation !== this.shareGeneration) return;
+      await link.room.localParticipant.publishTrack(track, {
+        simulcast: false,
+        videoCodec: 'vp8',
+        screenShareEncoding: { maxBitrate: 8_000_000, maxFramerate: 60 },
+        degradationPreference: 'maintain-framerate',
+        dtx: false,
+        red: false,
+      });
+      // Encerrada durante a publicação: a faixa não pode ficar anunciada.
+      if (generation !== this.shareGeneration) await link.room.localParticipant.unpublishTrack(track, true);
+    }
+  }
+
+  stopShare() {
+    if (!this.share) return;
+    const { tracks = [], track } = this.share;
+    this.share = null;
+    this.shareGeneration += 1;
+    if (track) this.#removeVideo(track);
+    const local = this.publishing?.room.localParticipant;
+    for (const one of tracks) {
+      one.stop();
+      local?.unpublishTrack(one, true).catch((error) => this.problem('unexpected', error));
+    }
+    this.emit({ type: 'shareOff' });
+  }
+
+  #localPublished(publication) {
+    if (publication.source === Track.Source.Camera) {
+      this.#addVideo(publication.trackSid, publication.track);
+      this.emit({ type: 'camera', track: publication.trackSid });
+    } else if (publication.source === Track.Source.ScreenShare && this.share?.tracks?.includes(publication.track)) {
+      this.share.track = publication.trackSid;
+      this.#addVideo(publication.trackSid, publication.track);
+      this.emit({ type: 'shareOn', track: publication.trackSid, audio: this.share.audio });
+    }
+    this.#applySenderKey();
+  }
+
+  #localUnpublished(publication) {
+    this.#removeVideo(publication.trackSid);
+  }
+
+  // --- o que se ouve ---
+
+  setWatching(track, watching) {
+    for (const link of this.links.values()) {
+      for (const participant of link.room.remoteParticipants.values()) {
+        if (!participant.trackPublications.has(track)) continue;
+        if (watching) this.watched.add(participant.identity);
+        else this.watched.delete(participant.identity);
+        for (const publication of participant.trackPublications.values()) {
+          if (isScreen(publication)) publication.setSubscribed(watching && trusted(link, publication));
+        }
+      }
+    }
+  }
+
+  setVolume(identity, share, percent) {
+    this.volumes.set(`${identity}|${share}`, percent);
+    this.#applyVolume(identity);
+  }
+
+  setDeafened(deafened) {
+    this.deafened = deafened;
+    for (const key of this.#remoteIdentities()) this.#applyVolume(key);
+  }
+
+  #remoteIdentities() {
+    return new Set([...this.links.values()].flatMap((link) => [...link.room.remoteParticipants.keys()]));
+  }
+
+  #applyVolume(identity) {
+    for (const link of this.links.values()) {
+      const participant = link.room.remoteParticipants.get(identity);
+      for (const publication of participant?.trackPublications.values() ?? []) {
+        const share = publication.source === Track.Source.ScreenShareAudio;
+        const percent = this.volumes.get(`${identity}|${share}`) ?? 100;
+        publication.track?.setVolume?.(this.deafened ? 0 : percent / 100);
+      }
+    }
+  }
+
+  // --- aparelhos ---
+
+  refreshDevices() {
+    this.#devices().catch((error) => this.problem('unexpected', error));
+  }
+
+  async #devices() {
+    // Sem permissão o navegador esconde os nomes; não pedir só para listar.
+    const all = await navigator.mediaDevices.enumerateDevices();
+    const list = (kind) =>
+      all
+        .filter((device) => device.kind === kind && device.deviceId && !['default', 'communications'].includes(device.deviceId))
+        .map((device) => ({ id: device.deviceId, name: device.label || device.deviceId.slice(0, 6) }));
+    this.emit({
+      type: 'devices',
+      microphones: list('audioinput'),
+      speakers: list('audiooutput'),
+      cameras: list('videoinput'),
+      microphone: this.selected.audioinput,
+      speaker: this.selected.audiooutput,
+      camera: this.selected.videoinput,
+    });
+  }
+
+  selectDevice(kind, id) {
+    this.selected[kind] = id ?? null;
+    for (const link of this.links.values()) {
+      this.#switch(link, kind).catch((error) => this.problem(failureKind(error, 'permissionDenied'), error));
+    }
+    this.refreshDevices();
+  }
+
+  async #switch(link, kind) {
+    const id = this.selected[kind];
+    // Sem escolha, 'default' é só uma preferência: nem toda câmera tem um aparelho com esse nome.
+    await link.room.switchActiveDevice(kind, id ?? 'default', id !== null);
+  }
+
+  // --- vídeo sobre a interface ---
+
+  #addVideo(id, track) {
+    this.#removeVideo(id);
+    const element = document.createElement('video');
+    element.muted = true;
+    element.autoplay = true;
+    element.playsInline = true;
+    element.dataset.salve = id;
+    Object.assign(element.style, {
+      position: 'fixed',
+      display: 'none',
+      objectFit: 'contain',
+      pointerEvents: 'none',
+      zIndex: '10',
+    });
+    element.srcObject = new MediaStream([track.mediaStreamTrack]);
+    document.body.appendChild(element);
+    element.play().catch(() => {});
+    this.videos.set(id, element);
+  }
+
+  #removeVideo(id) {
+    const element = this.videos.get(id);
+    if (!element) return;
+    element.srcObject = null;
+    element.remove();
+    this.videos.delete(id);
+  }
+
+  videoWidth(track) {
+    return this.videos.get(track)?.videoWidth ?? 0;
+  }
+
+  videoHeight(track) {
+    return this.videos.get(track)?.videoHeight ?? 0;
+  }
+
+  hideVideo(track) {
+    const element = this.videos.get(track);
+    if (element) element.style.display = 'none';
+  }
+
+  placeVideo(track, x, y, width, height, clipX, clipY, clipWidth, clipHeight, radius) {
+    const element = this.videos.get(track);
+    if (!element) return;
+    const top = Math.max(0, clipY - y);
+    const left = Math.max(0, clipX - x);
+    const right = Math.max(0, x + width - (clipX + clipWidth));
+    const bottom = Math.max(0, y + height - (clipY + clipHeight));
+    Object.assign(element.style, {
+      display: 'block',
+      left: `${x}px`,
+      top: `${y}px`,
+      width: `${width}px`,
+      height: `${height}px`,
+      borderRadius: `${radius}px`,
+      clipPath: `inset(${top}px ${right}px ${bottom}px ${left}px)`,
+    });
+  }
+}

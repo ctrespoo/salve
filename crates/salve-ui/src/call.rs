@@ -1,0 +1,944 @@
+use super::*;
+use chat::duration;
+
+#[derive(Default)]
+pub(super) enum CallClock {
+    #[default]
+    Idle,
+    Ringing,
+    Started(i64),
+}
+
+impl CallClock {
+    fn update(&mut self, phase: CallPhase, connected_at: Option<i64>, now: i64) {
+        match phase {
+            CallPhase::Ringing => *self = Self::Ringing,
+            CallPhase::Connected => match self {
+                // O transporte pode conectar antes de a outra pessoa atender.
+                Self::Ringing => *self = Self::Started(now),
+                Self::Idle => *self = Self::Started(connected_at.unwrap_or(now)),
+                Self::Started(_) => {}
+            },
+            CallPhase::Connecting | CallPhase::Reconnecting => {}
+        }
+    }
+}
+pub(super) fn frame(f: &Frame) -> Option<Arc<RenderImage>> {
+    if f.width == 0
+        || f.height == 0
+        || u64::from(f.width).checked_mul(u64::from(f.height))?.checked_mul(4)? != f.bgra.len() as u64
+    {
+        return None;
+    }
+    let data = image::RgbaImage::from_raw(f.width, f.height, f.bgra.to_vec())?;
+    Some(Arc::new(RenderImage::new([image::Frame::new(data)])))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CameraStatus {
+    Starting,
+    Playing,
+    Stalled,
+}
+
+fn camera_status(ready: bool, last: Option<i64>, now: i64) -> CameraStatus {
+    if last.is_some_and(|last| now.saturating_sub(last) >= 8_000) {
+        CameraStatus::Stalled
+    } else if ready {
+        CameraStatus::Playing
+    } else {
+        CameraStatus::Starting
+    }
+}
+
+pub(super) struct Video {
+    output: Rc<dyn VideoOutput>,
+    frames: HashMap<TrackId, (u64, Arc<RenderImage>)>,
+    last_video: HashMap<TrackId, i64>,
+    shown: HashSet<TrackId>,
+    next: RefCell<HashSet<TrackId>>,
+    hidden: bool,
+}
+impl Video {
+    pub fn new(output: Rc<dyn VideoOutput>) -> Self {
+        Self {
+            output,
+            frames: HashMap::new(),
+            last_video: HashMap::new(),
+            shown: HashSet::new(),
+            next: RefCell::default(),
+            hidden: false,
+        }
+    }
+    pub fn changed(&self) -> bool {
+        self.output.method() == VideoMethod::Frames
+            && self.shown.iter().any(|id| {
+                self.output
+                    .latest_frame(id)
+                    .is_some_and(|f| self.frames.get(id).is_none_or(|v| v.0 != f.sequence))
+            })
+    }
+    pub fn begin(&mut self, hidden: bool, now: i64, cx: &mut Cx) {
+        self.hidden = hidden;
+        for track in &self.shown {
+            let last = self.last_video.entry(track.clone()).or_insert(now);
+            if self.output.method() == VideoMethod::Overlay {
+                if self.output.size(track).is_some() {
+                    *last = now;
+                }
+            } else if let Some(f) = self.output.latest_frame(track)
+                && self.frames.get(track).is_none_or(|v| v.0 != f.sequence)
+                && let Some(img) = frame(&f)
+            {
+                *last = now;
+                if let Some((_, old)) = self.frames.insert(track.clone(), (f.sequence, img)) {
+                    cx.drop_image(old, None)
+                }
+            }
+        }
+    }
+    // Mantém a faixa sob observação para voltar ao vídeo assim que chegar uma imagem.
+    fn camera(&self, track: &TrackId, now: i64) -> CameraStatus {
+        let ready = match self.output.method() {
+            VideoMethod::Frames => self.frames.contains_key(track),
+            VideoMethod::Overlay => self.output.size(track).is_some(),
+        };
+        let state = camera_status(ready, self.last_video.get(track).copied(), now);
+        if state == CameraStatus::Playing {
+            return state;
+        }
+        self.next.borrow_mut().insert(track.clone());
+        if self.output.method() == VideoMethod::Overlay {
+            hide(&*self.output, track);
+        }
+        state
+    }
+    fn view(&self, track: &TrackId, radius: f32) -> Div {
+        let mut d = center().size_full().relative().rounded(px(radius)).overflow_hidden().bg(rgb(0x0e0f14));
+        if self.output.method() == VideoMethod::Overlay && self.hidden {
+            return d;
+        }
+        self.next.borrow_mut().insert(track.clone());
+        if self.output.method() == VideoMethod::Frames {
+            if let Some((_, image)) = self.frames.get(track) {
+                d = d.child(img(image.clone()).size_full().object_fit(ObjectFit::Contain).rounded(px(radius)))
+            }
+        } else {
+            let output = self.output.clone();
+            let id = track.clone();
+            d = d.child(
+                canvas(
+                    move |b, w, _| {
+                        let clip = b.intersect(&w.content_mask().bounds);
+                        let rect = |b: Bounds<gpui_kit::Pixels>| Rect {
+                            x: b.origin.x.into(),
+                            y: b.origin.y.into(),
+                            width: b.size.width.into(),
+                            height: b.size.height.into(),
+                        };
+                        let mut area = rect(b);
+                        if let Some((x, y)) = output.size(&id)
+                            && x > 0
+                            && y > 0
+                        {
+                            let ratio = (area.width / x as f32).min(area.height / y as f32);
+                            let (width, height) = (x as f32 * ratio, y as f32 * ratio);
+                            area.x += (area.width - width) * 0.5;
+                            area.y += (area.height - height) * 0.5;
+                            area.width = width;
+                            area.height = height;
+                        }
+                        output.place(&id, Some(area), rect(clip), radius)
+                    },
+                    |_, _, _, _| {},
+                )
+                .size_full(),
+            )
+        }
+        d
+    }
+    pub fn end(&mut self, _w: &Window, cx: &mut Cx) {
+        let next = self.next.get_mut();
+        for id in self.shown.difference(next) {
+            self.last_video.remove(id);
+            if self.output.method() == VideoMethod::Overlay {
+                hide(&*self.output, id)
+            }
+            if let Some((_, old)) = self.frames.remove(id) {
+                cx.drop_image(old, None)
+            }
+        }
+        std::mem::swap(&mut self.shown, next);
+        next.clear();
+    }
+}
+fn hide(output: &dyn VideoOutput, id: &TrackId) {
+    output.place(id, None, Rect { x: 0., y: 0., width: 0., height: 0. }, 0.)
+}
+impl Drop for Video {
+    fn drop(&mut self) {
+        if self.output.method() == VideoMethod::Overlay {
+            for id in &self.shown {
+                hide(&*self.output, id)
+            }
+        }
+    }
+}
+
+fn sharing(c: &Call) -> bool {
+    matches!(c.share, ShareState::On { .. })
+}
+fn mic(c: &Call) -> bool {
+    c.participants.first().is_some_and(|p| p.microphone)
+}
+fn sound_change(old: Option<&Call>, new: Option<&Call>) -> Option<Sound> {
+    match (old, new) {
+        (Some(a), Some(b)) => {
+            if sharing(a) != sharing(b) {
+                return Some(if sharing(b) { Sound::ShareStarted } else { Sound::ShareEnded });
+            }
+            if mic(a) != mic(b) && !a.participants.is_empty() && !b.participants.is_empty() {
+                return Some(if mic(b) { Sound::MicrophoneOn } else { Sound::MicrophoneOff });
+            }
+            let count = |c: &Call| c.participants.iter().filter(|v| v.share.is_some()).count();
+            if count(a) != count(b) {
+                return Some(if count(b) > count(a) { Sound::ShareStarted } else { Sound::ShareEnded });
+            }
+            if b.phase == CallPhase::Connected {
+                if a.phase != CallPhase::Connected || b.participants.len() > a.participants.len() {
+                    return Some(Sound::JoinRoom);
+                }
+                if b.participants.len() < a.participants.len() {
+                    return Some(Sound::LeaveRoom);
+                }
+            }
+            None
+        }
+        (None, Some(b)) if b.phase == CallPhase::Connected => Some(Sound::JoinRoom),
+        (Some(a), None) if a.phase == CallPhase::Connected => Some(Sound::LeaveRoom),
+        _ => None,
+    }
+}
+impl Salve {
+    pub(super) fn call_changed(&mut self, next: Option<Arc<Call>>, w: &mut Window, cx: &mut Cx) {
+        let old = std::mem::replace(&mut self.call, next);
+        if old.as_ref().map(|c| &c.room) != self.call.as_ref().map(|c| &c.room) {
+            self.call_clock = CallClock::Idle;
+        }
+        if let Some(call) = &self.call {
+            self.call_clock.update(call.phase, call.connected_at_ms, self.platform.now_ms());
+        }
+        if let Some(c) = &self.call
+            && c.watching.is_none()
+        {
+            if let Some(track) = old.as_ref().and_then(|v| v.watching.as_ref()) {
+                self.stream_ended =
+                    !c.participants.iter().any(|v| v.share.as_ref().is_some_and(|s| &s.track == track));
+            }
+        } else {
+            self.stream_ended = false;
+        }
+        self.ringing();
+        if let Some(sound) = sound_change(old.as_deref(), self.call.as_deref()) {
+            let now = self.platform.now_ms();
+            if !matches!(sound, Sound::JoinRoom | Sound::LeaveRoom) {
+                self.play(sound)
+            } else if now - self.last_room >= 400 {
+                self.play(sound);
+                self.last_room = now
+            }
+        }
+        if let Some(c) = &self.call {
+            if old.as_ref().is_none_or(|v| v.problem != c.problem) {
+                self.problem_hidden = false
+            }
+            if !sharing(c) {
+                self.preview = false;
+            }
+            if !self.preview && c.watching.is_none() {
+                self.expanded = false;
+            }
+            if let Some(user) = &self.watch_user
+                && let Some(track) =
+                    c.participants.iter().find(|v| v.person.id == *user).and_then(|v| v.share.as_ref())
+            {
+                self.send(Command::Watch(track.track.clone()));
+                self.watch_user = None;
+            }
+            if c.watching.is_some() && old.as_ref().is_none_or(|prev| prev.watching.is_none()) {
+                self.side_chat = true
+            }
+            if old.is_none() {
+                self.unanswered = None;
+                // Uma chamada pode ser restaurada antes de a pessoa abrir um canal.
+                let voice = c.room.clone();
+                if let Some(space) = self.communities.iter().find(|space| {
+                    space.categories.iter().any(|category| category.channels.iter().any(|ch| ch.id == voice))
+                }) {
+                    if self.community.as_ref() != Some(&space.id) {
+                        self.choose_space(space.id.clone(), w, cx);
+                    }
+                } else if self
+                    .room(&voice)
+                    .is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Group))
+                {
+                    self.select_chat(Some(voice), w, cx);
+                }
+                self.incoming = None;
+                self.ringing();
+                if matches!(self.dialog, Some(Dialog::Incoming)) {
+                    self.close(w, cx)
+                }
+                self.page(Page::Call, w, cx);
+            }
+        } else {
+            self.deafened = false;
+            self.preview = false;
+            self.side_chat = false;
+            self.expanded = false;
+            self.watch_user = None;
+            if matches!(self.dialog, Some(Dialog::Picker | Dialog::CallOptions | Dialog::Volume(..))) {
+                self.close(w, cx)
+            }
+            if self.page == Page::Call {
+                self.page(Page::Chat, w, cx)
+            }
+        }
+    }
+    pub(super) fn decline(&mut self) {
+        if let Some(v) = self.incoming.take() {
+            self.send(Command::DeclineCall(v.room))
+        }
+        self.ringing()
+    }
+    pub(super) fn incoming_view(&self) -> Div {
+        let t = self.t;
+        let Some(v) = &self.incoming else { return self.hint(t.loading) };
+        let room = v.room.clone();
+        let camera = v.video;
+        col()
+            .items_center()
+            .gap_4()
+            .child(self.face(&v.from, 100.))
+            .child(self.title(v.from.name.to_string(), 25.))
+            .child(self.hint(if v.video { t.video_call } else { t.call }))
+            .child(center().gap_3().child(self.danger("phone-off", t.decline, Self::dismiss)).child(
+                self.primary("phone", t.answer, move |s, w, cx| {
+                    s.incoming = None;
+                    s.ringing();
+                    s.close(w, cx);
+                    s.select_chat(Some(room.clone()), w, cx);
+                    s.send(Command::JoinCall { room: room.clone(), ring: false, microphone: true, camera })
+                }),
+            ))
+    }
+    pub(super) fn join_voice(&mut self, id: RoomId, w: &mut Window, cx: &mut Cx) {
+        if self.call.as_ref().is_some_and(|c| c.room == id) {
+            self.page(Page::Call, w, cx)
+        } else if self.room(&id).is_some_and(|r| r.permissions.join_call) {
+            self.send(Command::JoinCall { room: id, ring: false, microphone: true, camera: false })
+        } else {
+            self.error = Some(FailureKind::CallsUnavailable)
+        }
+    }
+    fn phase(&self, c: &Call) -> &'static str {
+        match c.phase {
+            CallPhase::Connected => self.t.connected,
+            CallPhase::Reconnecting => self.t.reconnecting,
+            CallPhase::Ringing => self.t.calling,
+            CallPhase::Connecting => self.t.connecting,
+        }
+    }
+    fn microphone(&self, c: &Call) -> Button {
+        let active = mic(c);
+        self.tinted_tool(
+            if active { "mic" } else { "mic-off" },
+            format!("{} · {}", self.t.mic, if active { self.t.on } else { self.t.off }),
+            if active { self.p.fg } else { self.p.bad },
+            send(Command::SetMicrophone(!active)),
+        )
+        .bg(rgb(if active { self.p.soft } else { self.p.risk }))
+        .text_color(rgb(if active { self.p.fg } else { self.p.bad }))
+    }
+    pub(super) fn call_summary(&self, c: &Call) -> Div {
+        let p = self.p;
+        row()
+            .flex_none()
+            .gap_1()
+            .m_3()
+            .p_2()
+            .bg(rgb(p.panel))
+            .rounded(px(14.))
+            .child(
+                self.hit("return-call", self.phase(c), |s, w, cx| s.page(Page::Call, w, cx))
+                    .flex_1()
+                    .gap_2()
+                    .child(icon("signal", 18., p.ok))
+                    .child(
+                        fill()
+                            .child(bold(self.phase(c), 13., p.ok).truncate())
+                            .child(label(self.name(&c.room).to_owned(), 12., p.sub).truncate()),
+                    ),
+            )
+            .child(self.microphone(c).id("summary-mic"))
+            .child(
+                self.tool("phone-off", self.t.leave, send(Command::LeaveCall))
+                    .id("summary-leave")
+                    .bg(rgb(p.risk))
+                    .text_color(rgb(p.bad)),
+            )
+    }
+    pub(super) fn watch_card(&self) -> Option<Div> {
+        let community = self.space(self.community.as_ref()?)?;
+        let (room, member) = community
+            .categories
+            .iter()
+            .flat_map(|c| c.channels.iter())
+            .filter(|c| c.kind == ChannelKind::Voice)
+            .find_map(|ch| {
+                let r = self.room(&ch.id)?;
+                Some((r, r.call.as_ref()?.participants.iter().find(|p| p.sharing == Some(true))?))
+            })?;
+        let id = room.id.clone();
+        let person = member.person.id.clone();
+        let t = self.t;
+        let p = self.p;
+        let people = &room.call.as_ref()?.participants;
+        let compact = self.small();
+        let mut faces = row().flex_none();
+        for (i, participant) in people.iter().take(if compact { 3 } else { 5 }).enumerate() {
+            faces = faces.child(
+                div()
+                    .flex_none()
+                    .when(i > 0, |d| d.ml(px(-7.)))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(p.panel))
+                    .child(self.face(&participant.person, 28.)),
+            );
+        }
+        let action = self
+            .primary(
+                "monitor-play",
+                if self.call.is_none() { t.watch_join } else { t.watch },
+                move |s, w, cx| {
+                    if let Some(track) = s
+                        .call
+                        .as_ref()
+                        .and_then(|c| c.participants.iter().find(|p| p.person.id == person))
+                        .and_then(|p| p.share.as_ref())
+                    {
+                        s.send(Command::Watch(track.track.clone()))
+                    } else {
+                        s.watch_user = Some(person.clone())
+                    }
+                    s.join_voice(id.clone(), w, cx)
+                },
+            )
+            .min_h(px(36.))
+            .px_3();
+        let host = if member.person.name.chars().count() > 24 {
+            member.person.name.split_whitespace().next().unwrap_or_default()
+        } else {
+            &member.person.name
+        };
+        let description = fill()
+            .gap_1()
+            .child(
+                row()
+                    .gap_2()
+                    .child(icon("volume-2", 18., p.accent))
+                    .child(bold(self.name(&room.id).to_string(), 16., p.fg).truncate())
+                    .child(live(t.live)),
+            )
+            .child(self.hint(t.watch_hint.replace("{}", host)).truncate());
+        Some(
+            row()
+                .mx(px(if compact { 12. } else { 24. }))
+                .p_3()
+                .gap_3()
+                .rounded(px(18.))
+                .bg(rgb(p.panel))
+                .flex_none()
+                .when(compact, |d| d.flex_col().items_stretch())
+                .child(description.when(compact, |d| d.flex_none()))
+                .child(row().gap_3().justify_between().child(faces).child(action)),
+        )
+    }
+    pub(super) fn call_page(&self, cx: &App) -> Div {
+        let Some(c) = &self.call else { return div() };
+        let t = self.t;
+        let p = self.p;
+        let chat = self.side_chat && !self.expanded;
+        let stacked = self.narrow() && chat;
+        let compact = self.width < 850. || self.height < 600.;
+        let compact_info = compact || chat && self.width < 1340.;
+        let direct = matches!(self.room(&c.room).map(|r| &r.kind), Some(RoomKind::Direct { .. }));
+        let track = if self.preview
+            && let ShareState::On { preview, .. } = &c.share
+        {
+            preview.as_ref()
+        } else {
+            c.watching.as_ref()
+        };
+        let mut main = fill().overflow_hidden();
+        if !self.expanded {
+            let id = c.room.clone();
+            let mut header = self
+                .bar()
+                .child(self.tool("arrow-left", t.back, Self::back))
+                .child(icon(if direct { "phone" } else { "volume-2" }, 21., p.fg))
+                .child(self.title(self.name(&c.room).to_owned(), if compact { 16. } else { 20. }).truncate());
+            if !compact
+                && !direct
+                && let Some(group) = self.community.as_ref().and_then(|id| self.space(id))
+            {
+                header = header.child(self.hint(format!("· {}", group.name)).truncate())
+            }
+            let quality = match c.quality {
+                CallQuality::Good => p.ok,
+                CallQuality::Fair => p.accent,
+                CallQuality::Poor => p.bad,
+                CallQuality::Unknown => p.sub,
+            };
+            header = header
+                .child(icon("signal", 18., quality))
+                .child(label(
+                    if let (CallPhase::Connected, CallClock::Started(start)) = (c.phase, &self.call_clock) {
+                        duration(self.platform.now_ms().saturating_sub(*start).max(0) as u64)
+                    } else {
+                        self.phase(c).to_owned()
+                    },
+                    13.,
+                    p.sub,
+                ))
+                .child(space());
+            if !compact && !direct {
+                if self.permissions(&c.room).invite {
+                    header = header.child(self.btn("user-plus", t.invite, show(Dialog::Invite(id.clone()))))
+                }
+                header = header.child(
+                    self.tool("users", t.members, move |s, w, cx| s.page(Page::Members(id.clone()), w, cx)),
+                )
+            }
+            main = main.child(header.child(self.tool(
+                if chat { "panel-right-close" } else { "panel-right-open" },
+                t.chat,
+                |s, _, _| s.side_chat = !s.side_chat,
+            )));
+            if self.stream_ended {
+                main = main.child(
+                    row()
+                        .flex_none()
+                        .bg(rgb(p.tint))
+                        .px_4()
+                        .gap_2()
+                        .child(self.hint(t.stream_ended).flex_1())
+                        .child(self.tool("x", t.close, |s, _, _| s.stream_ended = false)),
+                )
+            }
+            if let Some(problem) = c.problem.as_ref().filter(|_| !self.problem_hidden) {
+                let ic = match problem.kind {
+                    FailureKind::CameraDenied => "video-off",
+                    FailureKind::MicrophoneDenied => "mic-off",
+                    _ => "monitor-x",
+                };
+                let mut bar = row()
+                    .gap_2()
+                    .child(icon(ic, 18., p.accent))
+                    .child(bold(self.failure(problem.kind), 14., p.accent).flex_1());
+                let retry = matches!(
+                    problem.kind,
+                    FailureKind::CaptureDenied | FailureKind::ShareSourceClosed | FailureKind::Unexpected
+                );
+                let again = || self.btn("monitor-up", t.choose_again, show(Dialog::Picker));
+                if retry && !compact {
+                    bar = bar.child(again())
+                }
+                main = main.child(
+                    col()
+                        .px_4()
+                        .py_2()
+                        .flex_none()
+                        .bg(rgb(p.tint))
+                        .child(bar.child(self.tool("x", t.close, |s, _, _| s.problem_hidden = true)))
+                        .when(retry && compact, |d| d.child(again())),
+                )
+            }
+            if let ShareState::On { title, preview, audio } = &c.share {
+                let sound = match audio {
+                    ShareAudio::None => t.game_none,
+                    ShareAudio::Application => t.app_audio,
+                    ShareAudio::System => t.system_audio,
+                };
+                main = main.child(
+                    row()
+                        .px_5()
+                        .py_2()
+                        .gap_3()
+                        .flex_none()
+                        .bg(rgb(p.tint))
+                        .child(icon("monitor-up", 18., p.accent))
+                        .child(bold(t.sharing, 14., p.accent))
+                        .child(
+                            self.hint(format!("{} · {sound}", title.as_deref().unwrap_or_default()))
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .when(preview.is_some(), |d| {
+                            d.child(self.btn(
+                                "monitor-play",
+                                if self.preview { t.hide_preview } else { t.preview },
+                                |s, _, _| s.preview = !s.preview,
+                            ))
+                        }),
+                )
+            }
+        }
+        let pad = if compact { 10. } else { 24. };
+        // O contrato reserva o índice zero para o aparelho local. Na grade ele aparece por último.
+        let tile = |position: usize, strip| {
+            let i = (position + 1) % c.participants.len();
+            self.tile(i, &c.participants[i], strip)
+        };
+        let mut stage = fill().px(px(pad));
+        if let Some(track) = track {
+            let owner = c
+                .participants
+                .iter()
+                .enumerate()
+                .find(|(_, v)| v.share.as_ref().is_some_and(|s| s.track == *track));
+            let mut info = row()
+                .h(px(if compact { 44. } else { 65. }))
+                .flex_none()
+                .gap_2()
+                .when_some(owner, |d, (_, v)| {
+                    d.child(self.face(&v.person, 32.))
+                        .child(bold(t.screen_of.replace("{}", &v.person.name), 15., p.fg).truncate())
+                })
+                .child(live(t.live))
+                .child(space());
+            if let Some((_, v)) = owner
+                && v.share.as_ref().is_some_and(|s| s.has_audio)
+            {
+                info = info.child(self.tool(
+                    "volume-2",
+                    t.game,
+                    show(Dialog::Volume(v.person.id.clone(), v.device.clone())),
+                ))
+            } else if owner.is_some() && !compact_info {
+                info = info.child(self.hint(t.no_audio));
+            }
+            info = info.child(self.tool(
+                if self.expanded { "minimize" } else { "maximize" },
+                t.fullscreen,
+                |s, _, _| s.expanded = !s.expanded,
+            ));
+            if !self.preview {
+                info = if compact_info {
+                    info.child(self.tool("monitor-off", t.stop_watch, send(Command::StopWatching)))
+                } else {
+                    info.child(self.btn("monitor-off", t.stop_watch, send(Command::StopWatching)))
+                }
+            }
+            stage = stage.child(info).child(fill().overflow_hidden().child(self.video.view(track, 18.)));
+            if !stacked && !self.expanded && self.height > 600. {
+                stage = stage.child(
+                    row()
+                        .mt(px(14.))
+                        .gap(px(14.))
+                        .h(px(if self.height < 780. { 70. } else { 94. }))
+                        .flex_none()
+                        .children((0..c.participants.len()).map(|i| tile(i, true))),
+                )
+            }
+        } else {
+            let cols = if c.participants.len() < 2 {
+                1
+            } else if c.participants.len() > 4 && !compact {
+                3
+            } else {
+                2
+            };
+            stage = stage.pt(px(pad)).gap(px(if compact { 8. } else { 18. }));
+            for (row_index, chunk) in c.participants.chunks(cols).enumerate() {
+                stage = stage.child(
+                    row()
+                        .flex_1()
+                        .min_h_0()
+                        .items_stretch()
+                        .gap(px(if compact { 8. } else { 18. }))
+                        .children((0..chunk.len()).map(|i| tile(row_index * cols + i, false))),
+                )
+            }
+        }
+        main = main.child(stage).child(self.controls(c, compact));
+        if stacked {
+            col()
+                .size_full()
+                .child(main.flex_none().h(px((self.height * 0.52).max(226.))))
+                .child(self.conversation(true, cx))
+        } else {
+            row().size_full().items_stretch().child(main).when(chat, |d| {
+                d.child(
+                    col()
+                        .w(px(if self.width >= 1200. { 354. } else { 300. }))
+                        .flex_none()
+                        .border_l_1()
+                        .border_color(rgb(p.line))
+                        .bg(rgb(p.side))
+                        .child(self.conversation(true, cx)),
+                )
+            })
+        }
+    }
+    fn tile(&self, i: usize, v: &Participant, strip: bool) -> Div {
+        let t = self.t;
+        let p = self.p;
+        let palette_index = (i + 3) % 4;
+        let glow = if self.light() {
+            [0xfff5eb, 0xf1faff, 0xfaf3ff, 0xfffaec]
+        } else {
+            [0x57413a, 0x344c6a, 0x51396b, 0x52483d]
+        }[palette_index];
+        let bg = if self.light() {
+            [0xece4de, 0xe1ebf4, 0xeee6f6, 0xf0e9dc]
+        } else {
+            [0x3f3332, 0x2c3c53, 0x3c3052, 0x3d3938]
+        }[palette_index];
+        let shade = if self.light() {
+            [0xeadfdc, 0xd4dfef, 0xe0daee, 0xebe4dc]
+        } else {
+            [0x2c292f, 0x202634, 0x292437, 0x2a292f]
+        }[palette_index];
+        let name = if v.me { t.you.to_string() } else { v.person.name.to_string() };
+        let mut d = center()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .h_full()
+            .overflow_hidden()
+            .rounded(px(18.))
+            .bg(gpui_kit::linear_gradient(
+                140.,
+                gpui_kit::linear_color_stop(rgb(glow), 0.06),
+                gpui_kit::linear_color_stop(rgb(shade), 0.94),
+            ))
+            .border_2()
+            .border_color(rgb(if v.speaking { p.ok } else { bg }));
+        let camera = v.camera.as_ref().map(|cam| self.video.camera(cam, self.platform.now_ms()));
+        if let Some(state) = camera.filter(|s| *s != CameraStatus::Playing) {
+            let stalled = state == CameraStatus::Stalled;
+            let color = if stalled { p.accent } else { p.sub };
+            let message = if stalled { t.camera_stalled } else { t.camera_wait };
+            let status = row()
+                .gap_2()
+                .rounded(px(12.))
+                .px_3()
+                .py_2()
+                .bg(rgb(p.panel))
+                .child(icon(if stalled { "video-off" } else { "video" }, 18., color))
+                .when(!strip, |d| d.child(bold(message, 14., color)));
+            d = d.child(if strip {
+                status
+            } else {
+                col()
+                    .items_center()
+                    .gap_2()
+                    .when(!self.small(), |d| d.child(self.face(&v.person, 68.)))
+                    .child(status)
+                    .when(v.me && stalled, |d| d.child(label(t.restart_camera, 14., p.fg).text_center()))
+            });
+        } else if strip && let Some(cam) = &v.camera {
+            d = d.child(
+                div()
+                    .size(px(56.))
+                    .flex_none()
+                    .rounded(px(14.))
+                    .overflow_hidden()
+                    .child(self.video.view(cam, 14.)),
+            )
+        } else if !strip && let Some(cam) = &v.camera {
+            let video = self.video.view(cam, 16.);
+            d = d.child(if self.video.output.method() == VideoMethod::Overlay {
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(if v.share.is_some() { 56. } else { 0. }))
+                    .bottom(px(54.))
+                    .child(video)
+            } else {
+                video
+            })
+        } else {
+            d = d.child(div().flex_none().rounded_full().shadow_lg().child(self.face(
+                &v.person,
+                if strip {
+                    48.
+                } else if self.small() {
+                    56.
+                } else {
+                    100.
+                },
+            )))
+        }
+        let color = if strip { p.fg } else { WHITE };
+        let info = row()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .when(!strip, |d| {
+                d.absolute()
+                    .left_3()
+                    .bottom_3()
+                    .max_w(gpui_kit::relative(if self.small() { 0.59 } else { 0.75 }))
+                    .bg(rgba(0x17181edc))
+            })
+            .when(v.speaking, |d| d.child(icon("audio-lines", 16., p.ok)))
+            .when(!v.microphone, |d| d.child(icon("mic-off", 16., color)))
+            .child(bold(name, 14., color).truncate())
+            .when(v.share.is_some(), |d| d.child(icon("monitor-up", 16., color)));
+        if !strip || self.width >= 1200. {
+            d = d.child(info)
+        }
+        if !v.me
+            && let Some(share) = &v.share
+            && !strip
+        {
+            d = d.child(
+                self.primary("monitor-play", t.watch, send(Command::Watch(share.track.clone())))
+                    .id(("watch", i))
+                    .absolute()
+                    .top_3()
+                    .left_3(),
+            )
+        }
+        if !v.me && !strip {
+            d = d.child(
+                self.tool(
+                    "volume-2",
+                    format!("{} · {}", t.volume, v.person.name),
+                    show(Dialog::Volume(v.person.id.clone(), v.device.clone())),
+                )
+                .absolute()
+                .right_3()
+                .bottom_3()
+                .bg(rgba(0x17181edc))
+                .text_color(rgb(WHITE)),
+            )
+        }
+        d
+    }
+    fn controls(&self, c: &Call, compact: bool) -> Div {
+        let t = self.t;
+        let p = self.p;
+        let cam = c.participants.first().is_some_and(|p| p.camera.is_some());
+        let mut d = center()
+            .gap(px(if compact { 6. } else { 12. }))
+            .h(px(if compact { 62. } else { 106. }))
+            .flex_none()
+            .child(self.microphone(c))
+            .child(
+                self.tinted_tool(
+                    if cam { "video" } else { "video-off" },
+                    t.camera,
+                    if cam { p.fg } else { p.bad },
+                    send(Command::SetCamera(!cam)),
+                )
+                .bg(rgb(if cam { p.soft } else { p.risk }))
+                .text_color(rgb(if cam { p.fg } else { p.bad })),
+            );
+        let (ic, name) = match c.share {
+            ShareState::On { .. } | ShareState::Starting => ("screen-share-off", t.stop_share),
+            ShareState::Off => ("screen-share", t.share),
+        };
+        let action = |s: &mut Self, w: &mut Window, cx: &mut Cx| {
+            if s.call.as_ref().is_some_and(|c| c.share == ShareState::Off) {
+                s.show(Dialog::Picker, w, cx)
+            } else {
+                s.send(Command::StopShare)
+            }
+        };
+        d = d
+            .child(if compact {
+                self.tool(ic, name, action).bg(rgb(p.soft))
+            } else {
+                self.btn(ic, name, action)
+                    .h(px(52.))
+                    .rounded(px(18.))
+                    .when(sharing(c), |d| d.bg(rgb(p.risk)).text_color(rgb(p.bad)))
+            })
+            .child(self.tool("ellipsis", t.more, show(Dialog::CallOptions)).bg(rgb(p.soft)));
+        let end = if c.phase == CallPhase::Ringing { t.cancel } else { t.leave };
+        d.child(if compact {
+            self.tinted_tool("phone-off", end, WHITE, send(Command::LeaveCall)).bg(rgb(RED))
+        } else {
+            self.danger("phone-off", end, send(Command::LeaveCall)).h(px(52.)).rounded(px(18.))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn camera_times_out_and_recovers_on_a_fresh_frame() {
+        assert_eq!(camera_status(false, None, 0), CameraStatus::Starting);
+        assert_eq!(camera_status(false, Some(100), 8099), CameraStatus::Starting);
+        assert_eq!(camera_status(false, Some(100), 8100), CameraStatus::Stalled);
+        assert_eq!(camera_status(true, Some(100), 8100), CameraStatus::Stalled);
+        assert_eq!(camera_status(true, Some(8101), 8101), CameraStatus::Playing);
+    }
+
+    #[test]
+    fn rejects_invalid_frame_dimensions() {
+        let mut input = Frame { width: 1, height: 1, bgra: Arc::from([0, 0, 0, 255]), sequence: 1 };
+        assert!(frame(&input).is_some());
+        input.height = 2;
+        assert!(frame(&input).is_none());
+        input.height = u32::MAX;
+        input.width = u32::MAX;
+        assert!(frame(&input).is_none());
+    }
+
+    #[test]
+    fn call_duration_excludes_ringing_and_survives_reconnection() {
+        let mut clock = CallClock::default();
+        clock.update(CallPhase::Connecting, None, 0);
+        clock.update(CallPhase::Ringing, Some(100), 100);
+        clock.update(CallPhase::Ringing, Some(100), 5_000);
+        assert!(matches!(clock, CallClock::Ringing));
+        clock.update(CallPhase::Connected, Some(100), 6_000);
+        clock.update(CallPhase::Reconnecting, Some(100), 9_000);
+        clock.update(CallPhase::Connected, Some(100), 10_000);
+        assert!(matches!(clock, CallClock::Started(6_000)));
+        let mut restored = CallClock::default();
+        restored.update(CallPhase::Connected, Some(500), 12_000);
+        assert!(matches!(restored, CallClock::Started(500)));
+    }
+
+    #[test]
+    fn sound_only_on_transition() {
+        let mut call = Call {
+            room: RoomId::new("!r:test"),
+            phase: CallPhase::Connected,
+            connected_at_ms: None,
+            participants: Arc::default(),
+            quality: CallQuality::Good,
+            encrypted: true,
+            share: ShareState::Off,
+            watching: None,
+            problem: None,
+        };
+        assert_eq!(sound_change(None, Some(&call)), Some(Sound::JoinRoom));
+        assert_eq!(sound_change(Some(&call), Some(&call)), None);
+        let before = call.clone();
+        call.share = ShareState::On { title: None, preview: None, audio: ShareAudio::None };
+        assert_eq!(sound_change(Some(&before), Some(&call)), Some(Sound::ShareStarted));
+        assert_eq!(sound_change(Some(&call), Some(&before)), Some(Sound::ShareEnded));
+        assert_eq!(sound_change(Some(&call), None), Some(Sound::LeaveRoom));
+    }
+}

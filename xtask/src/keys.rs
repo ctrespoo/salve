@@ -1,0 +1,147 @@
+use crate::args::Args;
+use anyhow::{Context, Result, bail};
+use minisign::{KeyAlgorithm, KeyPair, PublicKey, SecretKey, SecretKeyBox};
+use salve_update::feed;
+use std::{fs, io::Write, path::Path};
+
+const PASSWORD_VARIABLE: &str = "SALVE_UPDATE_KEY_PASSWORD";
+
+fn password() -> Option<String> {
+    std::env::var(PASSWORD_VARIABLE).ok().filter(|value| !value.is_empty())
+}
+
+pub(crate) fn keygen(mut args: Args) -> Result<()> {
+    let dir = args.required("dir")?;
+    args.finish()?;
+    generate(Path::new(&dir), password())
+}
+
+fn generate(dir: &Path, password: Option<String>) -> Result<()> {
+    fs::create_dir_all(dir).with_context(|| format!("criar {}", dir.display()))?;
+    let secret_path = dir.join("update.key");
+    let public_path = dir.join("update.pub");
+    let encrypted = password.is_some();
+    let pair = match password {
+        Some(password) => KeyPair::generate_encrypted_keypair(KeyAlgorithm::Ed25519, Some(password)),
+        None => KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519),
+    }?;
+    let secret = pair.sk.to_box(None)?.to_string();
+    // `create_new`: perder a chave antiga deixaria os aplicativos instalados sem atualização.
+    fs::File::create_new(&secret_path)
+        .and_then(|mut file| file.write_all(secret.as_bytes()))
+        .with_context(|| format!("criar {} (não sobrescreve)", secret_path.display()))?;
+    fs::write(&public_path, pair.pk.to_base64())
+        .with_context(|| format!("gravar {}", public_path.display()))?;
+    println!("chave privada: {}", secret_path.display());
+    println!("chave pública: {} ({})", public_path.display(), pair.pk.to_base64());
+    if !encrypted {
+        println!("aviso: chave privada sem senha; guarde-a fora do repositório e faça cópia");
+    }
+    Ok(())
+}
+
+fn load_secret(path: &str, password: Option<String>) -> Result<SecretKey> {
+    let text = fs::read_to_string(path).with_context(|| format!("ler {path}"))?;
+    if let Ok(secret) = SecretKeyBox::from(text.clone()).into_unencrypted_secret_key() {
+        return Ok(secret);
+    }
+    let password =
+        password.with_context(|| format!("{path} não abriu; se tem senha, defina {PASSWORD_VARIABLE}"))?;
+    SecretKeyBox::from(text)
+        .into_secret_key(Some(password))
+        .with_context(|| format!("não foi possível abrir {path} com a senha informada"))
+}
+
+/// Aceita a linha base64 ou o caminho do arquivo que a contém.
+fn public_key(value: &str) -> Result<String> {
+    let text = if Path::new(value).is_file() {
+        fs::read_to_string(value).with_context(|| format!("ler {value}"))?
+    } else {
+        value.to_owned()
+    };
+    text.lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map(str::to_owned)
+        .context("chave pública vazia")
+}
+
+pub(crate) fn sign(mut args: Args) -> Result<()> {
+    let key = args.required("key")?;
+    let feed_path = args.required("feed")?;
+    let app = args.required("app")?;
+    let channel = args.optional("channel").unwrap_or_else(|| "win".to_owned());
+    let expected = args.optional("pubkey");
+    args.finish()?;
+
+    let secret = load_secret(&key, password())?;
+    let public = PublicKey::from_secret_key(&secret)?.to_base64();
+    if let Some(expected) = expected
+        && public_key(&expected)? != public
+    {
+        bail!("a chave privada não corresponde à chave pública embutida no aplicativo");
+    }
+    let bytes = fs::read(&feed_path).with_context(|| format!("ler {feed_path}"))?;
+    let signature = signature_for(&secret, &bytes, &app, &channel)?;
+    feed::verify_feed(&bytes, &signature, &public, &app, &channel)
+        .with_context(|| format!("o aplicativo recusaria {feed_path}"))?;
+    let signature_path = format!("{feed_path}.minisig");
+    fs::write(&signature_path, signature).with_context(|| format!("gravar {signature_path}"))?;
+    println!("assinado: {signature_path}");
+    Ok(())
+}
+
+fn signature_for(secret: &SecretKey, bytes: &[u8], app: &str, channel: &str) -> Result<String> {
+    let comment = feed::trusted_comment(app, channel);
+    Ok(minisign::sign(None, secret, bytes, Some(&comment), None)?.into_string())
+}
+
+pub(crate) fn verify(mut args: Args) -> Result<()> {
+    let feed_path = args.required("feed")?;
+    let public = public_key(&args.required("pubkey")?)?;
+    let app = args.required("app")?;
+    let channel = args.optional("channel").unwrap_or_else(|| "win".to_owned());
+    args.finish()?;
+
+    let bytes = fs::read(&feed_path).with_context(|| format!("ler {feed_path}"))?;
+    let signature_path = format!("{feed_path}.minisig");
+    let signature = fs::read_to_string(&signature_path).with_context(|| format!("ler {signature_path}"))?;
+    feed::verify_feed(&bytes, &signature, &public, &app, &channel)?;
+    println!("assinatura válida: {feed_path}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn round_trip(password: Option<String>) -> Result<()> {
+        let dir =
+            std::env::temp_dir().join(format!("salve-keys-{}-{}", std::process::id(), password.is_some()));
+        generate(&dir, password.clone())?;
+        assert!(generate(&dir, None).is_err(), "não pode sobrescrever a chave");
+        let key = dir.join("update.key");
+        if password.is_some() {
+            assert!(load_secret(&key.to_string_lossy(), None).is_err(), "abriu sem a senha");
+            assert!(load_secret(&key.to_string_lossy(), Some("outra".to_owned())).is_err());
+        }
+        let secret = load_secret(&key.to_string_lossy(), password)?;
+        let public = public_key(&dir.join("update.pub").to_string_lossy())?;
+        let bytes = br#"{"Assets":[]}"#;
+        let signature = signature_for(&secret, bytes, "SalveE2E", "win")?;
+        assert!(feed::verify_feed(bytes, &signature, &public, "SalveE2E", "win").is_ok());
+        assert!(feed::verify_feed(br#"{"Assets":[] }"#, &signature, &public, "SalveE2E", "win").is_err());
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn signs_what_the_application_accepts() -> Result<()> {
+        round_trip(None)
+    }
+
+    #[test]
+    fn password_protects_the_key() -> Result<()> {
+        round_trip(Some("senha de teste".to_owned()))
+    }
+}

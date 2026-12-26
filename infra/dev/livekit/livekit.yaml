@@ -1,0 +1,16 @@
+# SFU de desenvolvimento, alcançável só por esta máquina.
+# A mesma URL vale no Windows (*.localhost é a própria máquina) e na rede dos contêineres
+# (apelido de rede), como o lk-jwt-service exige.
+port: 17980
+rtc:
+  tcp_port: 17981
+  udp_port: 17982
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true
+keys:
+  devkey: salve-dev-secret-only-for-local-development-000
+webhook:
+  api_key: devkey
+  urls:
+    - http://salve-dev-core-jwt:8080/sfu_webhook

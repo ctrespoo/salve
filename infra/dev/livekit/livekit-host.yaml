@@ -1,0 +1,11 @@
+# SFU que recebe a mídia. Roda no Windows porque o UDP não atravessa as portas publicadas do wslc.
+port: 17980
+bind_addresses: [127.0.0.1]
+rtc:
+  tcp_port: 17981
+  udp_port: 17982
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true
+keys:
+  devkey: salve-dev-secret-only-for-local-development-000

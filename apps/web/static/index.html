@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <!-- interactive-widget: o teclado virtual reduz a área da página em vez de cobrir a interface. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#22232C">
+  <meta name="description" content="Conversas, comunidades e tela compartilhada com os amigos.">
+  <!-- Caminho do pacote gerado pelo wasm-bindgen; a publicação pode trocar por um versionado. -->
+  <meta name="salve-bundle" content="/pkg/salve_web.js">
+  <title>Salve</title>
+  <link rel="icon" href="/favicon.ico" sizes="48x48">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/icons/icon-180.png">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <div id="boot" role="status" aria-live="polite">
+    <img src="/favicon.svg" alt="Salve" width="88" height="88">
+    <p id="boot-message">Carregando o Salve…</p>
+    <div id="boot-progress" aria-hidden="true"></div>
+    <button id="boot-retry" type="button" hidden>Tentar de novo</button>
+    <a id="boot-download" href="/download/windows">Baixar para Windows</a>
+  </div>
+  <noscript><p class="noscript">O Salve precisa de JavaScript. Ative-o ou <a href="/download/windows">baixe o aplicativo para Windows</a>.</p></noscript>
+  <script type="module" src="/boot.js"></script>
+</body>
+</html>

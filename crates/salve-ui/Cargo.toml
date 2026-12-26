@@ -1,0 +1,33 @@
+[package]
+name = "salve-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+salve-api.workspace = true
+salve-i18n.workspace = true
+futures-util.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+log.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+web-sys = { workspace = true, features = ["Window", "Document", "ClipboardEvent", "DataTransfer", "FileList", "File", "Blob", "EventTarget"] }
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+
+[features]
+driver = ["gpui-kit/driver"]
+
+[build-dependencies]
+resvg = { version = "0.49", default-features = false }
+
+[dev-dependencies]
+futures-channel.workspace = true
+resvg = { version = "0.49", default-features = false }
+
+[lints]
+workspace = true

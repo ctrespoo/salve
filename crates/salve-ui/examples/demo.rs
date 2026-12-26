@@ -1,0 +1,278 @@
+use futures_channel::mpsc::{UnboundedSender, unbounded};
+use salve_api::*;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    io::Cursor,
+    rc::Rc,
+    sync::Arc,
+    time::Instant,
+};
+
+#[path = "demo/data.rs"]
+mod data;
+#[path = "demo/service.rs"]
+mod service;
+use data::*;
+use service::Demo;
+
+fn flag(name: &str) -> bool {
+    std::env::args().skip(1).any(|a| a == name)
+        || std::env::var("SALVE_DEMO").is_ok_and(|s| s.split_whitespace().any(|a| a == name))
+}
+
+fn main() {
+    gpui_kit::application().with_assets(salve_ui::Assets).run(|cx| {
+        let (tx, events) = unbounded();
+        let backend = Rc::new(Demo::new(tx));
+        backend.boot();
+        if ["miniaturas", "fim", "recusou", "expirou", "atendeu"].into_iter().any(flag) {
+            let demo = backend.clone();
+            cx.spawn(async move |cx| {
+                for i in 1..=15 {
+                    cx.background_executor().timer(std::time::Duration::from_millis(950)).await;
+                    demo.animate(i);
+                }
+            })
+            .detach();
+        }
+        let platform = Rc::new(Desktop {
+            start: Instant::now(),
+            update: Rc::new(Update(Cell::new(flag("atualizacao")))),
+            player: Rc::new(Playback::default()),
+        });
+        let done_platform = platform.clone();
+        let done =
+            move |cx: &mut gpui_kit::App| salve_ui::open(done_platform, Connected { backend, events }, cx);
+        if flag("abertura") {
+            use salve_ui::SplashState::*;
+            let start = Instant::now();
+            salve_ui::open_splash(
+                platform,
+                Box::new(move || match start.elapsed().as_millis() {
+                    _ if flag("indefinido") => Downloading { percent: None },
+                    _ if flag("baixando") => Downloading { percent: Some(64) },
+                    _ if flag("procurando") => Checking,
+                    _ if flag("reiniciando") => Restarting,
+                    0..1500 => Checking,
+                    1500..2200 => Downloading { percent: None },
+                    ms @ 2200..5200 => Downloading { percent: Some(((ms - 2200) / 30) as u8) },
+                    5200..6400 => Restarting,
+                    _ => Done,
+                }),
+                Box::new(done),
+                cx,
+            );
+        } else {
+            done(cx)
+        }
+    });
+}
+
+struct Desktop {
+    start: Instant,
+    update: Rc<Update>,
+    player: Rc<Playback>,
+}
+struct Update(Cell<bool>);
+impl Updater for Update {
+    fn state(&self) -> UpdateState {
+        if self.0.get() {
+            UpdateState::Ready {
+                version: "0.2.0".into(),
+                notes: Some(
+                    "Melhoramos a leitura do chat durante transmissões e corrigimos a seleção de janelas."
+                        .into(),
+                ),
+            }
+        } else {
+            UpdateState::UpToDate
+        }
+    }
+    fn check(&self) {
+        self.0.set(true)
+    }
+    fn restart_and_apply(&self) {
+        self.0.set(false)
+    }
+}
+#[derive(Default)]
+struct Playback(RefCell<Option<(Instant, PlayerStatus)>>);
+impl Player for Playback {
+    fn play_audio(&self, id: &str, _: &str, _: Arc<[u8]>, from_ms: u64) {
+        self.0.replace(Some((
+            Instant::now(),
+            PlayerStatus { id: id.into(), position_ms: from_ms, playing: true },
+        )));
+    }
+    fn open_video(&self, id: &str, _: &str, _: Arc<[u8]>) {
+        println!("video {id}")
+    }
+    fn pause(&self) {
+        if let Some(mut s) = self.status() {
+            s.playing = false;
+            self.0.replace(Some((Instant::now(), s)));
+        }
+    }
+    fn status(&self) -> Option<PlayerStatus> {
+        let (start, mut s) = self.0.borrow().clone()?;
+        if s.playing {
+            s.position_ms += start.elapsed().as_millis() as u64;
+            s.playing = s.position_ms < 12000;
+        }
+        Some(s)
+    }
+}
+fn ready<T: 'static>(v: T) -> LocalFuture<Result<T, Failure>> {
+    Box::pin(async move { Ok(v) })
+}
+struct Mic(Instant);
+impl Recorder for Mic {
+    fn elapsed_ms(&self) -> u64 {
+        self.0.elapsed().as_millis() as u64
+    }
+    fn level(&self) -> f32 {
+        self.0.elapsed().as_secs_f32().sin().abs()
+    }
+    fn finish(self: Box<Self>) -> LocalFuture<Result<Recording, Failure>> {
+        ready(Recording {
+            audio: Upload { file_name: "voz.wav".into(), mime: "audio/wav".into(), bytes: Arc::default() },
+            duration_ms: self.elapsed_ms(),
+            waveform: Arc::from([20, 60, 140, 230, 50, 100, 20]),
+        })
+    }
+    fn cancel(self: Box<Self>) {}
+}
+impl Platform for Desktop {
+    fn kind(&self) -> PlatformKind {
+        if flag("web") { PlatformKind::Web } else { PlatformKind::Windows }
+    }
+    fn version(&self) -> &str {
+        "0.1.0"
+    }
+    fn read_setting(&self, key: &str) -> Option<String> {
+        match key {
+            "scale" if flag("200") => Some("200".into()),
+            "reduced" if flag("reduzido") => Some("1".into()),
+            "theme" if flag("claro") => Some("light".into()),
+            "language" if flag("en") => Some("en".into()),
+            _ => None,
+        }
+    }
+    fn write_setting(&self, key: &str, v: &str) {
+        println!("{key} = {v}")
+    }
+    fn open_url(&self, url: &str) {
+        println!("URL {url}")
+    }
+    fn pick_files(&self, _: FileFilter, _: bool) -> LocalFuture<Result<Vec<Upload>, Failure>> {
+        ready(vec![Upload {
+            file_name: "Curva do Sol.png".into(),
+            mime: "image/png".into(),
+            bytes: GAME.into(),
+        }])
+    }
+    fn save_file(&self, u: Upload) -> LocalFuture<Result<(), Failure>> {
+        println!("save {}", u.file_name);
+        ready(())
+    }
+    fn play_sound(&self, s: Sound) {
+        println!("play {s:?}")
+    }
+    fn stop_sound(&self, s: Sound) {
+        println!("stop {s:?}")
+    }
+    fn player(&self) -> Rc<dyn Player> {
+        self.player.clone()
+    }
+    fn start_recording(&self) -> LocalFuture<Result<Box<dyn Recorder>, Failure>> {
+        ready(Box::new(Mic(Instant::now())))
+    }
+    fn notify(&self, title: &str, body: &str) {
+        println!("{title} · {body}")
+    }
+    fn utc_offset_minutes(&self, _: i64) -> i32 {
+        0
+    }
+    fn now_ms(&self) -> i64 {
+        NOW + self.start.elapsed().as_millis() as i64
+    }
+    fn system_prefers_dark(&self) -> Option<bool> {
+        Some(true)
+    }
+    fn windows_download_url(&self) -> Option<String> {
+        flag("web").then(|| "https://example.invalid/Salve.exe".into())
+    }
+    fn updater(&self) -> Option<Rc<dyn Updater>> {
+        (!flag("web")).then(|| self.update.clone() as Rc<dyn Updater>)
+    }
+}
+
+struct Frames {
+    start: Instant,
+    race: Frame,
+    cam: Frame,
+    images: HashMap<String, Arc<[u8]>>,
+}
+impl Frames {
+    fn new() -> Self {
+        let portraits = image::load_from_memory(PORTRAITS).expect("retratos.png");
+        let mut images = HashMap::new();
+        for i in 0..9 {
+            let img = portraits.crop_imm(i % 3 * 418, i / 3 * 418, 418, 418).thumbnail(208, 208);
+            let mut data = Cursor::new(Vec::new());
+            img.write_to(&mut data, image::ImageFormat::Png).expect("png");
+            images.insert(i.to_string(), Arc::from(data.into_inner()));
+        }
+        for (name, svg) in [
+            ("laje", include_str!("../../../design/arte/laje.svg")),
+            ("floresta", include_str!("../../../design/arte/floresta.svg")),
+            ("pista", include_str!("../../../design/arte/pista.svg")),
+            ("cafe", include_str!("../../../design/arte/cafe.svg")),
+            ("onda", include_str!("../../../design/arte/onda.svg")),
+        ] {
+            let tree = resvg::usvg::Tree::from_str(svg, &Default::default()).expect("svg");
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(160, 160).expect("pixmap");
+            resvg::render(
+                &tree,
+                resvg::tiny_skia::Transform::from_scale(
+                    160. / tree.size().width(),
+                    160. / tree.size().height(),
+                ),
+                &mut pixmap.as_mut(),
+            );
+            images.insert(name.into(), pixmap.encode_png().expect("png").into());
+        }
+        images.insert("game".into(), GAME.into());
+        let make = |img: image::DynamicImage| {
+            let (width, height) = (img.width(), img.height());
+            let mut pixels = img.into_rgba8().into_vec();
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px.swap(0, 2)
+            }
+            Frame { width, height, bgra: pixels.into(), sequence: 1 }
+        };
+        let race = make(image::load_from_memory(GAME).expect("curva.png").thumbnail(1280, 720));
+        let cam = make(portraits.crop_imm(836, 64, 418, 290));
+        Self { start: Instant::now(), race, cam, images }
+    }
+}
+impl VideoOutput for Frames {
+    fn method(&self) -> VideoMethod {
+        VideoMethod::Frames
+    }
+    fn latest_frame(&self, t: &TrackId) -> Option<Frame> {
+        if t.as_str() == "sem-imagem" {
+            return None;
+        }
+        Some(if t.as_str() == "cam" {
+            Frame { sequence: self.start.elapsed().as_secs(), ..self.cam.clone() }
+        } else {
+            self.race.clone()
+        })
+    }
+    fn size(&self, t: &TrackId) -> Option<(u32, u32)> {
+        self.latest_frame(t).map(|v| (v.width, v.height))
+    }
+    fn place(&self, _: &TrackId, _: Option<Rect>, _: Rect, _: f32) {}
+}

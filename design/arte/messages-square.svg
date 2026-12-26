@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 146"><path d="M28 91a74 74 0 0 1 146-10" fill="none" stroke="#B58CFB" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="1 8"/><path fill="#FFCA38" d="m37 21 4 13 12 4-12 4-4 13-4-13-12-4 12-4Zm128 63 4 15 13 4-13 4-4 13-4-13-14-4 14-4Z"/><circle fill="#9480FD" cx="126" cy="74" r="42"/><path fill="#FFCA38" d="M92 28C32 28 19 92 58 112l-6 21 29-13c80 8 88-92 11-92"/><g transform="translate(68 52) scale(1.84)"><svg
+  class="lucide lucide-messages-square"
+  xmlns="http://www.w3.org/2000/svg"
+  width="24"
+  height="24"
+  viewBox="0 0 24 24"
+  fill="none"
+  stroke="#17181E"
+  stroke-width="2.2"
+  stroke-linecap="round"
+  stroke-linejoin="round"
+>
+  <path d="M16 10a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 14.286V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z" />
+  <path d="M20 9a2 2 0 0 1 2 2v10.286a.71.71 0 0 1-1.212.502l-2.202-2.202A2 2 0 0 0 17.172 19H10a2 2 0 0 1-2-2v-1" />
+</svg>
+</g></svg>

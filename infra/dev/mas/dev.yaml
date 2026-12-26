@@ -1,0 +1,29 @@
+# Sobrepõe a configuração gerada pelo `mas-cli config generate` (que traz chaves novas).
+http:
+  public_base: http://localhost:18090/
+  issuer: http://localhost:18090/
+database:
+  uri: postgresql://postgres:salve-dev@salve-dev-core-postgres/mas
+email:
+  from: '"Salve dev" <root@localhost>'
+  reply_to: '"Salve dev" <root@localhost>'
+  transport: blackhole
+passwords:
+  enabled: true
+  minimum_complexity: 0
+matrix:
+  kind: synapse
+  homeserver: localhost:18009
+  secret: salve-dev-mas-shared
+  endpoint: http://salve-dev-core-synapse-mas:8008/
+account:
+  password_registration_enabled: true
+  password_registration_email_required: false
+# A política padrão recusa clientes em http://localhost; em desenvolvimento, aceita.
+policy:
+  data:
+    client_registration:
+      allow_insecure_uris: true
+      allow_missing_contacts: true
+      allow_host_mismatch: true
+      allow_missing_client_uri: true

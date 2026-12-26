@@ -1,0 +1,23 @@
+# Synapse com login OAuth pelo MAS, só para testar a entrada pelo navegador.
+server_name: "localhost:18009"
+public_baseurl: "http://localhost:18009/"
+pid_file: /tmp/hs.pid
+listeners:
+  - port: 8008
+    type: http
+    tls: false
+    bind_addresses: ['0.0.0.0']
+    resources: [{names: [client, federation], compress: false}]
+database: {name: sqlite3, args: {database: /tmp/hs.db}}
+media_store_path: /tmp/media
+signing_key_path: /tmp/signing.key
+report_stats: false
+suppress_key_server_warning: true
+trusted_key_servers: []
+macaroon_secret_key: "salve-dev-macaroon"
+form_secret: "salve-dev-form"
+matrix_authentication_service:
+  enabled: true
+  endpoint: http://salve-dev-core-mas:8080/
+  secret: "salve-dev-mas-shared"
+rc_message: {per_second: 1000, burst_count: 1000}

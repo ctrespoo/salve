@@ -1,0 +1,27 @@
+[package]
+name = "salve-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# A conferência do feed (`feed`) é portável e usada pelo `xtask`; o atualizador é só do Windows.
+[dependencies]
+minisign-verify.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+log.workspace = true
+salve-api.workspace = true
+ureq.workspace = true
+velopack.workspace = true
+
+[dev-dependencies]
+log.workspace = true
+minisign.workspace = true
+
+[lints]
+workspace = true

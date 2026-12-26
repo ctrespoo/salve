@@ -1,0 +1,11 @@
+# Segundo SFU do teste local, para chamadas com mais de um servidor.
+port: 17890
+bind_addresses: ["127.0.0.1"]
+rtc:
+  tcp_port: 17891
+  udp_port: 17892
+  use_external_ip: false
+  node_ip: 127.0.0.1
+  enable_loopback_candidate: true
+keys:
+  devkey: salve-dev-secret-only-for-local-tests-0123456789

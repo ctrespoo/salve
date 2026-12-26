@@ -1,0 +1,64 @@
+# Synapse de desenvolvimento. Nunca exponha esta configuração: segredos fixos, sem limites.
+# server_name é o nome do contêiner para o lk-jwt-service alcançar a federação pela rede interna.
+server_name: "salve-dev-core-synapse:8448"
+public_baseurl: "http://localhost:18008/"
+pid_file: /tmp/hs.pid
+tls_certificate_path: /tmp/tls.crt
+tls_private_key_path: /tmp/tls.key
+listeners:
+  - port: 8008
+    type: http
+    tls: false
+    bind_addresses: ['0.0.0.0']
+    resources: [{names: [client, federation], compress: false}]
+  - port: 8448
+    type: http
+    tls: true
+    bind_addresses: ['0.0.0.0']
+    resources: [{names: [federation], compress: false}]
+database: {name: sqlite3, args: {database: /tmp/hs.db}}
+media_store_path: /tmp/media
+signing_key_path: /tmp/signing.key
+report_stats: false
+suppress_key_server_warning: true
+trusted_key_servers: []
+macaroon_secret_key: "salve-dev-macaroon"
+form_secret: "salve-dev-form"
+enable_registration: true
+enable_registration_without_verification: true
+registration_shared_secret: "salve-dev-shared"
+max_upload_size: 10M
+user_directory: {enabled: true, search_all_users: true}
+serve_server_wellknown: true
+# MatrixRTC: eventos atrasados, resumo de salas, estado no /sync e o SFU anunciado.
+max_event_delay_duration: 24h
+app_service_config_files: [/jwt/registration.yaml]
+experimental_features:
+  msc3266_enabled: true
+  msc4222_enabled: true
+  msc4502_enabled: true
+  msc4512_enabled: true
+matrix_rtc:
+  advertise_msc4195_stable: true
+  transports:
+    - type: m.livekit
+      url: "ws://salve-livekit.localhost:17980"
+extra_well_known_client_content:
+  "org.matrix.msc4143.rtc_foci":
+    - type: livekit
+      livekit_service_url: "http://localhost:18070"
+rc_message: {per_second: 1000, burst_count: 1000}
+rc_registration: {per_second: 1000, burst_count: 1000}
+rc_login:
+  address: {per_second: 1000, burst_count: 1000}
+  account: {per_second: 1000, burst_count: 1000}
+  failed_attempts: {per_second: 1000, burst_count: 1000}
+rc_joins:
+  local: {per_second: 1000, burst_count: 1000}
+  remote: {per_second: 1000, burst_count: 1000}
+rc_invites:
+  per_room: {per_second: 1000, burst_count: 1000}
+  per_user: {per_second: 1000, burst_count: 1000}
+  per_issuer: {per_second: 1000, burst_count: 1000}
+rc_room_creation: {per_second: 1000, burst_count: 1000}
+rc_delayed_event_mgmt: {per_second: 1000, burst_count: 1000}
