@@ -9,6 +9,9 @@ Precisa de Windows com as ferramentas de compilação do Visual Studio (MSVC), R
 powershell -ExecutionPolicy Bypass -File scripts\setup.ps1
 ```
 
+As dependências compiladas ficam no cache do `sccache`, que o script instala se faltar. O padrão é
+10 GB em `%LOCALAPPDATA%\Mozilla\sccache`; mude com `SCCACHE_CACHE_SIZE` e `SCCACHE_DIR`.
+
 O script baixa o libwebrtc para `.tools\webrtc` e instala o alvo wasm, o `wasm-bindgen` e o `vpk`
 nas versões do `Cargo.lock`. Sem o libwebrtc o aplicativo para Windows não compila.
 

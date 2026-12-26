@@ -5,3 +5,7 @@ rustflags = ["-C", "target-feature=+crt-static"]
 # Caminho curto por causa do MAX_PATH do cl.exe. Baixado por scripts/setup.ps1.
 [env]
 LK_CUSTOM_WEBRTC = { value = ".tools/webrtc", relative = true }
+
+# As dependências ficam em cache entre pastas de compilação diferentes.
+[build]
+rustc-wrapper = "sccache"

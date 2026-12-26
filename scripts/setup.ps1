@@ -69,6 +69,13 @@ function Expand-Verified([string]$Url, [string]$Sha256, [string]$Destination) {
 foreach ($name in 'cargo', 'rustup', 'curl.exe') {
     if (-not (Get-Command $name -ErrorAction SilentlyContinue)) { throw "Programa não encontrado: $name" }
 }
+if (-not (Get-Command sccache -ErrorAction SilentlyContinue)) {
+    Write-Step 'sccache'
+    # O .cargo\config.toml já pede o sccache, que ainda não existe.
+    Invoke-Native 'instalação do sccache' {
+        cargo install sccache --locked --config "build.rustc-wrapper=''"
+    }
+}
 New-Item -ItemType Directory -Force -Path $ToolsDir | Out-Null
 
 $webrtc = Join-Path $ToolsDir 'webrtc'
