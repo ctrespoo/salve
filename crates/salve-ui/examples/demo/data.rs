@@ -170,6 +170,7 @@ pub fn rooms() -> Vec<Arc<Room>> {
             r.notify = NotifyMode::Muted
         }
         r.latest = Some(Preview {
+            pending: false,
             sender: Some(user(if who == "Caio Alves" { 4 } else { i })),
             mine: who == "Caio Alves",
             content: match who {
@@ -183,6 +184,25 @@ pub fn rooms() -> Vec<Arc<Room>> {
             },
             timestamp_ms: NOW - 60_000 * (5 + rooms.len() as i64 * 11),
         });
+        if flag("mudancas") && who == "Bia Santos" {
+            r.latest = Some(Preview {
+                sender: Some(user(4)),
+                content: PreviewContent::File("Traçado.pdf".into()),
+                mine: true,
+                pending: true,
+                timestamp_ms: NOW - 120_000,
+            });
+        }
+        if flag("perdida") && who == "Rafa Lima" {
+            r.latest = Some(Preview {
+                sender: Some(user(1)),
+                content: PreviewContent::Call(CallOutcome::Missed),
+                mine: false,
+                pending: false,
+                timestamp_ms: NOW,
+            });
+            r.unread = 1
+        }
         if flag("formato") && who == "Café das seis" {
             r.latest = None;
             r.active_ms = NOW - 60_000 * 49;
@@ -291,6 +311,7 @@ pub fn message(i: usize, minute: i64, text: &str) -> Message {
         body: Body::Text(text.into()),
         reply_to: None,
         reactions: Arc::default(),
+        change: None,
         edited: false,
         delivery: Delivery::Read { by: 1 },
         can_edit: i == 4,
@@ -299,13 +320,42 @@ pub fn message(i: usize, minute: i64, text: &str) -> Message {
 }
 pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
     let mut items = vec![TimelineItem::Day { timestamp_ms: NOW }];
+    if flag("perdida") && id.as_str() == "Rafa Lima" {
+        items.push(TimelineItem::Notice {
+            id: MessageId::new("lost"),
+            who: user(1),
+            notice: Notice::Call(CallOutcome::Missed),
+            timestamp_ms: NOW,
+        });
+        return items;
+    }
+    if flag("mudancas") && id.as_str() == "Bia Santos" {
+        let mut first = message(0, 5, "Já viu a nova pista?");
+        first.reactions = Arc::from([Reaction {
+            key: "❤".into(),
+            mine: true,
+            pending: true,
+            people: Arc::from([user(4)]),
+        }]);
+        let mut edit = message(4, 4, "Encontro às 19h na garagem.");
+        edit.change = Some(Change::Editing);
+        edit.edited = true;
+        let mut deletion = message(4, 3, "Apaguei o endereço antigo?");
+        deletion.change = Some(Change::Deleting);
+        let mut file = message(4, 2, "");
+        file.body = Body::File(media("pdf", "Traçado.pdf", "application/pdf"));
+        file.event = None;
+        file.delivery = Delivery::Sending { progress_percent: Some(100) };
+        items.extend([first, edit, deletion, file].map(|m| TimelineItem::Message(Arc::new(m))));
+        return items;
+    }
     if flag("registro") && id.as_str() == "Bia Santos" {
         for (i, outcome) in
             [CallOutcome::Started, CallOutcome::Missed, CallOutcome::Declined].into_iter().enumerate()
         {
             items.push(TimelineItem::Notice {
                 id: MessageId::new(format!("call{i}")),
-                who: user(0),
+                who: user(if i == 1 { 4 } else { 0 }),
                 notice: Notice::Call(outcome),
                 timestamp_ms: NOW - (3 - i as i64) * 60000,
             })
@@ -464,6 +514,7 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
         }
         if matches!(min, 15 | 45 | 1) {
             m.reactions = Arc::from([Reaction {
+                pending: false,
                 key: if min == 1 { "🔥" } else { "❤️" }.into(),
                 mine: false,
                 people: if min == 45 { Arc::from([user(0), user(1)]) } else { Arc::from([user(1)]) },

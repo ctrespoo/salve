@@ -1,6 +1,13 @@
 //! Desfecho de uma ligação que tocou: atendida, perdida ou recusada.
 
-use matrix_sdk::ruma::UserId;
+use crate::queue;
+use matrix_sdk::{
+    Room as SdkRoom,
+    ruma::{
+        UserId,
+        events::receipt::{ReceiptThread, ReceiptType},
+    },
+};
 use matrix_sdk_ui::{
     eyeball_im::Vector,
     timeline::{EventTimelineItem, TimelineItem, TimelineItemContent},
@@ -12,50 +19,59 @@ use std::sync::Arc;
 /// Quanto um toque vale quando o aviso não diz.
 const LIFETIME_MS: i64 = 30_000;
 
+/// O que um evento posterior diz sobre a ligação.
+enum Signal {
+    /// Daqui em diante é outra ligação.
+    Ring,
+    Joined(bool),
+    Declined,
+    Other,
+}
+
+fn signal(event: &Value) -> Signal {
+    match event["type"].as_str().unwrap_or_default() {
+        "m.rtc.notification" | "org.matrix.msc4075.rtc.notification" => Signal::Ring,
+        "org.matrix.msc3401.call.member" | "m.call.member" => {
+            Signal::Joined(event["content"].as_object().is_some_and(|content| !content.is_empty()))
+        }
+        "m.rtc.decline" | "org.matrix.msc4310.rtc.decline" => Signal::Declined,
+        _ => Signal::Other,
+    }
+}
+
 fn raw(event: &EventTimelineItem) -> Option<Value> {
     serde_json::from_str(event.original_json()?.json().get()).ok()
 }
 
-/// Entrada ou saída de uma chamada: quem, e se entrou.
-fn membership(event: &EventTimelineItem) -> Option<bool> {
-    // Só estado: evita abrir o JSON de cada mensagem depois da ligação.
-    if !matches!(event.content(), TimelineItemContent::OtherState(_)) {
-        return None;
-    }
-    let raw = raw(event)?;
-    let kind = raw["type"].as_str()?;
-    matches!(kind, "org.matrix.msc3401.call.member" | "m.call.member")
-        .then(|| raw["content"].as_object().is_some_and(|content| !content.is_empty()))
+struct Ring<'a> {
+    caller: &'a str,
+    content: &'a Value,
+    sent_ms: i64,
+    declined: bool,
 }
 
 /// O desfecho e, enquanto ainda toca, até quando.
-pub(super) fn outcome(
-    items: &Vector<Arc<TimelineItem>>,
-    ring: &EventTimelineItem,
-    declined: bool,
+fn resolve<'a>(
+    ring: Ring<'_>,
+    later: impl Iterator<Item = (&'a str, Signal)>,
     now_ms: i64,
 ) -> (CallOutcome, Option<i64>) {
     let started = (CallOutcome::Started, None);
-    let caller: &UserId = ring.sender();
-    let content = raw(ring).map(|raw| raw["content"].clone()).unwrap_or_default();
     // Um aviso sem toque não tem quem atender.
-    if content["notification_type"] != "ring" {
+    if ring.content["notification_type"] != "ring" {
         return started;
     }
-    let lifetime = content["lifetime"].as_i64().unwrap_or(LIFETIME_MS).clamp(0, 2 * LIFETIME_MS);
-    let until = i64::from(ring.timestamp().0).saturating_add(lifetime);
+    let lifetime = ring.content["lifetime"].as_i64().unwrap_or(LIFETIME_MS).clamp(0, 2 * LIFETIME_MS);
+    let until = ring.sent_ms.saturating_add(lifetime);
     let mut gave_up = false;
-    let later =
-        items.iter().filter_map(|item| item.as_event()).skip_while(|e| e.event_id() != ring.event_id());
-    for event in later.skip(1) {
-        // Daqui em diante é outra ligação.
-        if matches!(event.content(), TimelineItemContent::RtcNotification { .. }) {
-            break;
-        }
-        match membership(event) {
-            Some(true) if event.sender() != caller => return started,
-            Some(false) if event.sender() == caller => gave_up = true,
-            _ => {}
+    let mut declined = ring.declined;
+    for (sender, signal) in later {
+        match signal {
+            Signal::Ring => break,
+            Signal::Joined(true) if sender != ring.caller => return started,
+            Signal::Joined(false) if sender == ring.caller => gave_up = true,
+            Signal::Declined if sender != ring.caller => declined = true,
+            Signal::Joined(_) | Signal::Declined | Signal::Other => {}
         }
     }
     if declined {
@@ -65,4 +81,97 @@ pub(super) fn outcome(
     } else {
         (CallOutcome::Missed, None)
     }
+}
+
+/// O desfecho de um toque da linha do tempo.
+pub(super) fn outcome(
+    items: &Vector<Arc<TimelineItem>>,
+    ring: &EventTimelineItem,
+    declined: bool,
+    now_ms: i64,
+) -> (CallOutcome, Option<i64>) {
+    let content = raw(ring).map(|raw| raw["content"].clone()).unwrap_or_default();
+    let later = items
+        .iter()
+        .filter_map(|item| item.as_event())
+        .skip_while(|event| event.event_id() != ring.event_id())
+        .skip(1)
+        .map(|event| {
+            let signal = match event.content() {
+                TimelineItemContent::RtcNotification { .. } => Signal::Ring,
+                // Só estado: evita abrir o JSON de cada mensagem depois da ligação.
+                TimelineItemContent::OtherState(_) => raw(event).map_or(Signal::Other, |raw| signal(&raw)),
+                _ => Signal::Other,
+            };
+            (event.sender().as_str(), signal)
+        });
+    let ring = Ring {
+        caller: ring.sender().as_str(),
+        content: &content,
+        sent_ms: i64::from(ring.timestamp().0),
+        declined,
+    };
+    resolve(ring, later, now_ms)
+}
+
+/// As ligações de uma sala, para a lista de conversas.
+#[derive(Default)]
+pub(crate) struct Calls {
+    /// Desfecho da ligação mais recente.
+    pub(crate) latest: Option<CallOutcome>,
+    /// Perdidas desde a última leitura.
+    pub(crate) missed: u32,
+    /// Quando o toque em curso vence.
+    pub(crate) expires: Option<i64>,
+}
+
+/// Lê o que o aparelho guardou da sala. Ligações anteriores a `since_ms` não são novidade.
+pub(crate) async fn calls(room: &SdkRoom, me: &UserId, since_ms: i64, now_ms: i64) -> Calls {
+    let mut calls = Calls::default();
+    let Ok((cache, _handles)) = queue::event_cache(room).await else { return calls };
+    let Ok(events) = cache.events().await else { return calls };
+    let is_ring = |kind: &str| kind.ends_with("rtc.notification");
+    if !events.iter().any(|event| event.raw().get_field::<&str>("type").ok().flatten().is_some_and(is_ring)) {
+        return calls;
+    }
+    let events: Vec<Value> =
+        events.iter().filter_map(|event| serde_json::from_str(event.raw().json().get()).ok()).collect();
+
+    let mut read = Vec::new();
+    let mut read_ms = since_ms;
+    for kind in [ReceiptType::Read, ReceiptType::ReadPrivate] {
+        for thread in [ReceiptThread::Unthreaded, ReceiptThread::Main] {
+            if let Ok(Some((event, receipt))) = room.load_user_receipt(kind.clone(), &thread, me).await {
+                read.push(event);
+                read_ms = read_ms.max(receipt.ts.map_or(0, |ts| i64::from(ts.0)));
+            }
+        }
+    }
+
+    let mut unread = true;
+    for (index, event) in events.iter().enumerate().rev() {
+        let id = event["event_id"].as_str().unwrap_or_default();
+        unread &= !read.iter().any(|read| read == id);
+        if !matches!(signal(event), Signal::Ring) {
+            continue;
+        }
+        let sent_ms = event["origin_server_ts"].as_i64().unwrap_or_default();
+        let caller = event["sender"].as_str().unwrap_or_default();
+        let later = events[index + 1..].iter().map(|event| {
+            let signal = match signal(event) {
+                // Só vale a recusa deste toque.
+                Signal::Declined if event["content"]["m.relates_to"]["event_id"] != id => Signal::Other,
+                signal => signal,
+            };
+            (event["sender"].as_str().unwrap_or_default(), signal)
+        });
+        let ring = Ring { caller, content: &event["content"], sent_ms, declined: false };
+        let (outcome, until) = resolve(ring, later, now_ms);
+        calls.latest.get_or_insert(outcome);
+        calls.expires = calls.expires.into_iter().chain(until).min();
+        if outcome == CallOutcome::Missed && caller != me && unread && sent_ms > read_ms {
+            calls.missed += 1;
+        }
+    }
+    calls
 }

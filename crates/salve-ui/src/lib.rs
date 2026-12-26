@@ -198,7 +198,8 @@ struct Form {
     destinations: Vec<RoomId>,
     searched: bool,
     search_after: Option<i64>,
-    creating: Option<(Arc<str>, Communities)>,
+    creating: Option<Arc<str>>,
+    previous_rooms: Option<Arc<[Arc<Room>]>>,
     required: bool,
     original: Option<(Arc<str>, Arc<str>)>,
     people: Arc<[Person]>,
@@ -209,7 +210,25 @@ struct Form {
     kind: Option<ChannelKind>,
     category: Option<RoomId>,
 }
+#[derive(Clone, Copy)]
+enum Mutation {
+    Edit,
+    Delete,
+    Reaction,
+    Forward,
+}
+impl Mutation {
+    fn failed(self, t: &Texts) -> &'static str {
+        match self {
+            Self::Edit => t.edit_failed,
+            Self::Delete => t.delete_failed,
+            Self::Reaction => t.reaction_failed,
+            Self::Forward => t.forward_failed,
+        }
+    }
+}
 enum Pending {
+    Change(Mutation),
     Forward,
     Page(RoomId, bool),
     Results(RoomId, u64),
@@ -352,7 +371,7 @@ struct Salve {
     form: Form,
     error: Option<FailureKind>,
     unreadable_session: bool,
-    unanswered: Option<(RoomId, NotAnswered)>,
+    unanswered: Option<(RoomId, NotAnswered, i64)>,
     open_error: Option<FailureKind>,
     call: Option<Arc<Call>>,
     call_clock: call::CallClock,
@@ -711,6 +730,8 @@ impl Salve {
         let op = match &cmd {
             Command::LeaveCall => Pending::LeaveCall,
             Command::Forward { .. } => Pending::Forward,
+            Command::DeleteMessage { .. } => Pending::Change(Mutation::Delete),
+            Command::ToggleReaction { .. } => Pending::Change(Mutation::Reaction),
             Command::JoinCall { room, .. } => Pending::JoinCall(room.clone()),
             Command::SetPinned { room, .. } => Pending::Pin(room.clone()),
             Command::StartDirect(_)
@@ -735,6 +756,10 @@ impl Salve {
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
         self.update_feedback(cx);
+        if self.unanswered.as_ref().is_some_and(|(_, _, until)| self.platform.now_ms() >= *until) {
+            self.unanswered = None;
+            cx.notify()
+        }
         if !self.saving() && self.form.search_after.is_some_and(|at| self.platform.now_ms() >= at) {
             self.find_people(cx);
             cx.notify();
@@ -744,8 +769,8 @@ impl Salve {
             cx.notify()
         }
         if self.dialog.is_none()
-            && let Some((id, _)) = &self.desk.arriving
-            && (self.room(id).is_some() || self.space(id).is_some())
+            && let Some((id, parent)) = &self.desk.arriving
+            && self.destination_ready(id, parent.as_ref())
             && let Some((id, parent)) = self.desk.arriving.take()
         {
             self.outcome(Pending::Navigate(parent), Outcome::Room(id), w, cx);
@@ -756,6 +781,12 @@ impl Salve {
             && *until <= self.platform.now_ms()
         {
             *until = 0;
+            self.desk.hide_tip_at = self.platform.now_ms() + 2100;
+            cx.notify()
+        }
+        if self.desk.tip.as_ref().is_some_and(|v| v.3 == 0) && self.platform.now_ms() >= self.desk.hide_tip_at
+        {
+            self.desk.tip = None;
             cx.notify()
         }
         if self.desk.drag_until > 0 && self.platform.now_ms() > self.desk.drag_until {
@@ -955,8 +986,27 @@ impl Render for Salve {
             {
                 root = root.child(self.error_bar(err))
             }
+            if let Some((action, reason)) = self.desk.rejected {
+                root = root.child(
+                    row()
+                        .flex_none()
+                        .gap_2()
+                        .px_4()
+                        .bg(rgb(p.risk))
+                        .child(icon("circle-alert", 18., p.bad))
+                        .child(
+                            label(format!("{} {}", action.failed(self.t), self.failure(reason)), 14., p.bad)
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                        .child(
+                            self.tool("x", self.t.close, |s, _, _| s.desk.rejected = None)
+                                .id("close-rejected"),
+                        ),
+                );
+            }
             if let Some(partial) = &self.desk.partial {
-                let message = self.t.partial_space.replace("{channel}", &partial.channel).replacen(
+                let message = self.t.partial_space.replace("{channel}", &partial.missing).replacen(
                     "{}",
                     &partial.name,
                     1,
@@ -976,7 +1026,7 @@ impl Render for Salve {
                         ),
                 );
             }
-            if let Some((id, reason)) = &self.unanswered {
+            if let Some((id, reason, _)) = &self.unanswered {
                 let message = match reason {
                     NotAnswered::Declined => self.t.declined_call,
                     NotAnswered::TimedOut => self.t.unanswered_call,
@@ -1016,23 +1066,13 @@ impl Render for Salve {
             root = root.child(self.workspace(cx));
         }
         if self.desk.copied_until > 0 {
-            root = root.child(
-                center().absolute().left_0().right_0().bottom(px(110.)).child(
-                    row()
-                        .px_4()
-                        .py_2()
-                        .rounded(px(18.))
-                        .gap_2()
-                        .bg(rgb(p.panel))
-                        .shadow_lg()
-                        .child(icon("circle-check", 18., p.ok))
-                        .child(bold(
-                            if self.desk.forwarded { self.t.forwarded } else { self.t.copied },
-                            14.,
-                            p.fg,
-                        )),
-                ),
-            );
+            root = root.child(center().flex_none().bg(rgb(p.panel)).child(
+                row().px_4().py_2().gap_2().child(icon("circle-check", 18., p.ok)).child(bold(
+                    if self.desk.forwarded { self.t.forwarded } else { self.t.copied },
+                    14.,
+                    p.fg,
+                )),
+            ));
         }
         if let Some(dialog) = &self.dialog {
             use gpui_kit::{Animation, AnimationExt as _};

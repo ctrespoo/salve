@@ -5,10 +5,10 @@ use super::devices::Selected;
 use super::{
     Msg, Sharing, Signal,
     keys::{self, MediaKey},
-    membership::{self, Member, Own, Published, now_ms},
+    membership::{self, Announcement, Member, Own, Restart, now_ms},
     ring::{self, Ring},
-    state::{Active, Announced, Link, Reply, Retry, Track, default_volume},
-    transport::{self, Token},
+    state::{Active, Link, Reply, Retry, Track, default_volume},
+    transport::{self, Cache, Token},
 };
 use crate::{
     CallEngineHandle, CallSetup, SecretStore,
@@ -18,7 +18,11 @@ use crate::{
 };
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures_util::{
-    FutureExt, StreamExt, future::LocalBoxFuture, lock::Mutex, select, stream::FuturesUnordered,
+    FutureExt, StreamExt,
+    future::{LocalBoxFuture, join},
+    lock::Mutex,
+    select,
+    stream::FuturesUnordered,
 };
 use matrix_sdk::{
     RoomState,
@@ -33,7 +37,6 @@ use salve_api::{
 };
 use salve_calls::{Connect, ConnectionId, EngineEvent, ParticipantId, TrackSource};
 use std::{
-    cell::Cell,
     collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
     sync::Arc,
@@ -47,6 +50,10 @@ const MAX_LINKS: usize = 8;
 const MAX_DUPLICATES: u32 = 3;
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEY_RETRY_MS: i64 = 3_000;
+const WRITE_RETRY_MS: i64 = 4_000;
+/// Quanto a mídia pode faltar sem que a pessoa apareça caída: quem chega publica a participação antes
+/// de conectar, e uma reconexão tira e devolve quem estava lá.
+const ARRIVAL_MS: i64 = 5_000;
 const MAX_VOLUME: u16 = 200;
 /// Quanto esperar pela chave antes de cada nova tentativa de troca.
 const MISSING_RETRY_MS: [i64; 2] = [5_000, 20_000];
@@ -56,7 +63,8 @@ pub(super) enum Done {
     Looked { generation: u64, result: Result<Box<Lookup>> },
     Prepared { generation: u64, result: Result<(String, Token)> },
     Token { generation: u64, service: String, result: Result<Token> },
-    Heartbeat { generation: u64 },
+    Written { generation: u64, result: Result<()> },
+    Restarted { generation: u64, id: String, sent_ms: i64, outcome: Restart },
     Keys { generation: u64, index: u8, delivered: Vec<(String, i64)> },
 }
 
@@ -72,6 +80,7 @@ struct Actor {
     pending: Option<Pending>,
     secrets: Arc<dyn SecretStore>,
     devices: Selected,
+    cache: Cache,
     /// Volumes escolhidos, mantidos entre chamadas.
     volumes: HashMap<OwnedUserId, u16>,
     jobs: FuturesUnordered<Job>,
@@ -124,6 +133,7 @@ pub(super) async fn run(
         secrets,
         devices,
         events,
+        cache: Cache::default(),
         session: None,
         call: None,
         ringing: None,
@@ -159,6 +169,7 @@ pub(super) async fn run(
                 actor.tick().await;
             }
         }
+        actor.settle();
         actor.publish();
     }
 }
@@ -170,6 +181,16 @@ fn not_in_call() -> Failure {
 impl Actor {
     fn emit(&self, event: Event) {
         let _ = self.events.unbounded_send(event);
+    }
+
+    /// Na primeira vez em que há conexão e participação, abre o que a pessoa pediu.
+    fn settle(&mut self) {
+        let now = now_ms();
+        let Some(call) = &mut self.call else { return };
+        if call.connected_at_ms.is_none() && call.connected(now) {
+            call.connected_at_ms = Some(now);
+            open_captures(call, &self.engine);
+        }
     }
 
     /// Publica o retrato da chamada quando ele muda.
@@ -220,6 +241,16 @@ impl Actor {
             Msg::Command(command, reply) => self.command(command, reply).await,
             Msg::Attach(session) => {
                 let rooms = session.client.joined_rooms();
+                // Já deixa à mão o que a primeira entrada perguntaria ao provedor.
+                let (client, cache) = (session.client.clone(), Rc::clone(&self.cache));
+                self.jobs.push(Box::pin(async move {
+                    if transport::discover(&client, &cache).await.is_ok()
+                        && let Err(failure) = transport::openid(&client, &cache).await
+                    {
+                        log::debug!("token antecipado: {failure}");
+                    }
+                    None
+                }));
                 self.session = Some(session);
                 for room in rooms.into_iter().filter(|room| room.has_active_room_call()) {
                     self.sweep(&room).await;
@@ -235,6 +266,7 @@ impl Actor {
                 self.departures.clear();
                 self.jobs.clear();
                 self.entered.clear();
+                self.cache = Cache::default();
                 self.session = None;
                 let _ = done.send(());
             }
@@ -304,7 +336,7 @@ impl Actor {
                 call.camera_wanted = on;
                 call.video |= on;
                 call.problem = None;
-                if !on || call.connected() {
+                if !on || call.live() {
                     engine.set_camera(on);
                 }
             }),
@@ -417,7 +449,7 @@ impl Actor {
         {
             set_microphone(call, &self.engine, microphone);
             call.camera_wanted = camera;
-            if call.connected() {
+            if call.live() {
                 self.engine.set_camera(camera);
             }
             self.cancel_pending();
@@ -477,6 +509,7 @@ impl Actor {
     fn start(&mut self, pending: &Pending, found: Lookup) -> Result<()> {
         let &Pending { generation, ring, microphone, camera, .. } = pending;
         let Lookup { session, room, user, device, encrypted, direct, me } = found;
+        let own = Own::new(session.client.clone(), room.clone(), camera)?;
         self.hang_up();
         self.entered.insert(room.room_id().to_owned());
         if self.ringing.as_ref().is_some_and(|ring| ring.room.room_id() == room.room_id()) {
@@ -500,10 +533,10 @@ impl Actor {
             ringing_until: ring.then(|| now_ms() + ring::LIFETIME_MS),
             notification: Rc::default(),
             join_reply: None,
-            cancelled: Rc::default(),
-            announced: Announced::default(),
-            heartbeat_busy: false,
-            restart_at: 0,
+            announced: Announcement::new(own),
+            writing: false,
+            write_at: 0,
+            write_failure: None,
             joined_ts: None,
             started_ms: now_ms(),
             lost_since: None,
@@ -514,6 +547,7 @@ impl Actor {
             sfus: HashMap::new(),
             duplicates: 0,
             present: HashSet::new(),
+            arriving: HashMap::new(),
             deaf_peers: HashSet::new(),
             connected_at_ms: None,
             members: Vec::new(),
@@ -539,15 +573,13 @@ impl Actor {
             problem: None,
             published: None,
         };
-        let prepare = prepare(
-            session.client.clone(),
-            room,
-            camera,
-            Rc::clone(&call.announced),
-            Rc::clone(&call.cancelled),
-            Rc::clone(&self.writes),
-        );
-        self.jobs.push(Box::pin(async move { Some(Done::Prepared { generation, result: prepare.await }) }));
+        let prepare = prepare(session.client.clone(), Rc::clone(&self.cache), room);
+        let announced = Rc::clone(&call.announced);
+        self.jobs.push(Box::pin(async move {
+            // A saída adiada não depende do token: já vai sendo marcada.
+            let (result, ()) = join(prepare, membership::arm(&announced)).await;
+            Some(Done::Prepared { generation, result })
+        }));
         self.call = Some(call);
         Ok(())
     }
@@ -555,7 +587,7 @@ impl Actor {
     /// Encerra a chamada na hora. O futuro devolvido envia a saída ao provedor.
     fn leave(&mut self) -> Option<impl Future<Output = ()> + 'static> {
         let mut call = self.call.take()?;
-        call.cancelled.set(true);
+        call.announced.borrow_mut().left = true;
         if let Some(reply) = call.join_reply.take() {
             let _ = reply.send(Ok(Outcome::Done));
         }
@@ -565,10 +597,7 @@ impl Actor {
         let announced = call.announced;
         Some(async move {
             let _order = writes.lock().await;
-            let published = announced.borrow_mut().take();
-            if let Some((own, published)) = published {
-                own.remove(published.delay_id).await;
-            }
+            membership::withdraw(&announced).await;
         })
     }
 
@@ -588,7 +617,8 @@ impl Actor {
             Done::Looked { generation, .. }
             | Done::Prepared { generation, .. }
             | Done::Token { generation, .. }
-            | Done::Heartbeat { generation }
+            | Done::Written { generation, .. }
+            | Done::Restarted { generation, .. }
             | Done::Keys { generation, .. } => *generation,
         };
         let Some(call) = self.call.as_mut().filter(|call| call.generation == generation) else { return };
@@ -597,22 +627,16 @@ impl Actor {
             Done::Looked { .. } => {}
             Done::Prepared { result: Ok((service, token)), .. } => {
                 call.focus = Some(service.clone());
-                call.restart_at = now_ms() + membership::RESTART_EVERY_MS;
+                call.announced.borrow_mut().own.focus = service.clone();
+                call.started_ms = now_ms();
                 call.links.insert(service.clone(), (Link::Connecting, Retry::default()));
                 call.sfus.insert(service.clone(), transport::sfu_key(&token.url));
-                if let Some(reply) = call.join_reply.take() {
-                    let _ = reply.send(Ok(Outcome::Done));
-                }
+                // O SFU e a participação não dependem um do outro.
                 connect(&self.engine, service, token, true, call.encrypted);
+                self.write(None);
                 self.reconcile().await;
-                self.send_ring().await;
             }
-            Done::Prepared { result: Err(failure), .. } => {
-                if let Some(reply) = call.join_reply.take() {
-                    let _ = reply.send(Err(failure.clone()));
-                }
-                self.fail(failure);
-            }
+            Done::Prepared { result: Err(failure), .. } => self.fail(failure),
             Done::Token { service, result, .. } => {
                 let publish = call.focus.as_ref() == Some(&service);
                 let encrypted = call.encrypted;
@@ -656,7 +680,21 @@ impl Actor {
                     }
                 }
             }
-            Done::Heartbeat { .. } => call.heartbeat_busy = false,
+            Done::Written { result, .. } => self.written(result),
+            Done::Restarted { id, sent_ms, outcome, .. } => {
+                let gone = {
+                    let mut announced = call.announced.borrow_mut();
+                    let Some(lease) = announced.lease.as_mut().filter(|lease| lease.id == id) else { return };
+                    lease.answered(sent_ms, outcome == Restart::Accepted);
+                    if outcome == Restart::Gone {
+                        announced.lease = None;
+                    }
+                    outcome == Restart::Gone
+                };
+                if gone {
+                    self.reassert();
+                }
+            }
             Done::Keys { index, delivered, .. } => {
                 call.sending_keys = false;
                 for (identity, joined_ts) in delivered {
@@ -700,8 +738,6 @@ impl Actor {
         call.people.extend(new_people);
         let own = joined.iter().position(|member| member.identity() == call.identity);
         let own = own.map(|index| joined.remove(index));
-        // `joined_ts` só é esquecido quando o reanúncio começa: com outra escrita em curso, a
-        // próxima passagem tenta de novo.
         let vanished = own.is_none() && call.joined_ts.is_some();
         if let Some(own) = own {
             call.joined_ts = Some(own.joined_ts);
@@ -713,6 +749,11 @@ impl Actor {
         let left = before.difference(&after).next().is_some();
         let arrived: Vec<String> = after.difference(&before).map(|(identity, _)| identity.clone()).collect();
         call.members = joined;
+        // Antes de o SFU deste aparelho conectar, quem está na sala já estava.
+        if call.linked() {
+            let until = now_ms() + ARRIVAL_MS;
+            call.arriving.extend(arrived.iter().map(|identity| (identity.clone(), until)));
+        }
         let me = session.client.user_id().map(ToOwned::to_owned);
         for member in &call.members {
             let identity = member.identity();
@@ -744,11 +785,8 @@ impl Actor {
         if left || (!arrived.is_empty() && stale_key) {
             self.rotate();
         }
-        if vanished
-            && self.reassert()
-            && let Some(call) = self.call.as_mut()
-        {
-            call.joined_ts = None;
+        if vanished {
+            self.reassert();
         }
         let Some(call) = self.call.as_ref() else { return };
         // Numa conversa privada, a chamada acaba quando o outro sai.
@@ -865,48 +903,103 @@ impl Actor {
                 && at <= now
             {
                 *link = Link::Fetching;
-                let client = session.client.clone();
+                let (client, cache) = (session.client.clone(), Rc::clone(&self.cache));
                 let room = call.room.room_id().to_owned();
                 let generation = call.generation;
                 self.jobs.push(Box::pin(async move {
-                    let result = transport::token(&client, &service, &room).await;
+                    let result = transport::token(&client, &cache, &service, &room).await;
                     Some(Done::Token { generation, service, result })
                 }));
             }
         }
     }
 
-    /// Roda uma escrita da participação, uma de cada vez.
-    /// `false` se já há uma escrita em curso.
-    fn heartbeat<F>(&mut self, write: impl FnOnce(Own, Published) -> F + 'static) -> bool
-    where
-        F: Future<Output = Option<Published>> + 'static,
-    {
-        let Some(call) = self.call.as_mut().filter(|call| !call.heartbeat_busy) else { return false };
-        call.heartbeat_busy = true;
-        let (announced, cancelled) = (Rc::clone(&call.announced), Rc::clone(&call.cancelled));
-        let (writes, generation) = (Rc::clone(&self.writes), call.generation);
+    /// Escreve a participação, uma escrita de cada vez. `false` se já há uma em curso.
+    fn write(&mut self, joined_ts: Option<i64>) -> bool {
+        let Some(call) = self.call.as_mut().filter(|call| call.focus.is_some() && !call.writing) else {
+            return false;
+        };
+        call.writing = true;
+        let (announced, generation) = (Rc::clone(&call.announced), call.generation);
+        let writes = Rc::clone(&self.writes);
         self.jobs.push(Box::pin(async move {
             let _order = writes.lock().await;
-            let current = announced.borrow().clone();
-            if let Some((own, published)) = current
-                && !cancelled.get()
-                && let Some(updated) = write(own.clone(), published).await
-            {
-                *announced.borrow_mut() = Some((own, updated));
-            }
-            Some(Done::Heartbeat { generation })
+            let result = membership::write(&announced, joined_ts).await;
+            Some(Done::Written { generation, result })
         }));
         true
     }
 
-    /// A participação sumiu do estado (a saída adiada disparou, por exemplo): anuncia de novo.
-    fn reassert(&mut self) -> bool {
-        self.heartbeat(|own, published| async move {
-            // A saída antiga, se ainda existir, tiraria a participação nova.
-            own.cancel(published.delay_id).await;
-            own.publish(None, None).await.inspect_err(|failure| log::warn!("participação: {failure}")).ok()
-        })
+    fn written(&mut self, result: Result<()>) {
+        let Some(call) = self.call.as_mut() else { return };
+        call.writing = false;
+        match result {
+            Ok(()) => {
+                // A saída adiada disparou no caminho: a próxima passagem publica de novo.
+                if call.announced.borrow().published.is_none() {
+                    return;
+                }
+                if call.problem.as_ref().is_some_and(|problem| Some(problem) == call.write_failure.as_ref()) {
+                    call.problem = None;
+                }
+                call.write_failure = None;
+                if let Some(reply) = call.join_reply.take() {
+                    let _ = reply.send(Ok(Outcome::Done));
+                }
+                self.send_ring();
+            }
+            // Sem a primeira publicação não há chamada.
+            Err(failure) if call.join_reply.is_some() => self.fail(failure),
+            Err(failure) => {
+                log::warn!("participação não publicada: {failure}");
+                call.write_at = now_ms() + WRITE_RETRY_MS;
+                // Enquanto a anterior vale, uma renovação que falha não é problema de quem usa.
+                if call.announced.borrow().published.is_none() {
+                    call.write_failure = Some(failure.clone());
+                    call.problem = Some(failure);
+                }
+            }
+        }
+    }
+
+    /// A participação deixou de valer no servidor (a saída adiada disparou, por exemplo): anuncia de
+    /// novo, com outra entrada.
+    fn reassert(&mut self) {
+        let Some(call) = self.call.as_mut() else { return };
+        let (own, lease) = {
+            let mut announced = call.announced.borrow_mut();
+            announced.published = None;
+            (announced.own.clone(), announced.lease.take())
+        };
+        call.joined_ts = None;
+        call.write_at = 0;
+        // A saída antiga, se ainda existir, tiraria a participação nova.
+        if let Some(lease) = lease {
+            self.jobs.push(Box::pin(async move {
+                own.cancel(lease.id).await;
+                None
+            }));
+        }
+        self.write(None);
+    }
+
+    /// Empurra a saída adiada. Os reinícios não esperam uns pelos outros nem pelas escritas.
+    fn restart_leave(&mut self, now: i64) {
+        let Some(call) = &self.call else { return };
+        let (own, id) = {
+            let mut announced = call.announced.borrow_mut();
+            let Some(lease) = announced.lease.as_mut() else { return };
+            if !lease.restart_due(now) {
+                return;
+            }
+            let id = lease.id.clone();
+            (announced.own.clone(), id)
+        };
+        let generation = call.generation;
+        self.jobs.push(Box::pin(async move {
+            let outcome = own.restart_delay(id.clone()).await;
+            Some(Done::Restarted { generation, id, sent_ms: now, outcome })
+        }));
     }
 
     async fn tick(&mut self) {
@@ -915,11 +1008,13 @@ impl Actor {
             return;
         }
         let now = now_ms();
+        self.restart_leave(now);
         let Some(call) = self.call.as_mut() else { return };
         if call.gave_up(now) {
-            let failure = call.link_failure.take().unwrap_or_else(|| {
-                Failure::new(FailureKind::ConnectionLost, "não foi possível conectar à chamada")
-            });
+            let failure =
+                call.link_failure.take().or_else(|| call.write_failure.take()).unwrap_or_else(|| {
+                    Failure::new(FailureKind::ConnectionLost, "não foi possível conectar à chamada")
+                });
             return self.fail(failure);
         }
         self.retry_keys(now);
@@ -937,33 +1032,12 @@ impl Actor {
                 return self.not_answered(NotAnswered::TimedOut);
             }
         }
-        let renew = call.announced.borrow().as_ref().is_some_and(|(_, published)| published.renew_at <= now);
-        if renew {
+        // Falta publicar, ou a validade está para vencer.
+        let due =
+            call.announced.borrow().published.as_ref().is_none_or(|published| published.renew_at <= now);
+        if due && call.write_at <= now {
             let joined_ts = call.joined_ts;
-            self.heartbeat(move |own, published| async move {
-                match own.publish(joined_ts, published.delay_id.clone()).await {
-                    Ok(renewed) => Some(renewed),
-                    // Sem renovar, a saída adiada ainda precisa ser empurrada.
-                    Err(failure) => {
-                        log::warn!("participação não renovada: {failure}");
-                        if let Some(id) = published.delay_id.clone() {
-                            own.restart_delay(id).await;
-                        }
-                        let renew_at = now_ms() + membership::RESTART_EVERY_MS;
-                        Some(Published { renew_at, ..published })
-                    }
-                }
-            });
-        } else if call.restart_at <= now && !call.heartbeat_busy {
-            call.restart_at = now + membership::RESTART_EVERY_MS;
-            let joined_ts = call.joined_ts;
-            self.heartbeat(move |own, published| async move {
-                let delay_id = published.delay_id?;
-                if own.restart_delay(delay_id).await {
-                    return None;
-                }
-                own.publish(joined_ts, None).await.ok()
-            });
+            self.write(joined_ts);
         }
         // Participações vencem sem evento algum.
         self.reconcile().await;
@@ -979,24 +1053,19 @@ impl Actor {
         match event {
             EngineEvent::Connected(connection) => {
                 let service = &*connection.0;
-                // Quem está lá chega em seguida.
-                call.present.retain(|(connection, _)| connection != service);
                 if let Some((link, retry)) = call.links.get_mut(service) {
                     *link = Link::Connected;
                     *retry = Retry::default();
                 }
                 if call.focus.as_deref() == Some(service) {
-                    call.connected_at_ms.get_or_insert_with(now_ms);
-                    call.lost_since = None;
                     call.link_failure = None;
-                    if call.problem.as_ref().is_some_and(|p| p.kind == FailureKind::ConnectionLost) {
+                    let lost = [FailureKind::ConnectionLost, FailureKind::ServerUnavailable];
+                    if call.problem.as_ref().is_some_and(|problem| lost.contains(&problem.kind)) {
                         call.problem = None;
                     }
-                    if call.microphone_wanted {
-                        self.engine.set_microphone(true);
-                    }
-                    if call.camera_wanted {
-                        self.engine.set_camera(true);
+                    // O motor para as capturas quando a conexão cai.
+                    if call.connected_at_ms.is_some() {
+                        open_captures(call, &self.engine);
                     }
                 }
             }
@@ -1034,10 +1103,10 @@ impl Actor {
                             && matches!(link, Link::Connecting | Link::Connected | Link::Reconnecting)
                     });
                     if alone || call.duplicates >= MAX_DUPLICATES {
-                        return self.fail(Failure::new(
-                            FailureKind::ConnectionLost,
-                            "este aparelho entrou na chamada em outra janela",
-                        ));
+                        // A participação agora é da outra janela: apagá-la a derrubaria.
+                        call.announced.borrow_mut().sent = false;
+                        return self
+                            .fail(Failure::new(FailureKind::OpenedElsewhere, "identidade repetida no SFU"));
                     }
                 }
                 if publishing {
@@ -1139,18 +1208,21 @@ impl Actor {
                 }
             }
             EngineEvent::ParticipantLeft { connection, participant } => {
+                // Depois de reconectar, o SDK tira e devolve quem continua lá.
+                call.arriving.insert(participant.0.to_string(), now_ms() + ARRIVAL_MS);
                 forget_present(call, |other, who| other == &*connection.0 && who == &*participant.0);
             }
             EngineEvent::SharePicker(_) | EngineEvent::Devices(_) => {}
         }
     }
 
-    async fn send_ring(&mut self) {
+    fn send_ring(&mut self) {
         let Some(call) = self.call.as_mut() else { return };
         if !std::mem::take(&mut call.ring) || !call.members.is_empty() {
             return;
         }
-        let membership = call.announced.borrow().as_ref().map(|(_, published)| published.event_id.clone());
+        let membership =
+            call.announced.borrow().published.as_ref().map(|published| published.event_id.clone());
         let Some(membership) = membership else { return };
         let (room, video) = (call.room.clone(), call.video);
         call.ringing_until = Some(now_ms() + ring::LIFETIME_MS);
@@ -1244,9 +1316,12 @@ impl Actor {
 
     /// Desiste da chamada: sai dela e avisa o motivo.
     fn fail(&mut self, failure: Failure) {
-        let Some(room) = self.call.as_ref().map(|call| RoomId::new(call.room.room_id().as_str())) else {
-            return;
-        };
+        let Some(call) = &mut self.call else { return };
+        let room = RoomId::new(call.room.room_id().as_str());
+        // Uma entrada que ainda não terminou falha junto.
+        if let Some(reply) = call.join_reply.take() {
+            let _ = reply.send(Err(failure.clone()));
+        }
         log::warn!("chamada encerrada: {failure}");
         self.hang_up();
         self.emit(Event::CallFailed { room, failure });
@@ -1267,16 +1342,11 @@ impl Actor {
                 due = true;
             }
         }
-        if due {
-            let written = self.heartbeat(move |own, published| async move {
-                own.publish(Some(now), published.delay_id)
-                    .await
-                    .inspect_err(|failure| log::warn!("participação não renovada: {failure}"))
-                    .ok()
-            });
-            if written && let Some(call) = self.call.as_mut() {
-                call.joined_ts = Some(now);
-            }
+        if due
+            && self.write(Some(now))
+            && let Some(call) = self.call.as_mut()
+        {
+            call.joined_ts = Some(now);
         }
     }
 
@@ -1297,7 +1367,7 @@ impl Actor {
             return;
         }
         self.entered.insert(id.to_owned());
-        let own = match Own::new(client, room.clone(), String::new(), false) {
+        let own = match Own::new(client, room.clone(), false) {
             Ok(own) => own,
             Err(failure) => return log::warn!("sobra de chamada não removida: {failure}"),
         };
@@ -1342,6 +1412,15 @@ fn alias(call: &mut Active, engine: &CallEngineHandle, service: &str) {
     engine.disconnect(&ConnectionId(service.into()));
 }
 
+fn open_captures(call: &Active, engine: &CallEngineHandle) {
+    if call.microphone_wanted {
+        engine.set_microphone(true);
+    }
+    if call.camera_wanted {
+        engine.set_camera(true);
+    }
+}
+
 /// Ligar o microfone volta a ouvir; desligá-lo vale mesmo depois de voltar a ouvir.
 fn set_microphone(call: &mut Active, engine: &CallEngineHandle, on: bool) {
     if on && call.deafened {
@@ -1351,7 +1430,7 @@ fn set_microphone(call: &mut Active, engine: &CallEngineHandle, on: bool) {
     call.muted_by_deafen = false;
     call.microphone_wanted = on;
     // Antes de conectar só fica o desejo: o aparelho não é aberto sem onde publicar.
-    if !on || call.connected() {
+    if !on || call.live() {
         engine.set_microphone(on);
     }
 }
@@ -1403,20 +1482,17 @@ async fn lookup(session: Rc<Session>, room: RoomId) -> Result<Lookup> {
     Ok(Lookup { session, room, user, device, encrypted, direct, me })
 }
 
-/// Escolhe o SFU, obtém o token e anuncia a participação, nessa ordem: uma falha no serviço de
+/// Escolhe o SFU e obtém o token. Só então a participação é anunciada: uma falha no serviço de
 /// chamadas não deixa uma participação fantasma na sala.
 async fn prepare(
     client: matrix_sdk::Client,
+    cache: Cache,
     room: matrix_sdk::Room,
-    video: bool,
-    announced: Announced,
-    cancelled: Rc<Cell<bool>>,
-    writes: Rc<Mutex<()>>,
 ) -> Result<(String, Token)> {
     let members = membership::read(&room).await?;
     let service = match membership::forced_focus(&members) {
         Some(service) => service.to_owned(),
-        None => match transport::discover(&client).await {
+        None => match transport::discover(&client, &cache).await {
             Ok(service) => service,
             // O provedor desta conta não tem serviço: usa o de quem já está na chamada.
             Err(failure) => members
@@ -1426,13 +1502,6 @@ async fn prepare(
                 .ok_or(failure)?,
         },
     };
-    let token = transport::token(&client, &service, room.room_id()).await?;
-    let own = Own::new(client, room, service.clone(), video)?;
-    let _order = writes.lock().await;
-    if cancelled.get() {
-        return Err(Failure::new(FailureKind::Cancelled, "chamada encerrada"));
-    }
-    let published = own.publish(None, None).await?;
-    *announced.borrow_mut() = Some((own, published));
+    let token = transport::token(&client, &cache, &service, room.room_id()).await?;
     Ok((service, token))
 }

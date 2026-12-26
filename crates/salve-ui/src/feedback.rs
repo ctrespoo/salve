@@ -17,6 +17,7 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         FindPeople { .. } => t.searching_now,
         ToggleReaction { .. } => t.sending_reaction,
         DeleteMessage { .. } => t.deleting_now,
+        EditMessage { .. } => t.editing_now,
         SetPinned { .. } => t.pinning_now,
         Forward { .. } => t.forwarding_now,
         EnableEncryption(_) => t.securing_now,
@@ -75,7 +76,6 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         | SendText { .. }
         | SendFile { .. }
         | SendVoice { .. }
-        | EditMessage { .. }
         | LoadMedia(_)
         | JoinCall { .. }
         | RefreshShareSources
@@ -114,6 +114,7 @@ impl Salve {
                 | Command::SetShareVolume { .. }
         );
         if track
+            && !matches!(cmd, Command::EditMessage { .. })
             && self
                 .requests
                 .jobs
@@ -156,8 +157,8 @@ impl Salve {
     pub(super) fn slow(&self, matches: impl Fn(&Command) -> bool) -> bool {
         self.requests.jobs.borrow().iter().any(|j| j.visible && matches(&j.cmd))
     }
-    pub(super) fn footer_progress(&self) -> Option<&'static str> {
-        if !matches!(
+    pub(super) fn has_form_footer(&self) -> bool {
+        matches!(
             self.dialog,
             Some(
                 Dialog::Group
@@ -167,8 +168,12 @@ impl Salve {
                     | Dialog::Invite(_)
                     | Dialog::Rename(_)
                     | Dialog::Report(..)
+                    | Dialog::Confirm { .. }
             )
-        ) {
+        )
+    }
+    pub(super) fn footer_progress(&self) -> Option<&'static str> {
+        if !self.has_form_footer() {
             return None;
         }
         self.requests
@@ -189,7 +194,13 @@ impl Salve {
         self.form.search_after = None;
         self.requests.pending.get_mut().retain(|_, op| !matches!(op, Pending::People));
         if let Command::CreateCommunity { name, .. } = &cmd {
-            self.form.creating = Some((name.clone(), self.communities.clone()));
+            self.form.creating = Some(name.clone());
+        }
+        if matches!(
+            cmd,
+            Command::CreateCommunity { .. } | Command::CreateChannel { .. } | Command::CreateCategory { .. }
+        ) {
+            self.form.previous_rooms = Some(self.rooms.clone());
         }
         let before = self.requests.seq.get();
         self.send(cmd);
@@ -238,7 +249,17 @@ impl Salve {
         let jobs = self.requests.jobs.borrow();
         let job = jobs.iter().rev().find(|j| {
             j.visible
+                && !matches!(&j.cmd, Command::ToggleReaction { room, message, key }
+                    if self.timeline.as_ref().is_some_and(|t| t.room == *room && t.items.iter().any(|item|
+                        matches!(item, TimelineItem::Message(m) if m.id == *message && m.reactions.iter().any(|r| r.key == *key && r.pending)))))
                 && (!matches!(j.cmd, Command::LeaveCall) || self.desk.leaving.is_some())
+                && !matches!(
+                    j.cmd,
+                    Command::FindPeople { .. }
+                        | Command::RetrySend { .. }
+                        | Command::EditMessage { .. }
+                        | Command::DeleteMessage { .. }
+                )
                 && (j.transferring || activity(&j.cmd, self.t).is_some())
                 && (!self.saving() || self.form.pending.contains(&j.id))
         });
@@ -246,9 +267,6 @@ impl Salve {
             return None;
         }
         let (ic, text, tone) = if let Some(j) = job {
-            if matches!(j.cmd, Command::FindPeople { .. } | Command::RetrySend { .. }) {
-                return None;
-            }
             (
                 "clock",
                 if j.transferring {
@@ -269,25 +287,13 @@ impl Salve {
         };
         Some(
             center()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom(px(if self.dialog.is_some() { 22. } else { 108. }))
-                .child(
-                    row().on_children_prepainted(self.video.cover()).child(
-                        row()
-                            .gap_2()
-                            .py_2()
-                            .px_4()
-                            .rounded(px(18.))
-                            .shadow_lg()
-                            .bg(rgb(self.p.panel))
-                            .border_1()
-                            .border_color(rgb(self.p.line))
-                            .child(icon(ic, 18., tone))
-                            .child(bold(text, 14., self.p.fg)),
-                    ),
-                ),
+                .flex_none()
+                .gap_2()
+                .py_1()
+                .px_3()
+                .bg(rgb(self.p.panel))
+                .child(icon(ic, 16., tone))
+                .child(bold(text, 13., self.p.fg).min_w_0()),
         )
     }
 }

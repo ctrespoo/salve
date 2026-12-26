@@ -560,30 +560,35 @@ impl Salve {
                 row()
                     .gap_2()
                     .px_2()
-                    .child(fill().child(self.hint(self.t.selected_count.replace("{}", &n.to_string()))).when(
-                        n > 0,
-                        |d| {
-                            d.child(
-                                bold(
-                                    self.form
-                                        .destinations
-                                        .iter()
-                                        .take(3)
-                                        .map(|id| {
-                                            self.room(id).map_or_else(
-                                                || self.name(id).to_owned(),
-                                                |r| self.destination_name(r),
-                                            )
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join(", "),
-                                    13.,
-                                    p.fg,
+                    .child(
+                        fill()
+                            .child(self.hint(if n == 1 {
+                                self.t.single_selected.to_owned()
+                            } else {
+                                self.t.selected_count.replace("{}", &n.to_string())
+                            }))
+                            .when(n > 0, |d| {
+                                d.child(
+                                    bold(
+                                        self.form
+                                            .destinations
+                                            .iter()
+                                            .take(3)
+                                            .map(|id| {
+                                                self.room(id).map_or_else(
+                                                    || self.name(id).to_owned(),
+                                                    |r| self.destination_name(r),
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(", "),
+                                        13.,
+                                        p.fg,
+                                    )
+                                    .truncate(),
                                 )
-                                .truncate(),
-                            )
-                        },
-                    ))
+                            }),
+                    )
                     .when(n > 0, |d| {
                         d.child(self.primary("send-horizontal", self.t.forward, move |s, w, cx| {
                             if let Some(from) = s.chat.clone()
@@ -603,7 +608,8 @@ impl Salve {
                                     return;
                                 };
                                 let to = s.form.destinations.clone();
-                                s.submit_form(Command::Forward { from, message: id, to }, w, cx)
+                                s.close(w, cx);
+                                s.send(Command::Forward { from, message: id, to })
                             }
                         }))
                     }),

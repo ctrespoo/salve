@@ -17,9 +17,7 @@ impl Salve {
     }
     pub(super) fn page(&mut self, page: Page, w: &mut Window, cx: &mut Cx) {
         self.desk.arriving = None;
-        if let Some(partial) = &mut self.desk.partial {
-            partial.before = None;
-        }
+
         if !self.saving() {
             self.requests.clear_dialog();
         }
@@ -54,7 +52,9 @@ impl Salve {
     pub(super) fn choose_space(&mut self, id: RoomId, w: &mut Window, cx: &mut Cx) {
         let Some(group) = self.space(&id) else { return };
         if matches!(group.membership, Membership::Invited { .. }) {
-            self.show(Dialog::Room(id), w, cx);
+            if !self.pending(|cmd| matches!(cmd,Command::Join(r) if r==&id)) {
+                self.show(Dialog::Room(id), w, cx);
+            }
             return;
         }
         let first = group
@@ -342,6 +342,12 @@ impl Salve {
                 d.child(div().absolute().left_0().h(px(26.)).w(px(4.)).rounded_full().bg(rgb(SUN)))
             })
         };
+        let unread = self
+            .rooms
+            .iter()
+            .filter(|r| self.list_chat(r) && r.notify != NotifyMode::Muted)
+            .map(|r| r.unread.max(r.mentions).max(u32::from(r.marked_unread)))
+            .fold(0u32, u32::saturating_add);
         let mut items = fill()
             .w_full()
             .id("spaces")
@@ -360,7 +366,13 @@ impl Salve {
                     .size(px(46.))
                     .rounded(px(16.))
                     .bg(rgb(if home { SUN } else { p.panel }))
-                    .text_color(rgb(if home { INK } else { p.sub })),
+                    .text_color(rgb(if home { INK } else { p.sub }))
+                    .relative()
+                    .when(!home && unread > 0, |d| {
+                        d.child(
+                            pill(unread.to_string(), WHITE, RED).absolute().bottom(px(-4.)).right(px(-5.)),
+                        )
+                    }),
                 ),
             )
             .child(line(p.line).w(px(32.)));
@@ -471,13 +483,44 @@ impl Salve {
             self.avatar_fallback(c.id.as_str(), self.name(&c.id), id, size, true)
         }
     }
+    fn voice_icons(&self, d: Button, v: &Participant, connected: bool) -> Button {
+        let p = self.p;
+        if !v.connected {
+            return if connected {
+                d.opacity(0.6).child(icon("wifi-off", 16., p.bad))
+            } else {
+                d.child(icon("clock", 15., p.sub))
+            };
+        }
+        d.when(v.speaking && v.microphone, |d| d.child(icon("audio-lines", 16., p.ok)))
+            .when(!v.microphone, |d| d.child(icon("mic-off", 16., p.sub)))
+            .when(v.deafened, |d| d.child(icon("volume-x", 16., p.sub)))
+    }
+    pub(super) fn list_chat(&self, r: &Room) -> bool {
+        matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Group)
+            && !matches!(&self.desk.arriving, Some((id,Some(_))) if id == &r.id)
+            && self.form.previous_rooms.as_ref().is_none_or(|old| old.iter().any(|prev| prev.id == r.id))
+            && (!self
+                .communities
+                .iter()
+                .any(|space| space.categories.iter().any(|cat| cat.channels.iter().any(|c| c.id == r.id)))
+                || matches!(r.membership, Membership::Invited { .. }))
+    }
     fn chat_row(&self, room: &Room) -> Button {
         let t = self.t;
         let p = self.p;
         let id = room.id.clone();
         let selected = self.chat.as_ref() == Some(&id);
         let preview = room.latest.as_ref();
-        let mut txt = preview.map(|v| self.preview_text(&v.content)).unwrap_or_default();
+        let mut txt = preview
+            .map(|v| {
+                if v.mine && matches!(v.content, PreviewContent::Call(CallOutcome::Missed)) {
+                    t.unanswered_call.into()
+                } else {
+                    self.preview_text(&v.content)
+                }
+            })
+            .unwrap_or_else(|| t.no_messages.into());
         if matches!(room.membership, Membership::Invited { .. }) {
             txt = t.invited.into()
         } else if !matches!(room.kind, RoomKind::Direct { .. })
@@ -489,7 +532,7 @@ impl Salve {
         let mut preview_row = row().gap_1();
         if !invited && let Some(v) = preview {
             let tone = if room.unread > 0 || room.marked_unread { p.fg } else { p.sub };
-            if v.mine {
+            if v.mine && !matches!(v.content, PreviewContent::Call(_)) {
                 // Preview não carrega recibos. Só confirme leitura quando a linha do tempo corresponde.
                 let delivery = self
                     .receipts
@@ -497,6 +540,7 @@ impl Salve {
                     .filter(|(stamp, _)| *stamp == v.timestamp_ms)
                     .map(|(_, delivery)| delivery);
                 let (ic, color) = match delivery {
+                    _ if v.pending && !matches!(delivery, Some(Delivery::Failed(_))) => ("clock", tone),
                     Some(Delivery::Read { .. }) => ("check-check", p.accent),
                     Some(Delivery::Queued | Delivery::Sending { .. }) => ("clock", tone),
                     Some(Delivery::Failed(_))
@@ -519,11 +563,16 @@ impl Salve {
                 PreviewContent::Image => Some("image"),
                 PreviewContent::Video => Some("video"),
                 PreviewContent::File(_) => Some("file-text"),
-                PreviewContent::Call => Some("phone"),
+                PreviewContent::Call(CallOutcome::Started) => Some("phone"),
+                PreviewContent::Call(_) => Some("phone-off"),
                 _ => None,
             };
             if let Some(ic) = ic {
-                preview_row = preview_row.child(icon(ic, 15., tone));
+                preview_row = preview_row.child(icon(
+                    ic,
+                    15.,
+                    if matches!(v.content, PreviewContent::Call(CallOutcome::Missed)) { p.bad } else { tone },
+                ));
             }
         }
         if let Some(draft) = self.drafts.get(&room.id) {
@@ -534,11 +583,9 @@ impl Salve {
         let posting = pending
             .iter()
             .filter(|(id, _)| !self.requests.echoed.contains(id))
-            .filter(|(_, op)| match op {
-                Pending::Post(target, _) | Pending::Voice(target, ..) => target == &room.id,
-                _ => false,
-            })
+            .filter(|(_, op)| op.outgoing(&room.id))
             .max_by_key(|(id, _)| id.0);
+        let posting_now = posting.is_some();
         if let Some((_, op)) = posting {
             txt = match op {
                 Pending::Post(_, draft) => draft
@@ -616,8 +663,9 @@ impl Salve {
                         .gap_2()
                         .child(self.title(self.name(&room.id).to_string(), 16.).flex_1().truncate())
                         .when_some(
-                            preview
-                                .map(|v| v.timestamp_ms)
+                            posting_now
+                                .then(|| self.platform.now_ms())
+                                .or_else(|| preview.map(|v| v.timestamp_ms))
                                 .or_else(|| (room.active_ms > 0).then_some(room.active_ms)),
                             |d, at| {
                                 d.child(label(
@@ -704,9 +752,7 @@ impl Salve {
             .enumerate()
             .filter(|(_, r)| {
                 self.community.is_none()
-                    && (!self.communities.iter().any(|space| {
-                        space.categories.iter().any(|cat| cat.channels.iter().any(|c| c.id == r.id))
-                    }) || matches!(r.membership, Membership::Invited { .. }))
+                    && self.list_chat(r)
                     && (self.filter != Filter::Unread || r.mentions>0 || r.unread > 0 || r.marked_unread)
                     && (self.filter != Filter::Groups || r.kind == RoomKind::Group)
                     && (query.is_empty() || picker::fold(self.name(&r.id)).contains(&query) || matches!(&r.kind,RoomKind::Direct{with,..} if with.id.as_str().to_lowercase().contains(&query)))
@@ -947,6 +993,7 @@ impl Salve {
                                 .when(ready && matches!(c.share, ShareState::On { .. }), |d| {
                                     d.child(live(t.live))
                                 })
+                                .when(me.deafened, |d| d.child(icon("volume-x", 16., p.sub)))
                                 .when(!ready || !me.microphone, |d| d.child(icon("mic-off", 16., p.bad)))
                                 .when(ready && me.speaking, |d| d.child(icon("audio-lines", 16., p.ok))),
                         );
@@ -976,9 +1023,8 @@ impl Salve {
                                 .gap_2()
                                 .child(self.face(&v.person, 28.))
                                 .child(label(name, 14., p.fg).flex_1().truncate())
-                                .when(!v.connected, |d| d.opacity(0.6).child(icon("wifi-off", 16., p.bad)))
                                 .when(v.connected && v.share.is_some(), |d| d.child(live(t.live)))
-                                .when(v.deafened, |d| d.child(icon("volume-x", 16., p.sub))),
+                                .map(|d| self.voice_icons(d, v, call::transport_ready(c))),
                             );
                         }
                     }
@@ -1030,15 +1076,7 @@ impl Salve {
                                     |d| d.child(live(t.live)),
                                 )
                                 .when_some(participant, |d, v| {
-                                    if !v.connected {
-                                        d.opacity(0.6).child(icon("wifi-off", 16., p.bad))
-                                    } else if v.speaking {
-                                        d.child(icon("audio-lines", 16., p.ok))
-                                    } else if !v.microphone {
-                                        d.child(icon("mic-off", 16., p.sub))
-                                    } else {
-                                        d
-                                    }
+                                    self.voice_icons(d, v, local.is_some_and(|c| call::transport_ready(c)))
                                 }),
                             );
                         }

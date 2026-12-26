@@ -2,6 +2,7 @@
 // síncronos (para valer o gesto da pessoa); tudo que acontece volta como um JSON em onEvent.
 import {
   BaseKeyProvider,
+  ConnectionErrorReason,
   ConnectionQuality,
   DisconnectReason,
   Room,
@@ -120,7 +121,11 @@ export class Bridge {
     this.links.set(id, link);
     this.#listen(link);
     this.#join(link, url, token).catch((error) => {
-      if (this.links.get(id) === link) this.#drop(id, detail(error));
+      // Um SFU que respondeu com recusa ou erro não é falta de internet. O navegador não mostra a
+      // resposta ao WebSocket: `WebSocket` quer dizer que o SFU atendeu a consulta feita em seguida.
+      const status = error?.status ?? error?.context?.status;
+      const refused = status >= 400 || error?.reason === ConnectionErrorReason.WebSocket;
+      if (this.links.get(id) === link) this.#drop(id, detail(error), false, refused);
     });
   }
 
@@ -129,13 +134,14 @@ export class Bridge {
     await link.room.connect(url, token, { autoSubscribe: false });
     if (this.links.get(link.id) !== link) return link.room.disconnect();
     link.connected = true;
+    // Quem já está lá é anunciado antes: ninguém pode parecer ausente por um instante.
+    for (const participant of link.room.remoteParticipants.values()) this.#joined(link, participant);
     this.emit({ type: 'connected', connection: link.id });
     // Uma saída de som que sumiu não derruba a conexão.
     if (this.selected.audiooutput) {
       await this.#switch(link, 'audiooutput').catch((error) => this.problem('deviceNotFound', error));
     }
     for (const participant of link.room.remoteParticipants.values()) {
-      this.#joined(link, participant);
       for (const publication of participant.trackPublications.values()) {
         this.#announce(link, publication, participant);
       }
@@ -228,8 +234,11 @@ export class Bridge {
     // Só agora os dois lados se conhecem: antes, um dado de quem chega se perde.
     on(RoomEvent.ParticipantActive, (participant) => this.#sendState(link, [participant.identity], true));
     on(RoomEvent.Disconnected, (reason) => {
+      const duplicate = reason === DisconnectReason.DUPLICATE_IDENTITY;
+      // Antes de conectar quem avisa é o `connect`, que traz a resposta do SFU.
+      if (!link.connected && !duplicate) return;
       const failure = reason === DisconnectReason.CLIENT_INITIATED ? null : `desconectado (${reason})`;
-      this.#drop(link.id, failure, reason === DisconnectReason.DUPLICATE_IDENTITY);
+      this.#drop(link.id, failure, duplicate);
     });
   }
 
@@ -266,7 +275,7 @@ export class Bridge {
     this.#drop(id, null);
   }
 
-  #drop(id, failure, duplicate = false) {
+  #drop(id, failure, duplicate = false, refused = false) {
     const link = this.links.get(id);
     if (!link) return;
     this.links.delete(id);
@@ -279,7 +288,7 @@ export class Bridge {
     if (link.publish) this.#stopLocal(link);
     link.room.disconnect().finally(() => link.worker?.terminate());
     this.emit({ type: 'speaking', connection: id, participants: [] });
-    this.emit({ type: 'disconnected', connection: id, failure, duplicate });
+    this.emit({ type: 'disconnected', connection: id, failure, duplicate, refused });
   }
 
   #stopLocal(link) {

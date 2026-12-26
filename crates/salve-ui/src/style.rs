@@ -158,7 +158,8 @@ pub(super) fn author_color(p: Palette, id: &str) -> u32 {
     colors[(hash & 7) as usize]
 }
 fn initials(name: &str) -> String {
-    let mut words = name.split_whitespace();
+    let mut words =
+        name.split_whitespace().filter(|v| v.starts_with(char::is_alphanumeric) && !v.contains('\u{20e3}'));
     let first = words.next().and_then(|v| v.chars().next());
     let last = words.next_back().and_then(|v| v.chars().next());
     first.into_iter().chain(last).flat_map(char::to_uppercase).take(2).collect()
@@ -442,7 +443,7 @@ impl Salve {
         let mut initial = initials(name);
         if initial.chars().count() == 1
             && sz >= 32.
-            && let Some(c) = name.chars().nth(1)
+            && let Some(c) = name.chars().nth(1).filter(|c| c.is_alphanumeric())
         {
             initial.extend(c.to_uppercase().take(1))
         }
@@ -458,7 +459,8 @@ impl Salve {
                 gpui_kit::linear_color_stop(top, 0.),
                 gpui_kit::linear_color_stop(bottom, 1.),
             ))
-            .child(bold(initial, sz * 0.39, INK))
+            .when(initial.is_empty(), |d| d.child(icon(if space { "users" } else { "user" }, sz * 0.51, INK)))
+            .when(!initial.is_empty(), |d| d.child(bold(initial, sz * 0.39, INK)))
     }
     pub(super) fn room_avatar(&self, r: &Room, sz: f32) -> Div {
         if let RoomKind::Direct { with, .. } = &r.kind {
@@ -500,6 +502,7 @@ mod tests {
     fn initials_use_first_and_last_name() {
         assert_eq!(initials("  Ágata da Costa  "), "ÁC");
         assert_eq!(initials("rui"), "R");
+        assert_eq!(initials("Pedal 👨‍👩‍👧‍👧"), "P");
         assert_eq!(initials("   "), "");
     }
     #[test]

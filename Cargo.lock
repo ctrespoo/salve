@@ -9302,6 +9302,7 @@ dependencies = [
  "libwebrtc",
  "livekit",
  "livekit-api",
+ "livekit-signaling",
  "log",
  "nokhwa",
  "rustls",

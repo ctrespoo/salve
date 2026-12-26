@@ -3,9 +3,10 @@
 use crate::{
     actor::Ctx,
     error::{self, Result},
-    media, mentions,
+    media, mentions, queue, reaction,
     session::Session,
 };
+use futures_util::future;
 use matrix_sdk::{
     attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo},
     media::{MediaFormat, MediaRequestParameters},
@@ -14,6 +15,8 @@ use matrix_sdk::{
         OwnedEventId, UInt,
         events::{
             Mentions as SdkMentions,
+            reaction::ReactionEventContent,
+            relation::Annotation,
             room::{
                 MediaSource,
                 message::{
@@ -22,6 +25,7 @@ use matrix_sdk::{
             },
         },
     },
+    send_queue::SendHandle,
 };
 use matrix_sdk_ui::timeline::{
     AttachmentConfig, AttachmentSource, EventTimelineItem, MsgLikeKind, TimelineItemContent,
@@ -157,15 +161,16 @@ impl Session {
 
     pub(crate) async fn edit_message(
         &self,
-        room: &RoomId,
+        id: &RoomId,
         message: &MessageId,
         text: &str,
         cited: &Mentions,
     ) -> Result<Outcome> {
-        let item = self.item(room, message).await?;
+        let item = self.item(id, message).await?;
         let is_media =
             item.content().as_message().is_some_and(|message| crate::timeline::is_media(message.msgtype()));
-        let content = mentions::content(&self.room(room)?, text, cited).await;
+        let room = self.room(id)?;
+        let content = mentions::content(&room, text, cited).await;
         let content = if is_media {
             EditedContent::MediaCaption {
                 caption: (!text.is_empty()).then(|| text.to_owned()),
@@ -178,8 +183,27 @@ impl Session {
         } else {
             EditedContent::RoomMessage(content)
         };
-        let timeline = self.open(room).await?;
+        if let Some(event) = item.event_id() {
+            queue::check_open(&room).await?;
+            let edit = room.make_edit_event(event, content).await.map_err(error::unexpected)?;
+            let handle = room.send_queue().send(edit).await.map_err(error::unexpected)?;
+            self.waiters.wait(&handle).await?;
+            return Ok(Outcome::Done);
+        }
+        // Ainda não enviada: o texto novo entra no lugar do antigo na fila.
+        let handle = item.local_echo_send_handle().ok_or_else(|| error::not_found("a mensagem saiu"))?;
+        let refused = queue::pending(&room)
+            .await
+            .iter()
+            .any(|echo| echo.transaction_id == handle.transaction_id() && queue::refused(echo));
+        let accepted = self.waiters.wait(&handle);
+        let timeline = self.open(id).await?;
         timeline.edit(&item.identifier(), content).await.map_err(error::unexpected)?;
+        // Editar uma recusada é tentar de novo com outro texto.
+        if refused {
+            handle.unwedge().await.map_err(error::unexpected)?;
+        }
+        accepted.await?;
         Ok(Outcome::Done)
     }
 
@@ -210,22 +234,49 @@ impl Session {
             _ => None,
         };
         let original = original.ok_or_else(|| error::not_found("não há o que encaminhar"))?;
-        let _order = self.send_order.lock().await;
+        let order = self.send_order.lock().await;
+        let mut sent = Vec::with_capacity(to.len());
         // Cada arquivo decifrado é reenviado uma vez só.
         let mut opened = HashMap::new();
         for target in to {
-            let room = self.room(target)?;
-            let mut kind = original.clone();
-            if !room.latest_encryption_state().await.map_err(error::sdk)?.is_encrypted() {
-                self.open_media(&mut kind, &mut opened).await?;
-            }
-            let mut content = RoomMessageEventContent::new(kind);
-            // Encaminhar não chama de novo quem foi citado.
-            content.mentions = Some(SdkMentions::new());
-            self.show_latest(ctx, target).await.ok();
-            room.send_queue().send(content.into()).await.map_err(error::unexpected)?;
+            // Um destino que falha não interrompe os outros.
+            let queued = self.queue_forward(ctx, target, original.clone(), &mut opened).await;
+            sent.push(queued.map(|handle| (self.waiters.wait(&handle), handle)));
         }
+        drop(order);
+        let results = future::join_all(sent.into_iter().map(async |queued| {
+            let (accepted, handle) = queued?;
+            let result = accepted.await;
+            // Recusado não fica na conversa de destino.
+            if result.is_err()
+                && let Err(error) = handle.abort().await
+            {
+                log::warn!("encaminhamento recusado não descartado: {error}");
+            }
+            result
+        }))
+        .await;
+        results.into_iter().collect::<Result<()>>()?;
         Ok(Outcome::Done)
+    }
+
+    async fn queue_forward(
+        self: &Rc<Self>,
+        ctx: &Ctx,
+        target: &RoomId,
+        mut kind: MessageType,
+        opened: &mut HashMap<String, MediaSource>,
+    ) -> Result<SendHandle> {
+        let room = self.room(target)?;
+        if !room.latest_encryption_state().await.map_err(error::sdk)?.is_encrypted() {
+            self.open_media(&mut kind, opened).await?;
+        }
+        let mut content = RoomMessageEventContent::new(kind);
+        // Encaminhar não chama de novo quem foi citado.
+        content.mentions = Some(SdkMentions::new());
+        self.show_latest(ctx, target).await.ok();
+        queue::check_open(&room).await?;
+        room.send_queue().send(content.into()).await.map_err(error::unexpected)
     }
 
     /// Para uma sala sem cifra a mídia cifrada é baixada e reenviada em claro: as chaves dela não
@@ -291,28 +342,87 @@ impl Session {
 
     pub(crate) async fn delete_message(
         &self,
-        room: &RoomId,
+        id: &RoomId,
         message: &MessageId,
         reason: Option<&str>,
     ) -> Result<Outcome> {
-        let item = self.item(room, message).await?;
-        let timeline = self.open(room).await?;
-        timeline.redact(&item.identifier(), reason).await.map_err(|error| match error {
-            matrix_sdk_ui::timeline::Error::RedactError(error) => error::unexpected(error),
-            other => error::unexpected(other),
-        })?;
+        let item = self.item(id, message).await?;
+        if let Some(event) = item.event_id() {
+            let room = self.room(id)?;
+            queue::check_open(&room).await?;
+            let handle =
+                room.send_queue().redact(event.to_owned(), reason).await.map_err(error::unexpected)?;
+            self.waiters.wait(&handle).await?;
+        } else {
+            // Ainda não enviada: só sai da fila.
+            let timeline = self.open(id).await?;
+            timeline.redact(&item.identifier(), reason).await.map_err(error::unexpected)?;
+        }
         Ok(Outcome::Done)
     }
 
     pub(crate) async fn toggle_reaction(
         &self,
-        room: &RoomId,
+        id: &RoomId,
         message: &MessageId,
         key: &str,
     ) -> Result<Outcome> {
-        let item = self.item(room, message).await?;
-        let timeline = self.open(room).await?;
-        timeline.toggle_reaction(&item.identifier(), key).await.map_err(error::unexpected)?;
+        let item = self.item(id, message).await?;
+        let me = self.own_user()?;
+        let plain = reaction::plain(key);
+        // A chave como o outro cliente escreveu, se a reação desta conta já existe.
+        let existing = item.reactions().iter().find_map(|(other, by)| {
+            (reaction::plain(other) == plain && by.contains_key(me)).then(|| other.clone())
+        });
+        let Some(event) = item.event_id() else {
+            let key = existing.unwrap_or_else(|| reaction::styled(key));
+            let timeline = self.open(id).await?;
+            timeline.toggle_reaction(&item.identifier(), &key).await.map_err(error::unexpected)?;
+            return Ok(Outcome::Done);
+        };
+        let room = self.room(id)?;
+        let mut accepted = Vec::new();
+        {
+            // Um toque por vez: o seguinte precisa ver na fila o que este pediu.
+            let _order = self.send_order.lock().await;
+            let pending = queue::pending(&room).await;
+            // Ainda na fila: desistir dela basta.
+            if let Some(echo) = pending.iter().find(|echo| reaction::adds(echo, event, &plain))
+                && queue::send_handle(echo).abort().await.map_err(error::unexpected)?
+            {
+                return Ok(Outcome::Done);
+            }
+            let own = reaction::own(&room, me, event, &plain).await;
+            // Uma retirada na fila pode já estar a caminho, e desistir dela não a impediria: repor é
+            // reagir de novo, atrás dela.
+            let removing = pending.iter().any(|echo| reaction::removes(echo, &own));
+            queue::check_open(&room).await?;
+            match existing.filter(|_| !removing) {
+                Some(existing) if own.is_empty() => {
+                    let timeline = self.open(id).await?;
+                    timeline
+                        .toggle_reaction(&item.identifier(), &existing)
+                        .await
+                        .map_err(error::unexpected)?;
+                }
+                Some(_) => {
+                    for reaction in own {
+                        let handle =
+                            room.send_queue().redact(reaction, None).await.map_err(error::unexpected)?;
+                        accepted.push(self.waiters.wait(&handle));
+                    }
+                }
+                None => {
+                    let annotation = Annotation::new(event.to_owned(), reaction::styled(key));
+                    let content = ReactionEventContent::new(annotation);
+                    let handle = room.send_queue().send(content.into()).await.map_err(error::unexpected)?;
+                    accepted.push(self.waiters.wait(&handle));
+                }
+            }
+        }
+        for accepted in accepted {
+            accepted.await?;
+        }
         Ok(Outcome::Done)
     }
 
@@ -321,8 +431,13 @@ impl Session {
         let handle = item
             .local_echo_send_handle()
             .ok_or_else(|| error::not_found("não há envio pendente nesta mensagem"))?;
+        let room = self.room(room)?;
         handle.unwedge().await.map_err(error::unexpected)?;
-        self.room(room)?.send_queue().set_enabled(true);
+        // A mensagem pode estar presa atrás de outra: a recusada também precisa voltar.
+        for echo in queue::pending(&room).await.iter().filter(|echo| queue::refused(echo)) {
+            queue::send_handle(echo).unwedge().await.map_err(error::unexpected)?;
+        }
+        room.send_queue().set_enabled(true);
         Ok(Outcome::Done)
     }
 

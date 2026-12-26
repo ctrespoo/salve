@@ -114,7 +114,11 @@ Passe os nomes ao exemplo depois de `--`. Combine com `claro` ou `en`.
 - `assistir web cobertura` usa o modo de sobreposição da Web e imprime as áreas reservadas pela interface. Não há vídeo nesse modo de diagnóstico.
 - `formato` mostra títulos, citação, listas, tabela, bloco de código, prévia multilinha e emojis sem glifo.
 - `eco lento` separa a chegada da mensagem e a confirmação do pedido em 1,9 s. Também atrasa a confirmação de saída depois do desligamento da chamada.
-- `parcial` simula uma comunidade criada sem o primeiro canal padrão. `outra-janela` simula a chamada assumida em outra janela.
+- `mudancas` mostra edição, exclusão e reação pendentes e um arquivo aguardando confirmação após o upload.
+- `recusar` exibe a alteração por três segundos e simula a recusa de edição, exclusão ou reação.
+- `envio` falha no primeiro envio e permite reenviar. `servidor` mantém os envios na fila com a internet disponível. `voltar-rede` simula uma queda de cinco segundos.
+- `perdida` inclui uma chamada perdida de Rafa na lista. `registro` mostra os três resultados de chamada na conversa com Bia.
+- `parcial` simula uma comunidade criada sem dois dos canais iniciais. `outra-janela` simula a chamada assumida em outra janela.
 - `queda` faz a primeira tentativa emitir tanto a falha da chamada quanto o erro do pedido.
 
 ## Verificação

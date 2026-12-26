@@ -435,7 +435,7 @@ try {
   await bob2.send('signout');
   const removed = await alice.until(() => !person(alice, bob2), 30000);
   const delay = (Date.now() - hasty) / 1000;
-  // A saída adiada só dispararia depois de 4 a 8 s.
+  // A saída adiada só dispararia depois de uns 12 a 16 s.
   check('a saída em andamento não se perde', removed && delay < 3.5, { seconds: delay });
   await alice.run('leave');
 

@@ -81,7 +81,7 @@ pub(super) fn project(t: Arc<Timeline>) -> Arc<Timeline> {
     })
 }
 pub(super) fn sent(m: &Message) -> bool {
-    m.event.is_some() && matches!(m.delivery, Delivery::Sent | Delivery::Read { .. })
+    m.event.is_some() && m.change.is_none() && matches!(m.delivery, Delivery::Sent | Delivery::Read { .. })
 }
 pub(super) fn same_message(a: &Message, b: &Message) -> bool {
     match (&a.event, &b.event) {
@@ -111,7 +111,7 @@ pub(super) fn readers<'a>(
         .filter(move |v| v.id != target.sender.id && seen.insert(&v.id))
 }
 impl Pending {
-    fn outgoing(&self, room: &RoomId) -> bool {
+    pub(super) fn outgoing(&self, room: &RoomId) -> bool {
         match self {
             Self::Voice(id, ..) => id == room,
             Self::Post(id, d) => id == room && !matches!(d.mode, Compose::Edit(..)),
@@ -385,9 +385,12 @@ impl Salve {
             TimelineItem::Day { timestamp_ms } => item.child(self.divider(&self.day(*timestamp_ms), p.sub)),
             TimelineItem::NewMessages => item.child(self.divider(t.new_messages, p.accent)),
             TimelineItem::Notice { notice: Notice::Call(outcome), who, timestamp_ms, .. } => {
+                let own = self.account().is_some_and(|me| me.user_id == who.id);
                 let (ic, title, c) = match outcome {
                     CallOutcome::Started => ("phone", t.called, p.fg),
-                    CallOutcome::Missed => ("phone-off", t.missed, p.bad),
+                    CallOutcome::Missed => {
+                        ("phone-off", if own { t.unanswered_call } else { t.missed }, p.bad)
+                    }
                     CallOutcome::Declined => ("phone-off", t.declined_call, p.bad),
                 };
                 item.items_center().child(
@@ -401,7 +404,7 @@ impl Salve {
                         .child(
                             col()
                                 .child(bold(title, 14., c))
-                                .child(label(who.name.to_string(), 12., p.sub).truncate()),
+                                .when(!own, |d| d.child(label(who.name.to_string(), 12., p.sub).truncate())),
                         )
                         .child(label(self.time(*timestamp_ms), 12., p.sub)),
                 )
@@ -422,13 +425,16 @@ impl Salve {
                     )))
                 }
                 let mut inner = col().gap_1();
-                if index == tl.items.len() {
+                if index == tl.items.len() && !self.has_outgoing(&tl.room) {
                     item = item.pb(px(if side { 34. } else { 38. }))
                 }
                 let color = author_color(p, m.sender.id.as_str());
                 let scale = f32::from(self.scale) / 100.;
                 let size = (if small { 14. } else { 16. }) * scale;
-                let compact_status = matches!(m.delivery, Delivery::Read { .. } | Delivery::Sent);
+                let change = self.change(m);
+                let compact_status = change.is_none()
+                    && m.event.is_some()
+                    && matches!(m.delivery, Delivery::Read { .. } | Delivery::Sent);
                 let overlay = direct
                     && matches!(&m.body, Body::Image(media)|Body::Video(media) if media.caption.is_none() && self.media.pictures.contains_key(media.thumbnail.as_ref().unwrap_or(&media.id)))
                     && (!m.mine || compact_status);
@@ -485,7 +491,11 @@ impl Salve {
                                     .truncate(),
                             )
                             .child(label(self.time(m.timestamp_ms), 12., p.sub).flex_none());
-                        if compact_status && (m.mine || m.edited) {
+                        let simple_send = !small
+                            && m.mine
+                            && matches!(m.body, Body::Text(_))
+                            && matches!(m.delivery, Delivery::Sending { progress_percent: None });
+                        if simple_send || compact_status && (m.mine || m.edited) {
                             header = header.children(receipt.take());
                         }
                         inner = inner.child(header);
@@ -533,6 +543,20 @@ impl Salve {
                                 format!("text-{}", m.event.as_ref().map_or(m.id.as_str(), EventId::as_str)),
                                 markdown(&picker::display_faces(text, self.lang)),
                             )
+                            .style(
+                                gpui_kit::component::text::TextViewStyle::default()
+                                    .table(
+                                        gpui_kit::StyleRefinement::default()
+                                            .bg(rgb(p.side))
+                                            .border_color(rgb(p.line)),
+                                    )
+                                    .code_block(
+                                        gpui_kit::StyleRefinement::default()
+                                            .bg(rgb(p.side))
+                                            .border_color(rgb(p.line))
+                                            .text_color(rgb(p.fg)),
+                                    ),
+                            )
                             .selectable(true)
                             .scrollable(false)
                             .image_source(|_| gpui_kit::ImageSource::from("icones/image.svg"))
@@ -569,7 +593,7 @@ impl Salve {
                 } else {
                     inner = inner.child(content)
                 }
-                if (direct || m.edited || (m.mine && (!grouped || !compact_status)))
+                if (direct || change.is_some() || m.edited || (m.mine && (!grouped || !compact_status)))
                     && let Some(status) = receipt
                 {
                     inner = inner.child(if overlay {
@@ -586,16 +610,16 @@ impl Salve {
                     });
                 }
                 let avatar = if small { 32. } else { 40. };
-                let quick = self.dialog.is_none();
-                let waiting = self.pending(|cmd| match cmd {
-                    Command::DeleteMessage { room, message, .. }
-                    | Command::RetrySend { room, message }
-                    | Command::ToggleReaction { room, message, .. } => room == &tl.room && message == &m.id,
-                    Command::SetPinned { room, event, .. } => {
-                        room == &tl.room && m.event.as_ref() == Some(event)
-                    }
-                    _ => false,
-                });
+                let quick = self.dialog.is_none() && change.is_none();
+                let waiting = change.is_some()
+                    || self.pending(|cmd| match cmd {
+                        Command::DeleteMessage { room, message, .. }
+                        | Command::RetrySend { room, message } => room == &tl.room && message == &m.id,
+                        Command::SetPinned { room, event, .. } => {
+                            room == &tl.room && m.event.as_ref() == Some(event)
+                        }
+                        _ => false,
+                    });
                 let block = row()
                     .when(waiting, |d| d.opacity(0.65))
                     .when(m.mine && matches!(m.delivery, Delivery::Queued | Delivery::Sending { .. }), |d| {
@@ -644,18 +668,27 @@ impl Salve {
                         .when(direct, |d| d.mt(px(-9.)).mx_3())
                         .when(!direct, |d| d.ml(px(avatar + 12.)).mt_2())
                         .children(m.reactions.iter().enumerate().map(|(i, r)| {
-                            let heart = matches!(r.key.as_ref(), "❤" | "❤️");
+                            let cmd = Command::ToggleReaction {
+                                room: tl.room.clone(),
+                                message: m.id.clone(),
+                                key: r.key.clone(),
+                            };
+                            let pending = r.pending
+                                || self.pending(|c| {
+                                    matches!(c,
+                                Command::ToggleReaction {room,message,key}
+                                if room == &tl.room && message == &m.id && key == &r.key)
+                                });
+                            let glyph = if r.key.as_ref() == "❤" { "❤️" } else { &r.key };
                             let text =
-                                format!("{}  {}", picker::display_faces(&r.key, self.lang), r.people.len());
-                            self.hit(
-                                format!("reaction-{index}-{i}"),
-                                text.clone(),
-                                send(Command::ToggleReaction {
-                                    room: tl.room.clone(),
-                                    message: m.id.clone(),
-                                    key: r.key.clone(),
-                                }),
-                            )
+                                format!("{}  {}", picker::display_faces(glyph, self.lang), r.people.len());
+                            self.hit(format!("reaction-{index}-{i}"), text.clone(), {
+                                move |s, _, _| {
+                                    if !pending {
+                                        s.send(cmd.clone())
+                                    }
+                                }
+                            })
                             .on_mouse_down(
                                 gpui_kit::MouseButton::Right,
                                 context_menu(self.weak.clone(), Dialog::Info(m.clone(), false)),
@@ -667,9 +700,9 @@ impl Salve {
                             .border_1()
                             .border_color(rgb(if r.mine { p.accent } else { p.bg }))
                             .bg(rgb(if r.mine { p.tint } else { p.soft }))
-                            .when(heart, |d| d.child(icon("heart", 16., p.bad)))
+                            .when(pending, |d| d.opacity(0.62).child(icon("clock", 13., p.sub)))
                             .child(bold(
-                                if heart { r.people.len().to_string() } else { text },
+                                text,
                                 13.,
                                 if r.mine { p.accent } else { p.fg },
                             ))
@@ -680,10 +713,38 @@ impl Salve {
             }
         }
     }
+    fn change(&self, m: &Message) -> Option<Change> {
+        if let Some(change) = m.change {
+            return Some(change);
+        }
+        self.requests.jobs.borrow().iter().find_map(|j| match &j.cmd {
+            Command::DeleteMessage { room, message, .. }
+                if Some(room) == self.chat.as_ref() && message == &m.id && m.body != Body::Deleted =>
+            {
+                Some(Change::Deleting)
+            }
+            Command::EditMessage { room, message, .. }
+                if Some(room) == self.chat.as_ref() && message == &m.id =>
+            {
+                Some(Change::Editing)
+            }
+            _ => None,
+        })
+    }
     fn status(&self, m: &Arc<Message>, index: usize, direct: bool, overlay: bool) -> Div {
         let t = self.t;
         let p = self.p;
         let mut status = row().gap_1().when(direct, |d| d.justify_end()).flex_wrap();
+        if let Some(change) = self.change(m) {
+            return status.child(icon("clock", 14., p.accent)).child(label(
+                match change {
+                    Change::Editing => t.editing_now,
+                    Change::Deleting => t.deleting_now,
+                },
+                13.,
+                p.fg,
+            ));
+        }
         if m.edited {
             status = status.child(label(t.edited, 12., p.sub))
         }
@@ -693,6 +754,9 @@ impl Salve {
         }
         if m.mine {
             status = match &m.delivery {
+                Delivery::Sent | Delivery::Read { .. } if m.event.is_none() => {
+                    status.child(icon("clock", 14., p.sub)).child(label(t.sending, 12., p.fg))
+                }
                 Delivery::Sent => status.child(icon("check", 14., if overlay { WHITE } else { p.sub })),
                 Delivery::Read { by } => status.child(
                     self.interactive(format!("read-{index}"), t.readers, show(Dialog::Info(m.clone(), true)))
@@ -700,11 +764,16 @@ impl Salve {
                         .when(direct, |d| d.child(time()))
                         .child(icon("check-check", 15., if overlay { SUN } else { p.accent }))
                         .when(self.dialog.is_none(), |d| {
-                            self.with_tip(d,t.read.replace("{}", &by.to_string()).into())
+                            self.with_tip(d, t.read.replace("{}", &by.to_string()).into())
                         }),
                 ),
                 Delivery::Queued => {
-                    status.child(icon("wifi-off", 14., p.accent)).child(label(t.queued_offline, 12., p.fg))
+                    let (ic, text) = if self.connection == Connection::Offline {
+                        ("wifi-off", t.queued_offline)
+                    } else {
+                        ("clock", t.queued_server)
+                    };
+                    status.child(icon(ic, 14., p.accent)).child(label(text, 12., p.fg))
                 }
                 Delivery::Sending { progress_percent } => status
                     .child(icon("clock", 14., p.sub))
@@ -720,12 +789,24 @@ impl Salve {
                         )
                     })
                     .child(label(
-                        progress_percent.map_or_else(|| t.sending.to_owned(), |n| format!("{n}%")),
+                        match progress_percent {
+                            Some(100..) => t.finalizing.to_owned(),
+                            Some(n) => format!("{n}%"),
+                            None => t.sending.to_owned(),
+                        },
                         12.,
                         p.fg,
                     )),
-                Delivery::Failed(_) if self.pending(|cmd|matches!(cmd,Command::RetrySend{room,message} if message==&m.id && Some(room)==self.chat.as_ref()))=>status.child(icon("clock",14.,p.sub)).child(label(t.sending,12.,p.fg)),
-Delivery::Failed(f) => status
+                Delivery::Failed(_)
+                    if self.pending(|cmd| {
+                        matches!(cmd,
+                    Command::RetrySend {room, message}
+                    if message == &m.id && Some(room) == self.chat.as_ref())
+                    }) =>
+                {
+                    status.child(icon("clock", 14., p.sub)).child(label(t.sending, 12., p.fg))
+                }
+                Delivery::Failed(f) => status
                     .child(icon("circle-alert", 15., p.bad))
                     .child(label(self.failure(f.kind), 12., p.bad))
                     .when_some(self.chat.clone(), |d, room| {
@@ -733,10 +814,18 @@ Delivery::Failed(f) => status
                             self.btn(
                                 "refresh-cw",
                                 t.retry,
-                                send(Command::RetrySend { room, message: m.id.clone() }),
+                                send(Command::RetrySend { room: room.clone(), message: m.id.clone() }),
                             )
                             .id(("retry-post", index))
                             .bg(rgb(p.risk)),
+                        )
+                        .child(
+                            self.tool(
+                                "trash-2",
+                                t.discard,
+                                send(Command::DiscardFailed { room, message: m.id.clone() }),
+                            )
+                            .id(("discard-post", index)),
                         )
                     }),
             }
@@ -959,33 +1048,24 @@ Delivery::Failed(f) => status
             .invisible()
             .group_hover("message", |d| d.visible())
             .when(!small && self.width >= 1150., |d| {
-                let recent = &self.desk.recent;
-                d.children(
-                    recent
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|s| !picker::missing_face(s))
-                        .chain(["👍", "❤️", "😂"].into_iter().filter(|v| !recent.iter().any(|s| s == v)))
-                        .take(3)
-                        .map(|key| {
-                            let key = key.to_string();
-                            let reaction = key.clone();
-                            let id = m.id.clone();
-                            self.hit(format!("quick-{key}-{index}"), key.clone(), move |s, _, _| {
-                                if let Some(room) = s.chat.clone() {
-                                    s.remember(&reaction);
-                                    s.send(Command::ToggleReaction {
-                                        room,
-                                        message: id.clone(),
-                                        key: reaction.as_str().into(),
-                                    })
-                                }
+                d.children(["👍", "❤️", "😂"].into_iter().map(|key| {
+                    let key = key.to_string();
+                    let reaction = key.clone();
+                    let id = m.id.clone();
+                    self.hit(format!("quick-{key}-{index}"), key.clone(), move |s, _, _| {
+                        if let Some(room) = s.chat.clone() {
+                            s.remember(&reaction);
+                            s.send(Command::ToggleReaction {
+                                room,
+                                message: id.clone(),
+                                key: reaction.as_str().into(),
                             })
-                            .size(px(31.))
-                            .justify_center()
-                            .child(key)
-                        }),
-                )
+                        }
+                    })
+                    .size(px(31.))
+                    .justify_center()
+                    .child(key)
+                }))
             })
             .when(!small && self.current().is_some_and(|r| r.permissions.send), |d| {
                 d.child(self.shortcut(index, "reply", t.reply, Self::reply_to(m)))
@@ -1013,11 +1093,6 @@ Delivery::Failed(f) => status
                     "refresh-cw",
                     t.retry,
                     submit(Command::RetrySend { room: id.clone(), message: m.id.clone() }),
-                ))
-                .child(self.menu(
-                    "trash-2",
-                    t.discard,
-                    submit(Command::DiscardFailed { room: id.clone(), message: m.id.clone() }),
                 ));
         }
         if let Body::Text(text) = &m.body {
@@ -1068,7 +1143,7 @@ Delivery::Failed(f) => status
                 .child(self.menu("smile-plus", t.react, show(Dialog::React(m.id.clone()))))
                 .child(self.menu("reply", t.reply, Self::reply_to(m)));
         }
-        let editable = m.can_edit && matches!(m.body, Body::Text(_));
+        let editable = m.change.is_none() && m.can_edit && matches!(m.body, Body::Text(_));
         if editable {
             d = d.child(self.menu("pencil", t.edit, Self::edit_message(m)))
         }
@@ -1124,6 +1199,13 @@ Delivery::Failed(f) => status
             d = d.child(self.menu("check-check", t.readers, show(Dialog::Info(m.clone(), true))))
         }
         if !sent(m) {
+            if m.mine && (m.event.is_none() || matches!(m.delivery, Delivery::Failed(_))) {
+                d = d.child(self.rule()).child(self.menu(
+                    "trash-2",
+                    t.discard,
+                    submit(Command::DiscardFailed { room: id, message: m.id.clone() }),
+                ));
+            }
             return d;
         }
         if m.can_delete || (!m.mine && m.event.is_some()) {
@@ -1329,6 +1411,19 @@ mod tests {
         assert_eq!(top.offset_in_item, px(18.));
     }
     #[test]
+    fn changes_wait_for_confirmation_before_forwarding() {
+        let mut m = example();
+        m.event = Some(EventId::new("$ok"));
+        assert!(sent(&m));
+        for change in [Change::Editing, Change::Deleting] {
+            m.change = Some(change);
+            assert!(!sent(&m));
+        }
+        m.change = None;
+        assert!(sent(&m));
+    }
+
+    #[test]
     fn forwarding_requires_acknowledgement() {
         let mut m = example();
         m.delivery = Delivery::Sent;
@@ -1354,6 +1449,7 @@ mod tests {
             body: Body::Text("a".into()),
             reply_to: None,
             reactions: Arc::default(),
+            change: None,
             edited: false,
             delivery: Delivery::Sent,
             can_edit: false,

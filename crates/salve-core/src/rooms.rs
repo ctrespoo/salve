@@ -4,7 +4,7 @@ use crate::{
     actor::Ctx,
     calls,
     formatted::Names,
-    mentions,
+    mentions, queue,
     session::Session,
     spaces::{SpaceTree, is_call_type},
     timeline,
@@ -17,13 +17,14 @@ use matrix_sdk::{
     ruma::{
         MilliSecondsSinceUnixEpoch, OwnedRoomId, UserId,
         events::{
-            MessageLikeEventType, StateEventType,
+            AnyMessageLikeEventContent, MessageLikeEventType, StateEventType,
             room::{
                 history_visibility::HistoryVisibility, join_rules::JoinRule, message::MessageType,
                 power_levels::RoomPowerLevels,
             },
         },
     },
+    send_queue::LocalEchoContent,
     sleep::sleep,
 };
 use matrix_sdk_ui::timeline::{LatestEventValue, RoomExt, TimelineItemContent};
@@ -168,6 +169,9 @@ async fn run(
                 listen_latest(&session, room).await;
                 listening.insert(id.to_owned());
                 backfills.push(backfill_latest(room.clone(), Rc::clone(&permits)));
+            }
+            if room.state() == RoomState::Joined && held_back(&session, &tree, id, cache.contains_key(id)) {
+                continue;
             }
             let stale = current.all || current.rooms.contains(id) || tree.is_stale(id);
             let snapshot = match cache.get(id) {
@@ -345,6 +349,10 @@ async fn build(
     let levels = power_levels(room).await;
     let me = session.client.user_id();
     let kind = kind(session, room, tree, &levels).await;
+    let calls = match me {
+        Some(me) if joined => timeline::call::calls(room, me, since(session, room).await, now_ms()).await,
+        _ => timeline::call::Calls::default(),
+    };
     let server_counts = room.unread_notification_counts();
     let permissions = match me {
         Some(me) if joined => permissions(&levels, me, false),
@@ -353,7 +361,12 @@ async fn build(
     let count = |value: u64| u32::try_from(value).unwrap_or(u32::MAX);
     let encryption = room.encryption_state();
     let (call, expires) = active_call(session, room).await.unzip();
-    let latest = if joined { preview(session, room).await } else { None };
+    let mut latest = if joined { preview(session, room).await } else { None };
+    if let Some(Preview { content: PreviewContent::Call(outcome), .. }) = &mut latest
+        && let Some(latest) = calls.latest
+    {
+        *outcome = latest;
+    }
     // Com mensagem, a hora é a dela.
     let active_ms = match &latest {
         Some(latest) => latest.timestamp_ms,
@@ -376,7 +389,10 @@ async fn build(
         } else {
             Encryption::NotEncrypted
         },
-        unread: count(room.num_unread_messages().max(server_counts.notification_count)),
+        // O SDK não conta ligações; o provedor às vezes conta o toque: o maior evita somar duas vezes.
+        unread: count(
+            (room.num_unread_messages() + u64::from(calls.missed)).max(server_counts.notification_count),
+        ),
         mentions: count(room.num_unread_mentions().max(server_counts.highlight_count)),
         marked_unread: room.is_marked_unread(),
         favourite: room.is_favourite(),
@@ -401,7 +417,17 @@ async fn build(
         permissions,
         call,
     };
-    (snapshot, expires)
+    (snapshot, expires.into_iter().chain(calls.expires).min())
+}
+
+/// Se a sala ainda não pode ir para a interface: um canal em criação não é uma conversa solta.
+fn held_back(session: &Session, tree: &SpaceTree, room: &matrix_sdk::ruma::RoomId, listed: bool) -> bool {
+    let mut unlisted = session.unlisted.borrow_mut();
+    if tree.is_channel(room) {
+        unlisted.remove(room);
+        return false;
+    }
+    unlisted.contains(room) || (session.creating.get() > 0 && !listed)
 }
 
 pub(crate) fn access(room: &SdkRoom) -> Option<Access> {
@@ -443,7 +469,7 @@ async fn kind(session: &Session, room: &SdkRoom, tree: &SpaceTree, levels: &Room
     }
     let direct = match room.state() {
         RoomState::Invited => room.is_direct().await.unwrap_or_default(),
-        _ => room.direct_targets_length() > 0,
+        _ => room.direct_targets_length() > 0 || session.direct_hints.borrow().contains_key(room.room_id()),
     };
     if direct && let Some(with) = direct_partner(session, room).await {
         let presence = match matrix_sdk::ruma::UserId::parse(with.id.as_str()) {
@@ -457,6 +483,7 @@ async fn kind(session: &Session, room: &SdkRoom, tree: &SpaceTree, levels: &Room
 
 async fn direct_partner(session: &Session, room: &SdkRoom) -> Option<Person> {
     let target = room.direct_targets().into_iter().find_map(|target| target.into_user_id());
+    let target = target.or_else(|| session.direct_hints.borrow().get(room.room_id()).cloned());
     let target = match target {
         Some(target) => target,
         None => room.invite_details().await.ok()?.inviter?.user_id().to_owned(),
@@ -489,8 +516,34 @@ pub(crate) async fn preview_of(
     timeline::preview_content(content, &names)
 }
 
+/// A última mensagem na fila de envio. Vale sobre o que o SDK guarda, que ao reabrir o aplicativo
+/// esquece o que ainda não saiu.
+async fn unsent(session: &Session, room: &SdkRoom, me: &UserId) -> Option<Preview> {
+    let echoes = queue::pending(room).await;
+    let echo = echoes.iter().rev().find(|echo| queue::is_message(echo))?;
+    let LocalEchoContent::Event { serialized_event, .. } = &echo.content else { return None };
+    let content = match serialized_event.deserialize().ok()? {
+        AnyMessageLikeEventContent::RoomMessage(message) => {
+            let names = link_names(session, room, &message.msgtype).await;
+            timeline::message_preview(&message.msgtype, &names)
+        }
+        AnyMessageLikeEventContent::Sticker(_) => PreviewContent::Image,
+        _ => return None,
+    };
+    Some(Preview {
+        mine: true,
+        sender: Some(person(session, room, me).await),
+        content,
+        timestamp_ms: i64::from(queue::send_handle(echo).created_at.0),
+        pending: true,
+    })
+}
+
 async fn preview(session: &Session, room: &SdkRoom) -> Option<Preview> {
     let me = session.client.user_id()?;
+    if let Some(preview) = unsent(session, room, me).await {
+        return Some(preview);
+    }
     let (sender, content, timestamp) = match RoomExt::latest_event(room).await {
         LatestEventValue::Remote { sender, content, timestamp, .. } => (sender, content, timestamp),
         LatestEventValue::Local { sender, content, timestamp, .. } => (sender, content, timestamp),
@@ -501,6 +554,7 @@ async fn preview(session: &Session, room: &SdkRoom) -> Option<Preview> {
         sender: Some(person(session, room, &sender).await),
         content: preview_of(session, room, &content).await?,
         timestamp_ms: i64::from(timestamp.0),
+        pending: false,
     })
 }
 

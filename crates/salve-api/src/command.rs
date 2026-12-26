@@ -213,6 +213,8 @@ pub enum Command {
         recording: Recording,
         reply_to: Option<MessageId>,
     },
+    // Editar, apagar, reagir e encaminhar respondem quando o provedor aceita. Se ele recusar, a
+    // mudança é desfeita e o pedido falha. Sem rede, ficam esperando.
     EditMessage {
         room: RoomId,
         message: MessageId,

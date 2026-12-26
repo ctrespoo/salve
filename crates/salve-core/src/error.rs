@@ -2,7 +2,7 @@
 
 use matrix_sdk::{
     Error, HttpError,
-    ruma::api::error::{ErrorKind, RetryAfter},
+    ruma::api::error::{ErrorKind, FromHttpResponseError, RetryAfter},
 };
 use salve_api::{Failure, FailureKind};
 use std::fmt::Display;
@@ -22,26 +22,39 @@ pub(crate) fn not_found(what: impl Display) -> Failure {
 }
 
 pub(crate) fn http(error: HttpError) -> Failure {
-    let kind = match error.client_api_error_kind() {
-        Some(kind) => api_kind(kind),
-        None if matches!(error, HttpError::Reqwest(_)) => FailureKind::Offline,
-        None => FailureKind::Unexpected,
-    };
-    Failure::new(kind, error.to_string())
+    Failure::new(http_kind(&error), error.to_string())
 }
 
 pub(crate) fn sdk(error: Error) -> Failure {
-    let kind = match &error {
-        Error::Http(inner) => match inner.client_api_error_kind() {
-            Some(kind) => api_kind(kind),
-            None if matches!(**inner, HttpError::Reqwest(_)) => FailureKind::Offline,
-            None => FailureKind::Unexpected,
-        },
+    Failure::new(kind(&error), error.to_string())
+}
+
+pub(crate) fn kind(error: &Error) -> FailureKind {
+    match error {
+        Error::Http(inner) => http_kind(inner),
         Error::AuthenticationRequired => FailureKind::SessionExpired,
         Error::InsufficientData => FailureKind::NotFound,
         _ => error.client_api_error_kind().map_or(FailureKind::Unexpected, api_kind),
-    };
-    Failure::new(kind, error.to_string())
+    }
+}
+
+/// Erro 5xx ou resposta que não se entende é o provedor com problema, não falta de internet.
+fn http_kind(error: &HttpError) -> FailureKind {
+    if let Some(response) = error.as_client_api_error() {
+        return if response.status_code.is_server_error() {
+            FailureKind::ServerUnavailable
+        } else {
+            response.error_kind().map_or(FailureKind::Unexpected, api_kind)
+        };
+    }
+    match error {
+        HttpError::Reqwest(inner) if inner.is_decode() => FailureKind::ServerUnavailable,
+        HttpError::Reqwest(_) => FailureKind::Offline,
+        HttpError::Api(inner) if matches!(**inner, FromHttpResponseError::Deserialization(_)) => {
+            FailureKind::ServerUnavailable
+        }
+        _ => error.client_api_error_kind().map_or(FailureKind::Unexpected, api_kind),
+    }
 }
 
 fn api_kind(kind: &ErrorKind) -> FailureKind {

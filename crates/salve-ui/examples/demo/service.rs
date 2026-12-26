@@ -1,6 +1,7 @@
 use super::*;
 
 enum Delayed {
+    Commit(RequestId, Command, RoomId, Arc<Message>),
     Request(RequestId, Command),
     Confirm(RequestId),
     Microphone(RoomId),
@@ -80,6 +81,9 @@ impl Demo {
         }
     }
     pub fn animate(&self, n: usize) {
+        if flag("voltar-rede") && n == 5 {
+            self.emit(Event::Connection(Connection::Online))
+        }
         if flag("reconectar") && matches!(n, 4..=7) {
             self.change_call(|c| {
                 c.phase = match n {
@@ -125,7 +129,7 @@ impl Demo {
     }
     fn joined(&self) {
         self.emit(Event::Session(SessionState::SignedIn(self.account.borrow().clone())));
-        self.emit(Event::Connection(if flag("offline") {
+        self.emit(Event::Connection(if flag("offline") || flag("voltar-rede") {
             Connection::Offline
         } else if flag("carregando") {
             Connection::Syncing
@@ -252,8 +256,16 @@ impl Demo {
                 Body::File(v) => PreviewContent::File(v.file_name.clone()),
                 _ => PreviewContent::Other,
             };
-            Arc::make_mut(r).latest =
-                Some(Preview { sender: Some(user(4)), mine: true, content, timestamp_ms: NOW });
+            Arc::make_mut(r).latest = Some(Preview {
+                pending: flag("lento")
+                    || flag("offline")
+                    || flag("servidor")
+                    || (flag("envio") && self.serial.get() == 1),
+                sender: Some(user(4)),
+                mine: true,
+                content,
+                timestamp_ms: NOW,
+            });
         }
         self.refresh_rooms();
         self.history(id.clone(), |items| {
@@ -267,15 +279,17 @@ impl Demo {
                 sender: None,
                 preview: None,
             });
-            if flag("offline") {
+            if flag("offline") || flag("servidor") {
+                m.event = None;
                 m.delivery = Delivery::Queued
             } else if flag("envio") && self.serial.get() == 1 {
-                m.delivery = Delivery::Failed(Failure::new(FailureKind::ConnectionLost, "demo"));
+                m.event = None;
+                m.delivery = Delivery::Failed(Failure::new(FailureKind::ServerUnavailable, "demo"));
             }
             if flag("lento") && !matches!(m.delivery, Delivery::Queued | Delivery::Failed(_)) {
                 m.event = None;
                 m.delivery = Delivery::Sending { progress_percent: None };
-                for n in 1..=5 {
+                for n in 1..=6 {
                     self.delay(700 * u64::from(n), Delayed::Delivery(id.clone(), m.id.clone(), n));
                 }
             }
@@ -558,15 +572,15 @@ impl Demo {
                     c.categories = Arc::default();
                 }
                 self.spaces.borrow_mut().push(Arc::new(c));
-                if flag("parcial") {
-                    self.refresh_rooms();
-                    return Err(Failure::new(
-                        FailureKind::ConnectionLost,
-                        "comunidade criada, mas o canal geral não: demo",
-                    ));
-                }
                 self.refresh_rooms();
-                return Ok(Outcome::Room(id));
+                return Ok(Outcome::Community {
+                    id,
+                    missing: if flag("parcial") {
+                        Arc::from(["geral".into(), "avisos".into()])
+                    } else {
+                        Arc::default()
+                    },
+                });
             }
             CreateCategory { community, name } => {
                 if let Some(c) = self.spaces.borrow_mut().iter_mut().find(|c| c.id == community) {
@@ -734,7 +748,7 @@ impl Demo {
                     }
                     r.people = people.into()
                 } else {
-                    v.push(Reaction { key, people: Arc::from([user(4)]), mine: true })
+                    v.push(Reaction { pending: false, key, people: Arc::from([user(4)]), mine: true })
                 }
                 v.retain(|r| !r.people.is_empty());
                 m.reactions = v.into()
@@ -757,10 +771,7 @@ impl Demo {
                     self.emit(Event::Call(None));
                     self.emit(Event::CallFailed {
                         room,
-                        failure: Failure::new(
-                            FailureKind::ConnectionLost,
-                            "este aparelho entrou na chamada em outra janela",
-                        ),
+                        failure: Failure::new(FailureKind::OpenedElsewhere, "demo"),
                     });
                     return Ok(Outcome::Done);
                 }
@@ -785,7 +796,19 @@ impl Demo {
                     people[3].connected = false;
                 }
                 if flag("conectando") {
-                    c.phase = CallPhase::Connecting
+                    c.phase = CallPhase::Connecting;
+                    for v in Arc::make_mut(&mut c.participants) {
+                        v.connected = false
+                    }
+                }
+                if flag("fone") {
+                    let v = &mut Arc::make_mut(&mut c.participants)[1];
+                    v.deafened = true;
+                    v.microphone = false;
+                }
+                if flag("servidor") {
+                    c.phase = CallPhase::Reconnecting;
+                    c.problem = Some(Failure::new(FailureKind::ServerUnavailable, "demo"))
                 }
                 if flag("outro") {
                     let p = &mut Arc::make_mut(&mut c.participants)[1];
@@ -802,6 +825,7 @@ impl Demo {
                     c.problem = Some(Failure::new(FailureKind::CameraDenied, "demo"))
                 }
                 if flag("microfone") {
+                    c.microphone = false;
                     c.problem = Some(Failure::new(FailureKind::MicrophoneDenied, "demo"))
                 }
                 if flag("negada") {
@@ -941,7 +965,12 @@ impl Demo {
                 drop(members);
                 self.members(room)
             }
-            RetrySend { room, message } => self.edit(room, message, |m| m.delivery = Delivery::Sent),
+            RetrySend { room, message } => {
+                self.edit(room.clone(), message.clone(), |m| {
+                    m.delivery = Delivery::Sending { progress_percent: None }
+                });
+                self.delay(2250, Delayed::Delivery(room, message, 5))
+            }
             DiscardFailed { room, message } => self.history(room, |items| {
                 items.retain(|i| !matches!(i,TimelineItem::Message(m) if m.id==message))
             }),
@@ -959,6 +988,54 @@ impl Backend for Demo {
         self.media.clone()
     }
     fn send(&self, request: RequestId, command: Command) {
+        if flag("lento") || flag("recusar") {
+            match &command {
+                Command::ToggleReaction { room, message, .. }
+                | Command::DeleteMessage { room, message, .. }
+                | Command::EditMessage { room, message, .. } => {
+                    let mut old = None;
+                    self.edit(room.clone(), message.clone(), |m| {
+                        old = Some(Arc::new(m.clone()));
+                        match &command {
+                            Command::ToggleReaction { key, .. } => {
+                                let mut v = m.reactions.to_vec();
+                                if let Some(r) = v.iter_mut().find(|r| r.key == *key) {
+                                    r.mine = !r.mine;
+                                    r.pending = true;
+                                    let mut users = r.people.to_vec();
+                                    if r.mine {
+                                        users.push(user(4))
+                                    } else {
+                                        users.retain(|v| v.id != user(4).id)
+                                    }
+                                    r.people = users.into()
+                                } else {
+                                    v.push(Reaction {
+                                        key: key.clone(),
+                                        pending: true,
+                                        mine: true,
+                                        people: Arc::from([user(4)]),
+                                    })
+                                }
+                                m.reactions = v.into()
+                            }
+                            Command::EditMessage { text, .. } => {
+                                m.body = Body::Text(text.clone());
+                                m.change = Some(Change::Editing)
+                            }
+                            Command::DeleteMessage { .. } => m.change = Some(Change::Deleting),
+                            _ => {}
+                        }
+                    });
+                    if let Some(old) = old {
+                        let room = room.clone();
+                        self.delay(3000, Delayed::Commit(request, command, room, old));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
         if flag("lento") {
             self.delay(3000, Delayed::Request(request, command))
         } else {
@@ -980,23 +1057,44 @@ impl Demo {
                     self.emit(Event::Finished { request, result: Ok(Outcome::Done) })
                 }
                 Delayed::Request(id, cmd) => self.execute(id, cmd),
+                Delayed::Commit(id, cmd, room, old) => {
+                    self.edit(room, old.id.clone(), |m| *m = old.as_ref().clone());
+                    if flag("recusar") {
+                        self.emit(Event::Finished {
+                            request: id,
+                            result: Err(Failure::new(FailureKind::PermissionDenied, "demo")),
+                        });
+                    } else {
+                        self.execute(id, cmd)
+                    }
+                }
                 Delayed::Microphone(room) => {
                     if self.call.borrow().as_ref().is_some_and(|c| c.room == room) {
                         self.change_call(|c| Arc::make_mut(&mut c.participants)[0].microphone = c.microphone)
                     }
                 }
-                Delayed::Delivery(room, id, n) => self.edit(room, id, |m| {
-                    if n >= 4 {
-                        m.event = Some(EventId::new(m.id.as_str()));
+                Delayed::Delivery(room, id, n) => {
+                    if n >= 5 {
+                        if let Some(r) = self.rooms.borrow_mut().iter_mut().find(|r| r.id == room)
+                            && let Some(preview) = &mut Arc::make_mut(r).latest
+                        {
+                            preview.pending = false
+                        }
+                        self.refresh_rooms()
                     }
-                    m.delivery = match n {
-                        5 => Delivery::Read { by: 1 },
-                        4 => Delivery::Sent,
-                        _ => Delivery::Sending {
-                            progress_percent: (!matches!(m.body, Body::Text(_))).then_some(n * 25),
-                        },
-                    };
-                }),
+                    self.edit(room, id, |m| {
+                        if n >= 5 {
+                            m.event = Some(EventId::new(m.id.as_str()));
+                        }
+                        m.delivery = match n {
+                            6 => Delivery::Read { by: 1 },
+                            5 => Delivery::Sent,
+                            _ => Delivery::Sending {
+                                progress_percent: (!matches!(m.body, Body::Text(_))).then_some(n * 25),
+                            },
+                        };
+                    })
+                }
             }
         }
     }

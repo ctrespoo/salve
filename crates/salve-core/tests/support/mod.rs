@@ -20,6 +20,8 @@ pub struct State {
     pub session: Option<SessionState>,
     pub connection: Option<Connection>,
     pub rooms: Vec<Arc<Room>>,
+    /// Todos os retratos de salas, para conferir o que apareceu no caminho.
+    pub room_history: Vec<Arc<[Arc<Room>]>>,
     pub communities: Vec<Arc<Community>>,
     pub timelines: HashMap<RoomId, Arc<Timeline>>,
     pub members: HashMap<RoomId, Arc<[Member]>>,
@@ -104,7 +106,10 @@ impl Device {
                 Event::Connection(connection) => state.connection = Some(connection),
                 Event::Security(security) => state.security = Some(security),
                 Event::Verification(verification) => state.verification = verification,
-                Event::Rooms(rooms) => state.rooms = rooms.to_vec(),
+                Event::Rooms(rooms) => {
+                    state.rooms = rooms.to_vec();
+                    state.room_history.push(rooms);
+                }
                 Event::Communities(communities) => state.communities = communities.to_vec(),
                 Event::Members { room, members } => {
                     state.members.insert(room, members);
@@ -152,6 +157,12 @@ impl Device {
         request
     }
 
+    /// Se o pedido já foi respondido.
+    pub fn finished(&mut self, request: RequestId) -> bool {
+        self.pump();
+        self.state.finished.contains_key(&request)
+    }
+
     pub fn result(&mut self, request: RequestId) -> Result<Outcome, Failure> {
         self.wait("Finished", |state| {
             state.finished.get(&request).and_then(|results| results.first().cloned())
@@ -174,6 +185,10 @@ impl Device {
     pub fn room(&mut self, command: Command) -> RoomId {
         match self.ok(command) {
             Outcome::Room(room) => room,
+            Outcome::Community { id, missing } => {
+                assert!(missing.is_empty(), "canais que faltaram: {missing:?}");
+                id
+            }
             other => panic!("esperava uma sala, veio {other:?}"),
         }
     }
@@ -255,15 +270,24 @@ impl Raw {
     }
 
     pub fn message(&mut self, room: &RoomId, content: Value) -> EventId {
-        self.sent += 1;
-        let stamp = std::time::UNIX_EPOCH.elapsed().expect("relógio").as_nanos();
-        let path = format!("/rooms/{}/send/m.room.message/{stamp}{}", room.as_str(), self.sent);
-        let response = request("PUT", &path, &self.token, &content);
-        EventId::new(response["event_id"].as_str().expect("evento"))
+        self.send(room, "m.room.message", content)
     }
 
     pub fn text(&mut self, room: &RoomId, body: &str) -> EventId {
         self.message(room, json!({ "msgtype": "m.text", "body": body }))
+    }
+
+    pub fn reaction(&mut self, room: &RoomId, event: &EventId, key: &str) {
+        let relation = json!({ "rel_type": "m.annotation", "event_id": event.as_str(), "key": key });
+        self.send(room, "m.reaction", json!({ "m.relates_to": relation }));
+    }
+
+    pub fn send(&mut self, room: &RoomId, kind: &str, content: Value) -> EventId {
+        self.sent += 1;
+        let stamp = std::time::UNIX_EPOCH.elapsed().expect("relógio").as_nanos();
+        let path = format!("/rooms/{}/send/{kind}/{stamp}{}", room.as_str(), self.sent);
+        let response = request("PUT", &path, &self.token, &content);
+        EventId::new(response["event_id"].as_str().expect("evento"))
     }
 
     pub fn get(&self, path: &str) -> Value {

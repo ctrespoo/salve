@@ -173,7 +173,9 @@ pub(crate) async fn start_direct(session: &Session, user: &UserId) -> Result<Out
     request.is_direct = true;
     // Os dois com o mesmo poder, como em qualquer conversa privada.
     request.preset = Some(RoomPreset::TrustedPrivateChat);
+    let _creating = session.creating();
     let room = session.client.create_room(request).await.map_err(error::sdk)?;
+    session.direct_hints.borrow_mut().insert(room.room_id().to_owned(), user.clone());
     created.insert(user, room.room_id().to_owned());
     let _ = session.rooms_dirty.unbounded_send(None);
     Ok(Outcome::Room(RoomId::new(room.room_id().as_str())))

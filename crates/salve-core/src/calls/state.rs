@@ -2,7 +2,7 @@
 
 use super::{
     keys::MediaKey,
-    membership::{Member, Own, Published, now_ms},
+    membership::{self, Announced, Member, now_ms},
 };
 use futures_channel::oneshot;
 use matrix_sdk::{
@@ -15,7 +15,7 @@ use salve_api::{
 };
 use salve_calls::TrackSource;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
     rc::Rc,
     sync::Arc,
@@ -80,9 +80,6 @@ pub(super) fn default_volume(user: &OwnedUserId, me: &OwnedUserId) -> u16 {
     if user == me { 0 } else { 100 }
 }
 
-/// Participação publicada, compartilhada com as tarefas que a escrevem.
-pub(super) type Announced = Rc<RefCell<Option<(Own, Published)>>>;
-
 pub(super) struct Active {
     pub(super) generation: u64,
     pub(super) room: Room,
@@ -96,11 +93,13 @@ pub(super) struct Active {
     /// Toque enviado por este aparelho, que uma recusa precisa referenciar.
     pub(super) notification: Rc<RefCell<Option<OwnedEventId>>>,
     pub(super) join_reply: Option<Reply>,
-    /// Saiu: as tarefas em andamento não publicam mais nada.
-    pub(super) cancelled: Rc<Cell<bool>>,
     pub(super) announced: Announced,
-    pub(super) heartbeat_busy: bool,
-    pub(super) restart_at: i64,
+    /// Há uma escrita da participação em curso.
+    pub(super) writing: bool,
+    /// Antes deste instante uma escrita que falhou não é repetida.
+    pub(super) write_at: i64,
+    /// Por que a participação não está publicada.
+    pub(super) write_failure: Option<Failure>,
     /// Momento da própria entrada, visto no estado da sala.
     pub(super) joined_ts: Option<i64>,
     /// Quando a entrada começou, para desistir de uma primeira conexão que não vem.
@@ -121,6 +120,9 @@ pub(super) struct Active {
     pub(super) duplicates: u32,
     /// Conexão e identidade de quem o SFU diz estar lá.
     pub(super) present: HashSet<(String, String)>,
+    /// Quem falta no SFU por um motivo passageiro (acabou de chegar ou de sumir de lá), e até
+    /// quando isso é normal.
+    pub(super) arriving: HashMap<String, i64>,
     /// Aparelhos que avisaram não estar ouvindo.
     pub(super) deaf_peers: HashSet<String>,
     pub(super) connected_at_ms: Option<i64>,
@@ -160,21 +162,46 @@ impl Active {
         self.room.room_id().to_owned()
     }
 
-    /// Há onde publicar.
-    pub(super) fn connected(&self) -> bool {
-        let link = self.focus.as_ref().and_then(|focus| self.links.get(focus));
-        link.is_some_and(|(link, _)| *link == Link::Connected)
+    fn focus_link(&self) -> Option<&(Link, Retry)> {
+        self.focus.as_ref().and_then(|focus| self.links.get(focus))
+    }
+
+    /// Há onde publicar: o SFU deste aparelho está conectado.
+    pub(super) fn linked(&self) -> bool {
+        self.focus_link().is_some_and(|(link, _)| *link == Link::Connected)
+    }
+
+    /// Há onde publicar e os outros veem a participação deste aparelho.
+    pub(super) fn connected(&self, now: i64) -> bool {
+        self.linked() && self.announced.borrow().holds(now)
+    }
+
+    /// A mídia já foi aberta nesta conexão. Uma participação que falha por um instante não a fecha.
+    pub(super) fn live(&self) -> bool {
+        self.linked() && self.connected_at_ms.is_some()
+    }
+
+    /// Se o SFU pode dizer que o dono desta participação está lá. Sem a conexão deste aparelho não
+    /// há como saber.
+    fn reaches(&self, member: &Member) -> bool {
+        let service = membership::publishing_focus(member, &self.members);
+        let link = service.and_then(|service| self.links.get(service));
+        self.linked() && link.is_some_and(|(link, _)| matches!(link, Link::Connected | Link::Alias))
     }
 
     /// Passou do tempo de esperar pela conexão em que este aparelho publica.
     pub(super) fn gave_up(&mut self, now: i64) -> bool {
-        if self.connected() {
+        if self.connected(now) {
             self.lost_since = None;
             return false;
         }
-        if self.connected_at_ms.is_none() {
-            let link = self.focus.as_ref().and_then(|focus| self.links.get(focus));
-            let attempts = link.map_or(0, |(_, retry)| retry.attempts);
+        // Com o SFU no ar, a participação que não se confirma tem o prazo de uma reconexão.
+        if self.connected_at_ms.is_none() && !self.linked() {
+            // Até o token chegar valem os limites dos pedidos.
+            if self.focus.is_none() {
+                return false;
+            }
+            let attempts = self.focus_link().map_or(0, |(_, retry)| retry.attempts);
             return now - self.started_ms >= CONNECT_LIMIT_MS || attempts >= CONNECT_ATTEMPTS;
         }
         now - *self.lost_since.get_or_insert(now) >= RECONNECT_LIMIT_MS
@@ -188,14 +215,14 @@ impl Active {
     }
 
     fn phase(&self) -> CallPhase {
-        let link = self.focus.as_ref().and_then(|focus| self.links.get(focus));
-        match link.map(|(link, _)| *link) {
+        match self.focus_link().map(|(link, _)| *link) {
+            // Antes da primeira conexão não há o que reconectar.
+            _ if self.connected_at_ms.is_none() => CallPhase::Connecting,
+            Some(Link::Connected) if !self.connected(now_ms()) => CallPhase::Reconnecting,
             Some(Link::Connected) if self.ringing_until.is_some() && self.members.is_empty() => {
                 CallPhase::Ringing
             }
             Some(Link::Connected) => CallPhase::Connected,
-            // Antes da primeira conexão não há o que reconectar.
-            _ if self.connected_at_ms.is_none() => CallPhase::Connecting,
             Some(Link::Reconnecting | Link::Waiting { .. } | Link::Fetching) => CallPhase::Reconnecting,
             // O endereço em que se publica nunca é um apelido.
             Some(Link::Connecting | Link::Alias) | None => CallPhase::Connecting,
@@ -213,6 +240,7 @@ impl Active {
         identity: &str,
         volumes: &HashMap<OwnedUserId, u16>,
         (user, own_user): (&OwnedUserId, &OwnedUserId),
+        known: bool,
     ) -> Participant {
         let me = identity == self.identity;
         let microphone = if me {
@@ -245,9 +273,11 @@ impl Active {
             share,
             deafened: if me { self.deafened } else { self.deaf_peers.contains(identity) },
             connected: if me {
-                self.connected()
+                self.connected(now_ms())
             } else {
-                self.present.iter().any(|(_, who)| who == identity)
+                !known
+                    || self.present.iter().any(|(_, who)| who == identity)
+                    || self.arriving.get(identity).is_some_and(|until| now_ms() < *until)
             },
             undecryptable: !me && self.undecryptable(identity, now_ms()),
             // Este aparelho não se ouve: o volume dele não muda com o dos outros da conta.
@@ -263,11 +293,12 @@ impl Active {
                 avatar: None,
             })
         };
-        let own = self.participant(person(me.0), me.1, &self.identity, volumes, (me.0, me.0));
+        let own = self.participant(person(me.0), me.1, &self.identity, volumes, (me.0, me.0), true);
         let others = self.members.iter().map(|member| {
             let identity = member.identity();
             let users = (&member.user, me.0);
-            self.participant(person(&member.user), member.device.as_str(), &identity, volumes, users)
+            let (device, known) = (member.device.as_str(), self.reaches(member));
+            self.participant(person(&member.user), device, &identity, volumes, users, known)
         });
         Call {
             room: RoomId::new(self.room.room_id().as_str()),

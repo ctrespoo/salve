@@ -173,6 +173,8 @@ enum Wire {
         connection: String,
         failure: Option<String>,
         duplicate: bool,
+        #[serde(default)]
+        refused: bool,
     },
     ParticipantJoined {
         connection: String,
@@ -288,11 +290,14 @@ fn translate(wire: Wire, speaking: &mut Speaking) -> Option<EngineEvent> {
         Wire::Connected { connection: id } => EngineEvent::Connected(connection(&id)),
         Wire::Reconnecting { connection: id } => EngineEvent::Reconnecting(connection(&id)),
         Wire::Reconnected { connection: id } => EngineEvent::Reconnected(connection(&id)),
-        Wire::Disconnected { connection: id, failure, duplicate } => EngineEvent::Disconnected {
-            duplicate,
-            connection: connection(&id),
-            failure: failure.map(|detail| Failure::new(FailureKind::ConnectionLost, detail)),
-        },
+        Wire::Disconnected { connection: id, failure, duplicate, refused } => {
+            let kind = if refused { FailureKind::ServerUnavailable } else { FailureKind::ConnectionLost };
+            EngineEvent::Disconnected {
+                duplicate,
+                connection: connection(&id),
+                failure: failure.map(|detail| Failure::new(kind, detail)),
+            }
+        }
         Wire::ParticipantJoined { connection: id, participant: who } => {
             EngineEvent::ParticipantJoined { connection: connection(&id), participant: participant(&who) }
         }

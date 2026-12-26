@@ -147,11 +147,10 @@ fn a_channel_that_fails_is_reported_and_leaves_no_nameless_room() {
     ana.online();
 
     let command = community("Meio", true);
-    let failure = ana.call(command).expect_err("o canal de voz foi recusado");
-    assert!(failure.detail.contains("comunidade criada"), "{failure}");
-    let club = ana.wait("comunidade", |state| {
-        state.communities.iter().find(|c| &*c.name == "Meio").map(|c| c.id.clone())
-    });
+    // Os canais são criados juntos: o recusado é o que chegar por último.
+    let outcome = ana.ok(command);
+    let Outcome::Community { id: club, missing } = outcome else { panic!("{outcome:?}") };
+    assert_eq!(missing.len(), 1, "{missing:?}");
     pause(3);
     ana.wait("nada", |_| Some(()));
     assert_eq!(channel_names(&ana, &club).len(), 2);

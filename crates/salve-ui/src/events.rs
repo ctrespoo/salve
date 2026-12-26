@@ -1,46 +1,8 @@
 use super::*;
 
-// O núcleo só fornece o nome do canal em Failure.detail, sem ID da comunidade.
-fn missing_channel(detail: &str) -> Option<&str> {
-    detail
-        .strip_prefix("comunidade criada, mas o canal ")?
-        .split_once(" não:")
-        .map(|(name, _)| name)
-        .filter(|name| !name.is_empty())
-}
-#[test]
-fn only_partial_creation_identifies_a_missing_channel() {
-    assert_eq!(
-        missing_channel("comunidade criada, mas o canal Sala de voz não: timeout"),
-        Some("Sala de voz")
-    );
-    assert_eq!(missing_channel("não foi possível criar a comunidade"), None);
-}
 pub(super) struct PartialSpace {
     pub name: Arc<str>,
-    pub channel: String,
-    pub before: Option<Communities>,
-}
-impl Salve {
-    fn reveal_partial(&mut self, w: &mut Window, cx: &mut Cx) {
-        if self.dialog.is_some() {
-            return;
-        }
-        let Some(partial) = &mut self.desk.partial else { return };
-        let Some(before) = &partial.before else { return };
-        let mut found = self.communities.iter().filter(|space| {
-            space.name == partial.name
-                && space.membership == Membership::Joined
-                && !before.iter().any(|s| s.id == space.id)
-        });
-        if let Some(space) = found.next()
-            && found.next().is_none()
-        {
-            let id = space.id.clone();
-            partial.before = None;
-            self.choose_space(id, w, cx);
-        }
-    }
+    pub missing: String,
 }
 
 pub(super) fn active(w: &Window) -> bool {
@@ -251,7 +213,12 @@ impl Salve {
             }
             Event::Connection(v) => {
                 if v == Connection::Online && self.connection != v {
-                    self.media.failed.clear()
+                    self.media.failed.clear();
+                }
+                if v == Connection::Online
+                    && matches!(self.error, Some(FailureKind::Offline | FailureKind::ConnectionLost))
+                {
+                    self.error = None
                 }
                 self.connection = v
             }
@@ -264,7 +231,22 @@ impl Salve {
                     self.close(w, cx)
                 }
             }
-            Event::Rooms(rooms) => {
+            Event::Rooms(mut rooms) => {
+                // Durante a aceitação, o vínculo m.direct pode vir em outro sync.
+                for old in self.rooms.iter().filter(|r| {
+                    matches!(r.kind, RoomKind::Direct { .. })
+                        && (matches!(r.membership, Membership::Invited { .. })
+                            || self.pending(|cmd| matches!(cmd, Command::Join(id) if id == &r.id)))
+                }) {
+                    if let Some(i) = rooms.iter().position(|r| {
+                        r.id == old.id && r.kind == RoomKind::Group && r.membership == Membership::Joined
+                    }) {
+                        let room = Arc::make_mut(&mut Arc::make_mut(&mut rooms)[i]);
+                        room.kind = old.kind.clone();
+                        room.avatar = room.avatar.clone().or_else(|| old.avatar.clone());
+                        room.name = old.name.clone();
+                    }
+                }
                 if self
                     .chat
                     .as_ref()
@@ -298,13 +280,11 @@ impl Salve {
                     }
                 }
                 if self.chat.is_none()
+                    && self.form.previous_rooms.is_none()
                     && self.desk.arriving.is_none()
                     && self.community.is_none()
                     && !self.narrow()
-                    && let Some(room) = self
-                        .rooms
-                        .iter()
-                        .find(|r| matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Group))
+                    && let Some(room) = self.rooms.iter().find(|r| self.list_chat(r))
                 {
                     self.select_chat(Some(room.id.clone()), w, cx)
                 }
@@ -317,8 +297,15 @@ impl Salve {
                         self.space(id).is_some_and(|s| matches!(s.membership, Membership::Invited { .. }))
                     })
                     .cloned();
+                let was_invitation = matches!(&self.dialog, Some(Dialog::Room(id))
+                    if self.space(id).is_some_and(|s| matches!(s.membership, Membership::Invited { .. })));
                 self.communities = v;
-                self.reveal_partial(w, cx);
+                if was_invitation
+                    && matches!(&self.dialog, Some(Dialog::Room(id))
+                    if self.space(id).is_none_or(|s| s.membership == Membership::Joined))
+                {
+                    self.close(w, cx);
+                }
                 if let Some(id) = pending
                     && self.space(&id).is_some_and(|c| c.membership == Membership::Joined)
                 {
@@ -452,7 +439,9 @@ impl Salve {
                     )
                 }
             }
-            Event::CallNotAnswered { room, reason } => self.unanswered = Some((room, reason)),
+            Event::CallNotAnswered { room, reason } => {
+                self.unanswered = Some((room, reason, self.platform.now_ms() + 5000))
+            }
             Event::Ignored(list) => self.desk.ignored = list,
             Event::CallFailed { room, failure } => {
                 self.requests
@@ -522,22 +511,27 @@ impl Salve {
                     image.remove_asset(cx)
                 }
                 self.requests.echoed.remove(&request);
+                if result.is_ok()
+                    && let Some((kind, _)) = self.desk.rejected
+                    && self.requests.jobs.get_mut().iter().any(|j| {
+                        j.id == request
+                            && matches!(
+                                (kind, &j.cmd),
+                                (Mutation::Edit, Command::EditMessage { .. })
+                                    | (Mutation::Delete, Command::DeleteMessage { .. })
+                                    | (Mutation::Reaction, Command::ToggleReaction { .. })
+                                    | (Mutation::Forward, Command::Forward { .. })
+                            )
+                    })
+                {
+                    self.desk.rejected = None
+                }
                 self.complete_job(request, result.is_ok());
                 let Some(pending) = self.requests.finish(request) else { return };
                 let form = self.form.pending.contains(&request);
-                if form
-                    && let Err(f) = &result
-                    && let Some(channel) = missing_channel(&f.detail)
-                    && let Some((name, before)) = self.form.creating.take()
-                {
-                    self.close(w, cx);
-                    self.desk.partial =
-                        Some(PartialSpace { name, channel: channel.to_owned(), before: Some(before) });
-                    self.reveal_partial(w, cx);
-                    return;
-                }
                 if form && result.is_err() {
                     self.form.failed = true;
+                    self.form.previous_rooms = None;
                     self.desk.saved_until = 0
                 }
                 self.form.pending.retain(|r| *r != request);
@@ -557,6 +551,8 @@ impl Salve {
                 match result {
                     Ok(v) => self.outcome(pending, v, w, cx),
                     Err(f) => match pending {
+                        Pending::Change(change) => self.desk.rejected = Some((change, f.kind)),
+                        Pending::Forward => self.desk.rejected = Some((Mutation::Forward, f.kind)),
                         Pending::Page(room, forward) => {
                             if let Some(t) = self.timeline.as_mut().filter(|t| t.room == room)
                                 && self
@@ -635,8 +631,12 @@ impl Salve {
                             if self.chat.as_ref() == Some(&room) {
                                 self.desk.to_live = false
                             }
+                            if matches!(draft.mode, Compose::Edit(..)) {
+                                self.desk.rejected = Some((Mutation::Edit, f.kind))
+                            } else {
+                                self.error = Some(f.kind)
+                            }
                             self.failed_post(room, draft, w, cx);
-                            self.error = Some(f.kind)
                         }
                         _ => self.error = Some(f.kind),
                     },
@@ -684,8 +684,31 @@ impl Salve {
         }
     }
 
+    // O vínculo com a comunidade pode chegar um sync depois da sala.
+    pub(super) fn destination_ready(&self, id: &RoomId, parent: Option<&RoomId>) -> bool {
+        if let Some(parent) = parent {
+            return self.room(id).is_some_and(|r| {
+                matches!(r.kind, RoomKind::Text | RoomKind::Announcements | RoomKind::Voice)
+            }) && self
+                .space(parent)
+                .is_some_and(|s| s.categories.iter().any(|cat| cat.channels.iter().any(|c| c.id == *id)));
+        }
+        self.room(id).is_some() || self.space(id).is_some()
+    }
     pub(super) fn outcome(&mut self, op: Pending, v: Outcome, w: &mut Window, cx: &mut Cx) {
         match v {
+            Outcome::Community { id, missing } => {
+                if !matches!(op, Pending::Navigate(_)) {
+                    return;
+                }
+                self.desk.partial = self
+                    .form
+                    .creating
+                    .take()
+                    .filter(|_| !missing.is_empty())
+                    .map(|name| PartialSpace { name, missing: missing.join(", ") });
+                self.outcome(op, Outcome::Room(id), w, cx)
+            }
             Outcome::Messages(found) => {
                 if let Pending::Results(room, n) = op
                     && self.chat.as_ref() == Some(&room)
@@ -746,8 +769,7 @@ impl Salve {
             Outcome::Room(id) => {
                 self.close(w, cx);
                 if let Pending::Navigate(parent) = &op
-                    && self.room(&id).is_none()
-                    && self.space(&id).is_none()
+                    && !self.destination_ready(&id, parent.as_ref())
                 {
                     self.page(Page::Chat, w, cx);
                     self.desk.pane = None;
@@ -873,6 +895,8 @@ impl Salve {
             DeviceNotFound => t.no_device,
             ShareSourceClosed => t.source_closed,
             ConnectionLost => t.lost,
+            OpenedElsewhere => t.moved_detail,
+            ServerUnavailable => t.server_down,
             Storage => t.storage,
             Unexpected => t.unexpected,
         }

@@ -7,7 +7,7 @@ use crate::{
     media::MediaRegistry,
     notify, people,
     presence::{self, Presences},
-    rooms, search, security,
+    queue, rooms, search, security,
     timeline::Timelines,
 };
 use futures_channel::mpsc::{self, UnboundedSender};
@@ -15,6 +15,7 @@ use futures_util::{StreamExt, future::AbortHandle, pin_mut, select};
 use matrix_sdk::{
     Client, SessionChange,
     authentication::{matrix::MatrixSession, oauth::OAuthSession},
+    config::RequestConfig,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     ruma::{MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId},
     sleep::sleep,
@@ -27,7 +28,7 @@ use salve_api::{Account, Connection, DeviceId, Event, Failure, FailureKind, Medi
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -80,11 +81,15 @@ pub(crate) enum Server<'a> {
 
 /// Cria o cliente. Sem `store`, tudo fica em memória (descoberta e cadastro).
 pub(crate) async fn build_client(ctx: &Ctx, server: Server<'_>, store: Option<&StoreRef>) -> Result<Client> {
-    let builder = Client::builder().handle_refresh_tokens().with_encryption_settings(EncryptionSettings {
-        auto_enable_cross_signing: true,
-        auto_enable_backups: true,
-        backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
-    });
+    let builder = Client::builder()
+        .handle_refresh_tokens()
+        // Sem limite, um provedor com erro 5xx deixaria o pedido sem resposta para sempre.
+        .request_config(RequestConfig::new().retry_limit(3))
+        .with_encryption_settings(EncryptionSettings {
+            auto_enable_cross_signing: true,
+            auto_enable_backups: true,
+            backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+        });
     let builder = match server {
         Server::Typed(input) => {
             let input = input.trim();
@@ -254,6 +259,13 @@ pub(crate) struct Session {
     /// Uma conversa privada é aberta por vez; guarda as criadas antes de o `m.direct` voltar do
     /// servidor, para um segundo clique não criar outra.
     pub(crate) directs: futures_util::lock::Mutex<HashMap<OwnedUserId, OwnedRoomId>>,
+    /// Com quem é a conversa privada que o `m.direct` ainda não conta: criada ou aceita agora.
+    pub(crate) direct_hints: RefCell<HashMap<OwnedRoomId, OwnedUserId>>,
+    /// Criações em andamento: até terminarem não se sabe o que são as salas que aparecem.
+    pub(crate) creating: Cell<u32>,
+    /// Canais criados que ainda não constam na comunidade.
+    pub(crate) unlisted: RefCell<HashSet<OwnedRoomId>>,
+    pub(crate) waiters: queue::Waiters,
     /// Só mensagens a partir daqui geram aviso.
     pub(crate) started: MilliSecondsSinceUnixEpoch,
     pub(crate) presence: Presences,
@@ -290,6 +302,7 @@ impl Session {
         }
         self.timelines.clear();
         self.verifications.clear();
+        self.waiters.clear();
     }
 
     pub(crate) async fn shutdown(&self) {
@@ -394,6 +407,10 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
         closed: Cell::new(false),
         send_order: Default::default(),
         directs: Default::default(),
+        direct_hints: RefCell::default(),
+        creating: Cell::new(0),
+        unlisted: RefCell::default(),
+        waiters: Default::default(),
         started: MilliSecondsSinceUnixEpoch::now(),
         presence,
         ignored: RefCell::default(),
@@ -414,7 +431,8 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
     people::watch_ignored(ctx, &session).await;
     presence::watch(ctx, &session, pokes);
     session.spawn(ctx, watch_session_changes(Rc::clone(ctx), Rc::clone(&session), session_changes));
-    session.spawn(ctx, watch_send_queue(Rc::clone(&session)));
+    let updates = session.client.send_queue().subscribe();
+    session.spawn(ctx, queue::watch(Rc::clone(&session), updates));
     session.spawn(ctx, watch_connection(Rc::clone(&session), fresh));
     session.sync.start().await;
 
@@ -495,27 +513,6 @@ async fn watch_session_changes(ctx: Rc<Ctx>, session: Rc<Session>, mut changes: 
                 return;
             }
             Err(RecvError::Lagged(_)) => session.persist(&ctx),
-            Err(RecvError::Closed) => return,
-        }
-    }
-}
-
-/// Um erro de rede desliga a fila da sala; religa depois de uma pausa.
-async fn watch_send_queue(session: Rc<Session>) {
-    let mut errors = session.client.send_queue().subscribe_errors();
-    loop {
-        match errors.recv().await {
-            Ok(failed) => {
-                log::warn!("envio pendente em {}: {}", failed.room_id, failed.error);
-                session.timelines.refresh();
-                if failed.is_recoverable {
-                    sleep(Duration::from_secs(5)).await;
-                    if let Some(room) = session.client.get_room(&failed.room_id) {
-                        room.send_queue().set_enabled(true);
-                    }
-                }
-            }
-            Err(RecvError::Lagged(_)) => {}
             Err(RecvError::Closed) => return,
         }
     }

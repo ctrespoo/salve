@@ -5,7 +5,7 @@ use crate::{
     error::{self, Result},
     formatted::{self, Names, Style},
     manage::{parse_event, parse_room},
-    mentions,
+    mentions, queue, reaction,
     rooms::{self, now_ms},
     session::Session,
 };
@@ -22,8 +22,13 @@ use matrix_sdk::{
         EventId, OwnedEventId, OwnedRoomId, OwnedUserId, UserId,
         api::client::receipt::create_receipt::v3::ReceiptType,
         events::{
-            RedactContent, RedactedStateEventContent, StateEventContentChange, StaticStateEventContent,
-            room::{MediaSource, message::MessageType},
+            AnySyncMessageLikeEvent, AnySyncTimelineEvent, Mentions, RedactContent,
+            RedactedStateEventContent, StateEventContentChange, StaticStateEventContent,
+            relation::RelationType,
+            room::{
+                MediaSource,
+                message::{MessageType, Relation},
+            },
         },
     },
     sleep::sleep,
@@ -37,8 +42,8 @@ use matrix_sdk_ui::{
     },
 };
 use salve_api::{
-    Body, CallOutcome, Delivery, Event, Failure, FailureKind, History, Media, Message, MessageId, Notice,
-    Outcome, Person, PreviewContent, Reaction, Reply, RoomId, TimelineItem, UserId as PersonId,
+    Body, CallOutcome, Change, Delivery, Event, Failure, FailureKind, History, Media, Message, MessageId,
+    Notice, Outcome, Person, PreviewContent, Reaction, Reply, RoomId, TimelineItem, UserId as PersonId,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -50,7 +55,7 @@ use std::{
 };
 use tokio::sync::{broadcast::error::RecvError, watch};
 
-mod call;
+pub(crate) mod call;
 
 const PAGE: u16 = 30;
 /// Máximo de idas ao histórico em um pedido.
@@ -341,7 +346,8 @@ impl Session {
     }
 
     fn pagination_failure(&self, error: &matrix_sdk_ui::timeline::Error) -> Failure {
-        let kind = if self.online.get() { FailureKind::Unexpected } else { FailureKind::Offline };
+        // Com a conexão de pé, quem falhou em entregar o histórico foi o provedor.
+        let kind = if self.online.get() { FailureKind::ServerUnavailable } else { FailureKind::Offline };
         Failure::new(kind, error.to_string())
     }
 
@@ -425,6 +431,10 @@ struct Cached {
     readers: u32,
     can_redact: bool,
     pinned: bool,
+    /// Há uma mensagem recusada antes: esta não sai da fila sozinha.
+    blocked: bool,
+    /// Chaves das reações que esta conta está retirando deste evento.
+    leaving: Vec<String>,
     item: TimelineItem,
 }
 
@@ -533,6 +543,12 @@ async fn snapshot(
     let mut next_cache = HashMap::with_capacity(items.len());
     let mut missing = Vec::new();
     let mut reached_start = false;
+    let pending = queue::pending(room).await;
+    let leaving = match me {
+        Some(me) => reaction::leaving(room, me, &pending).await,
+        None => Vec::new(),
+    };
+    let mut blocked = false;
     // Quando o primeiro toque em curso vence.
     let mut expires = None;
     for (index, item) in items.iter().enumerate() {
@@ -562,8 +578,23 @@ async fn snapshot(
             let until = call::outcome(&items, event, false, now_ms()).1;
             expires = expires.into_iter().chain(until).min();
         }
-        let cached = cache.remove(&key).filter(|cached| {
+        let leaving: Vec<String> = leaving
+            .iter()
+            .filter(|(target, _)| {
+                item.as_event().and_then(EventTimelineItem::event_id).is_some_and(|id| id == target)
+            })
+            .map(|(_, key)| key.clone())
+            .collect();
+        let previous = cache.remove(&key);
+        // A linha do tempo já mostra como apagado o que o provedor ainda pode recusar apagar.
+        let before = previous.as_ref().and_then(|cached| match &cached.item {
+            TimelineItem::Message(message) if message.body != Body::Deleted => Some(Arc::clone(message)),
+            _ => None,
+        });
+        let cached = previous.filter(|cached| {
             ringing.is_none()
+                && cached.blocked == blocked
+                && cached.leaving == leaving
                 && Arc::ptr_eq(&cached.source, item)
                 && cached.online == online
                 && cached.readers == readers[index]
@@ -573,8 +604,18 @@ async fn snapshot(
         let cached = match cached {
             Some(cached) => cached,
             None => {
-                let context = Context { session, room, items: &items, ids: &ids, online, can_redact };
-                let Some(translation) = context.item(item, &key, readers[index], is_pinned).await else {
+                let context = Context {
+                    session,
+                    room,
+                    items: &items,
+                    ids: &ids,
+                    online,
+                    can_redact,
+                    blocked,
+                    leaving: &leaving,
+                };
+                let Some(translation) = context.item(item, &key, readers[index], is_pinned, before).await
+                else {
                     continue;
                 };
                 Cached {
@@ -583,10 +624,18 @@ async fn snapshot(
                     readers: readers[index],
                     can_redact,
                     pinned: is_pinned,
+                    blocked,
+                    leaving,
                     item: translation,
                 }
             }
         };
+        // Os envios pendentes ficam no fim, na ordem da fila.
+        if let Some(event) = item.as_event()
+            && matches!(event.send_state(), Some(EventSendState::SendingFailed { is_recoverable: false, .. }))
+        {
+            blocked = true;
+        }
         translated.push(cached.item.clone());
         next_cache.insert(key, cached);
     }
@@ -628,10 +677,24 @@ struct Context<'a> {
     ids: &'a HashMap<&'a matrix_sdk::ruma::EventId, &'a str>,
     online: bool,
     can_redact: bool,
+    blocked: bool,
+    leaving: &'a [String],
+}
+
+/// Se o provedor ainda não aceitou.
+fn unsent(state: Option<&EventSendState>) -> bool {
+    !matches!(state, None | Some(EventSendState::Sent { .. }))
 }
 
 impl Context<'_> {
-    async fn item(&self, item: &SdkItem, key: &str, readers: u32, pinned: bool) -> Option<TimelineItem> {
+    async fn item(
+        &self,
+        item: &SdkItem,
+        key: &str,
+        readers: u32,
+        pinned: bool,
+        before: Option<Arc<Message>>,
+    ) -> Option<TimelineItem> {
         let event = match item.kind() {
             TimelineItemKind::Event(event) => event,
             TimelineItemKind::Virtual(VirtualTimelineItem::DateDivider(day)) => {
@@ -646,8 +709,17 @@ impl Context<'_> {
         let timestamp_ms = i64::from(event.timestamp().0);
         let notice = match event.content() {
             TimelineItemContent::MsgLike(_) | TimelineItemContent::FailedToParseMessageLike { .. } => {
-                let mut message = self.message(event, key, sender, readers).await;
+                let deleting = unsent(event.redaction_send_state());
+                let mut message = match before {
+                    Some(before) if deleting => Arc::unwrap_or_clone(before),
+                    _ => self.message(event, key, sender, readers).await,
+                };
                 message.pinned = pinned;
+                if deleting {
+                    message.change = Some(Change::Deleting);
+                    message.can_edit = false;
+                    message.can_delete = false;
+                }
                 return Some(TimelineItem::Message(Arc::new(message)));
             }
             TimelineItemContent::MembershipChange(change) => {
@@ -715,18 +787,20 @@ impl Context<'_> {
         let (body, edited) = match content {
             TimelineItemContent::MsgLike(like) => match &like.kind {
                 MsgLikeKind::Message(message) => {
-                    // Quem foi citado só pelo identificador aparece com o nome.
-                    let names = rooms::link_names(self.session, self.room, message.msgtype()).await;
-                    let mut body = self.body(message.msgtype(), &names);
-                    let mut text = match &body {
-                        Body::Text(text) => text.to_string(),
-                        _ => String::new(),
-                    };
-                    cited = mentions::read(&mut text, message.msgtype(), message.mentions(), me);
-                    if matches!(body, Body::Text(_)) {
-                        body = Body::Text(text.into());
-                    }
+                    let (body, read) = self.text_body(message.msgtype(), message.mentions()).await;
+                    cited = read;
                     (body, message.is_edited())
+                }
+                // Apagar ainda não aceito, sem o retrato anterior (o aplicativo foi reaberto).
+                MsgLikeKind::Redacted if unsent(event.redaction_send_state()) => {
+                    match self.original(event.event_id()).await {
+                        Some((kind, mentions, edited)) => {
+                            let (body, read) = self.text_body(&kind, mentions.as_ref()).await;
+                            cited = read;
+                            (body, edited)
+                        }
+                        None => (Body::Unsupported, false),
+                    }
                 }
                 MsgLikeKind::Redacted => (Body::Deleted, false),
                 MsgLikeKind::UnableToDecrypt(_) => (Body::Undecryptable, false),
@@ -750,45 +824,12 @@ impl Context<'_> {
             },
             _ => (Body::Unsupported, false),
         };
-        let delivery = match event.send_state() {
-            None | Some(EventSendState::Sent { .. }) => {
-                if event.is_own() && readers > 0 {
-                    Delivery::Read { by: readers }
-                } else {
-                    Delivery::Sent
-                }
-            }
-            Some(EventSendState::NotSentYet { progress }) if self.online => Delivery::Sending {
-                progress_percent: progress.as_ref().and_then(|upload| {
-                    let done = upload.progress.current.checked_mul(100)?;
-                    u8::try_from(done.checked_div(upload.progress.total)?.min(100)).ok()
-                }),
-            },
-            Some(EventSendState::NotSentYet { .. }) => Delivery::Queued,
-            Some(EventSendState::SendingFailed { is_recoverable: true, .. }) => Delivery::Queued,
-            Some(EventSendState::SendingFailed { error, .. }) => {
-                let kind = match error.client_api_error_kind() {
-                    Some(matrix_sdk::ruma::api::error::ErrorKind::Forbidden) => FailureKind::PermissionDenied,
-                    Some(matrix_sdk::ruma::api::error::ErrorKind::TooLarge) => {
-                        FailureKind::FileTooLarge { limit_bytes: None }
-                    }
-                    _ => FailureKind::Unexpected,
-                };
-                Delivery::Failed(Failure::new(kind, error.to_string()))
-            }
-        };
+        let delivery = self.delivery(event, readers);
         let reply_to = match content.in_reply_to() {
             Some(reply) => Some(self.reply(reply.event_id, &reply.event).await),
             None => None,
         };
-        let mut reactions = Vec::new();
-        for (key, by) in event.reactions().iter() {
-            reactions.push(Reaction {
-                key: key.as_str().into(),
-                people: self.people(by.keys()).await,
-                mine: me.is_some_and(|me| by.contains_key(me)),
-            });
-        }
+        let reactions = self.reactions(event).await;
         let mut mentioned = Vec::with_capacity(cited.people.len());
         for (user, name) in &cited.people {
             let person = rooms::person(self.session, self.room, user).await;
@@ -811,6 +852,7 @@ impl Context<'_> {
             reply_to,
             reactions: reactions.into(),
             edited,
+            change: unsent(event.edit_send_state()).then_some(Change::Editing),
             pinned: false,
             mentions: mentioned.into(),
             mentions_me: cited.me,
@@ -819,6 +861,107 @@ impl Context<'_> {
             can_edit: event.is_editable() && !deleted,
             can_delete: !deleted && (event.is_own() || self.can_redact),
         }
+    }
+
+    /// Texto ou mídia de uma mensagem, com quem ela cita.
+    async fn text_body(&self, kind: &MessageType, mentions: Option<&Mentions>) -> (Body, mentions::Cited) {
+        // Quem foi citado só pelo identificador aparece com o nome.
+        let names = rooms::link_names(self.session, self.room, kind).await;
+        let mut body = self.body(kind, &names);
+        let mut text = match &body {
+            Body::Text(text) => text.to_string(),
+            _ => String::new(),
+        };
+        let cited = mentions::read(&mut text, kind, mentions, self.session.client.user_id());
+        if matches!(body, Body::Text(_)) {
+            body = Body::Text(text.into());
+        }
+        (body, cited)
+    }
+
+    /// A mensagem como está guardada, com a última edição, e se houve edição.
+    async fn original(&self, event: Option<&EventId>) -> Option<(MessageType, Option<Mentions>, bool)> {
+        let (cache, _handles) = queue::event_cache(self.room).await.ok()?;
+        let relations = Some(vec![RelationType::Replacement]);
+        let (event, edits) = cache.find_event_with_relations(event?, relations).await.ok()??;
+        let message = |raw: &matrix_sdk::deserialized_responses::TimelineEvent| match raw.raw().deserialize()
+        {
+            Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(message))) => {
+                message.as_original().cloned()
+            }
+            _ => None,
+        };
+        let original = message(&event)?;
+        let edit = edits.iter().rev().filter_map(message).find(|edit| edit.sender == original.sender);
+        Some(match edit.and_then(|edit| edit.content.relates_to) {
+            Some(Relation::Replacement(edit)) => (edit.new_content.msgtype, edit.new_content.mentions, true),
+            _ => (original.content.msgtype, original.content.mentions, false),
+        })
+    }
+
+    fn delivery(&self, event: &EventTimelineItem, readers: u32) -> Delivery {
+        let failed =
+            |error: &matrix_sdk::Error| Delivery::Failed(Failure::new(error::kind(error), error.to_string()));
+        match event.send_state() {
+            None | Some(EventSendState::Sent { .. }) if event.is_own() && readers > 0 => {
+                Delivery::Read { by: readers }
+            }
+            None | Some(EventSendState::Sent { .. }) => Delivery::Sent,
+            Some(EventSendState::NotSentYet { .. }) if self.blocked => Delivery::Failed(Failure::new(
+                FailureKind::Unexpected,
+                "presa atrás de uma mensagem recusada",
+            )),
+            Some(EventSendState::NotSentYet { progress }) if self.online => Delivery::Sending {
+                progress_percent: progress.as_ref().and_then(|upload| {
+                    let done = upload.progress.current.checked_mul(100)?;
+                    u8::try_from(done.checked_div(upload.progress.total)?.min(100)).ok()
+                }),
+            },
+            Some(EventSendState::NotSentYet { .. }) => Delivery::Queued,
+            // Só a rede fica na fila calada: o provedor com problema é dito como é, e o envio continua
+            // sendo tentado.
+            Some(EventSendState::SendingFailed { error, is_recoverable: true })
+                if error::kind(error) != FailureKind::ServerUnavailable =>
+            {
+                Delivery::Queued
+            }
+            Some(EventSendState::SendingFailed { error, .. }) => failed(error),
+        }
+    }
+
+    /// Junta as grafias do mesmo emoji.
+    async fn reactions(&self, event: &EventTimelineItem) -> Vec<Reaction> {
+        let me = self.session.client.user_id();
+        let mut merged: Vec<(String, &str, Vec<OwnedUserId>, bool)> = Vec::new();
+        for (key, by) in event.reactions().iter() {
+            let plain = reaction::plain(key);
+            let pending = me.and_then(|me| by.get(me)).is_some_and(|own| unsent(own.send_state.as_ref()))
+                || (me.is_some_and(|me| by.contains_key(me)) && self.leaving.contains(&plain));
+            let index = merged.iter().position(|(other, ..)| *other == plain).unwrap_or_else(|| {
+                merged.push((plain, key, Vec::new(), false));
+                merged.len() - 1
+            });
+            let (_, shown, users, waiting) = &mut merged[index];
+            if key.len() > shown.len() {
+                *shown = key;
+            }
+            for user in by.keys() {
+                if !users.contains(user) {
+                    users.push(user.clone());
+                }
+            }
+            *waiting |= pending;
+        }
+        let mut reactions = Vec::with_capacity(merged.len());
+        for (_, key, users, pending) in merged {
+            reactions.push(Reaction {
+                key: reaction::styled(key).into(),
+                mine: me.is_some_and(|me| users.iter().any(|user| user == me)),
+                people: self.people(users.iter()).await,
+                pending,
+            });
+        }
+        reactions
     }
 
     async fn reply(&self, event_id: OwnedEventId, details: &TimelineDetails<Box<EmbeddedEvent>>) -> Reply {
@@ -1004,7 +1147,7 @@ pub(crate) fn preview_content(content: &TimelineItemContent, names: &Names) -> O
     let like = match content {
         TimelineItemContent::MsgLike(like) => like,
         TimelineItemContent::CallInvite | TimelineItemContent::RtcNotification { .. } => {
-            return Some(PreviewContent::Call);
+            return Some(PreviewContent::Call(CallOutcome::Started));
         }
         _ => return None,
     };
@@ -1032,6 +1175,7 @@ mod tests {
             reply_to: None,
             reactions: Arc::default(),
             edited: false,
+            change: None,
             pinned: false,
             mentions: Arc::default(),
             mentions_me: false,

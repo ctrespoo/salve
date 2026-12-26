@@ -19,6 +19,8 @@ mod messages;
 mod notify;
 mod people;
 mod presence;
+mod queue;
+mod reaction;
 mod rooms;
 mod runtime;
 mod search;

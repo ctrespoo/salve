@@ -7,6 +7,7 @@
 mod actor;
 mod devices;
 mod keys;
+mod lease;
 mod membership;
 mod ring;
 mod state;

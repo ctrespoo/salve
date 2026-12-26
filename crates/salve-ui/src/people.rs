@@ -20,10 +20,7 @@ impl Salve {
                 send(Command::MakeInviteLink(id.clone())),
             ))
         } else {
-            d = d
-                .child(self.creation_photo())
-                .child(self.field(Field::Name, "users", t.group_name))
-                .when(self.form.required, |d| d.child(label(t.required, 14., p.bad)))
+            d = d.child(self.creation_photo()).child(self.field(Field::Name, "users", t.group_name))
         }
         let busy =
             self.form.search_after.is_none() && self.slow(|cmd| matches!(cmd, Command::FindPeople { .. }));
@@ -316,7 +313,10 @@ impl Salve {
                 })
                 .child(self.primary("check", t.join_space, {
                     let target = id.clone();
-                    move |s, w, cx| s.submit_form(Command::Join(target.clone()), w, cx)
+                    move |s, w, cx| {
+                        s.close(w, cx);
+                        s.send(Command::Join(target.clone()))
+                    }
                 }))
                 .child(self.btn("", t.decline, {
                     let target = id.clone();

@@ -1,4 +1,4 @@
-use crate::{EventId, MediaId, RoomId, UserId};
+use crate::{CallOutcome, EventId, MediaId, RoomId, UserId};
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +27,7 @@ pub struct Room {
     pub kind: RoomKind,
     pub membership: Membership,
     pub encryption: Encryption,
+    /// Mensagens e chamadas perdidas.
     pub unread: u32,
     pub mentions: u32,
     /// A pessoa marcou a conversa como não lida, sem haver mensagem nova.
@@ -78,6 +79,8 @@ pub struct Preview {
     pub mine: bool,
     pub content: PreviewContent,
     pub timestamp_ms: i64,
+    /// Mensagem desta conta que o provedor ainda não aceitou.
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,12 +88,9 @@ pub enum PreviewContent {
     Text(Arc<str>),
     Image,
     Video,
-    Voice {
-        duration_ms: u64,
-    },
+    Voice { duration_ms: u64 },
     File(Arc<str>),
-    /// Alguém ligou.
-    Call,
+    Call(CallOutcome),
     Deleted,
     Undecryptable,
     Other,

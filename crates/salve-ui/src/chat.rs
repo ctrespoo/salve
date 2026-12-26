@@ -146,7 +146,12 @@ impl Salve {
             PreviewContent::Image => t.photo.into(),
             PreviewContent::Video => t.video.into(),
             PreviewContent::Voice { duration_ms } => format!("{} · {}", t.voice, duration(*duration_ms)),
-            PreviewContent::Call => t.called.into(),
+            PreviewContent::Call(outcome) => match outcome {
+                CallOutcome::Started => t.called,
+                CallOutcome::Declined => t.declined_call,
+                CallOutcome::Missed => t.missed,
+            }
+            .into(),
             PreviewContent::Deleted => t.deleted.into(),
             PreviewContent::Undecryptable => t.decrypt.into(),
             PreviewContent::Other => t.unsupported.into(),
@@ -372,10 +377,11 @@ impl Salve {
     }
     pub(super) fn beginning(&self, r: &Room) -> Div {
         let t = self.t;
-        let empty = self
-            .timeline
-            .as_ref()
-            .is_some_and(|tl| !tl.items.iter().any(|item| matches!(item, TimelineItem::Message(_))));
+        let empty = !self.has_outgoing(&r.id)
+            && self
+                .timeline
+                .as_ref()
+                .is_some_and(|tl| !tl.items.iter().any(|item| matches!(item, TimelineItem::Message(_))));
         if let RoomKind::Direct { with, .. } = &r.kind
             && !empty
             && r.encryption != Encryption::NotEncrypted
@@ -780,7 +786,7 @@ impl Salve {
             area = area.child(self.hint(t.typing.replace("{}", &typing.name)).px_6())
         }
         if r.permissions.send {
-            area.children(self.outbox(&r.id, side)).child(self.composer_bar(tight, cx))
+            area.children(self.outbox(&r.id, side, direct)).child(self.composer_bar(tight, cx))
         } else {
             area.child(
                 self.hint(if r.kind == RoomKind::Announcements { t.only_admin } else { t.denied }).p_5(),
@@ -788,12 +794,19 @@ impl Salve {
         }
     }
     // O comando ainda não tem MessageId. Só a linha do tempo confirma a entrega.
-    fn outbox(&self, room: &RoomId, side: bool) -> Option<Div> {
+    pub(super) fn has_outgoing(&self, room: &RoomId) -> bool {
+        self.requests
+            .pending
+            .borrow()
+            .iter()
+            .any(|(id, op)| !self.requests.echoed.contains(id) && op.outgoing(room))
+    }
+    fn outbox(&self, room: &RoomId, side: bool, direct: bool) -> Option<Div> {
         let pending = self.requests.pending.borrow();
         let mut rows: Vec<_> = pending
             .iter()
             .filter(|(id, _)| !self.requests.echoed.contains(id))
-            .filter(|(_, op)| matches!(op,Pending::Post(r,_)|Pending::Voice(r,..) if r==room))
+            .filter(|(_, op)| op.outgoing(room))
             .collect();
         if rows.is_empty() && self.desk.preparing.as_ref() != Some(room) {
             return None;
@@ -803,21 +816,61 @@ impl Salve {
         let t = self.t;
         let narrow = side || self.small();
         let previews = self.requests.previews.borrow();
-        let mut stack = col().flex_none().items_end().gap_1().px(px(if narrow { 16. } else { 44. })).py_1();
+        let small = side || self.width < 1030. || self.desk.pane.is_some() && self.width < 1430.;
+        let avatar = if small { 32. } else { 40. };
+        let now = self.platform.now_ms();
+        let mut grouped = self.timeline.as_ref().and_then(|tl| tl.items.last()).is_some_and(|v| {
+            matches!(v, TimelineItem::Message(m) if m.mine
+                && !matches!(m.delivery, Delivery::Failed(_))
+                && (0..300_000).contains(&now.saturating_sub(m.timestamp_ms)))
+        });
+        let mut stack = col()
+            .flex_none()
+            .when(direct, |d| d.items_end())
+            .gap_1()
+            .px(px(if narrow { 18. } else { 44. }))
+            .pb(px(if side { 34. } else { 38. }));
         if rows.len() > 2 {
             stack = stack.child(self.hint(format!("{} · {}", t.sending, rows.len())))
         }
         for (id, op) in rows.iter().skip(rows.len().saturating_sub(2)) {
             let mut bubble = col()
-                .items_end()
                 .gap_1()
-                .max_w(px(if narrow { 208. } else { 398. }))
-                .rounded(px(17.))
-                .rounded_br(px(5.))
-                .bg(rgb(p.mine))
-                .py_2()
-                .px_3()
-                .opacity(0.73);
+                .min_w_0()
+                .when(direct, |d| {
+                    d.items_end()
+                        .max_w(px(if narrow { 248. } else { 520. }))
+                        .rounded(px(18.))
+                        .rounded_br(px(5.))
+                        .bg(rgb(p.mine))
+                        .py(px(10.))
+                        .px_4()
+                })
+                .when(!direct, |d| d.flex_1());
+            let header_status =
+                !direct && !grouped && !small && matches!(op, Pending::Post(_, d) if d.file.is_none());
+            if !direct
+                && !grouped
+                && let Some(a) = self.account()
+            {
+                bubble = bubble.child(
+                    row()
+                        .gap_2()
+                        .child(
+                            bold(
+                                a.display_name.to_string(),
+                                if small { 14. } else { 16. },
+                                author_color(p, a.user_id.as_str()),
+                            )
+                            .min_w_0()
+                            .truncate(),
+                        )
+                        .child(label(self.time(now), 12., p.sub))
+                        .when(header_status, |d| {
+                            d.child(icon("clock", 14., p.sub)).child(label(t.sending, 12., p.fg))
+                        }),
+                )
+            }
             let mut state = t.sending;
             match op {
                 Pending::Post(_, draft) => {
@@ -841,9 +894,6 @@ impl Salve {
                         }
                         state = t.sending_file
                     }
-                    if matches!(draft.mode, Compose::Edit(..)) {
-                        state = t.editing_now
-                    }
                     if !draft.text.is_empty() {
                         bubble = bubble.child(label(draft.text.clone(), 16., p.fg).truncate())
                     }
@@ -857,9 +907,30 @@ impl Salve {
                 }
                 _ => continue,
             }
-            stack = stack.child(
-                bubble.child(row().gap_1().child(icon("clock", 14., p.sub)).child(label(state, 12., p.fg))),
-            )
+            if !header_status {
+                bubble = bubble.child(
+                    row()
+                        .gap_1()
+                        .when(direct, |d| d.child(label(self.time(now), 12., p.sub)))
+                        .child(icon("clock", 14., p.sub))
+                        .child(label(state, 12., p.fg)),
+                );
+            }
+            stack = stack.child(if direct {
+                bubble.opacity(0.73)
+            } else {
+                row()
+                    .gap_3()
+                    .items_start()
+                    .opacity(0.73)
+                    .child(if !grouped && let Some(a) = self.account() {
+                        self.avatar(a.user_id.as_str(), &a.display_name, a.avatar.as_ref(), avatar)
+                    } else {
+                        div().flex_none().w(px(avatar))
+                    })
+                    .child(bubble)
+            });
+            grouped = true;
         }
         if self.desk.preparing.as_ref() == Some(room) {
             stack = stack.child(row().gap_2().child(icon("mic", 18., p.fg)).child(self.hint(t.sending)))

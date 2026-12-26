@@ -1,9 +1,11 @@
 //! Participação MatrixRTC em estado da sala (`org.matrix.msc3401.call.member`), no modo
 //! compatível com o Element Call: leitura, validação, publicação e saída adiada (MSC4140).
 
+use super::{lease, lease::Lease, transport};
 use crate::error::{self, Result};
 use matrix_sdk::{
     Client, Room,
+    config::RequestConfig,
     deserialized_responses::RawAnySyncOrStrippedState,
     ruma::{
         MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UserId,
@@ -15,13 +17,10 @@ use matrix_sdk::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
+use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
 
 pub(super) const EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
 
-/// Prazo após o qual o servidor remove a participação de quem sumiu.
-const LEAVE_DELAY: Duration = Duration::from_secs(8);
-pub(super) const RESTART_EVERY_MS: i64 = 4_000;
 /// Validade anunciada quando o servidor cuida da saída de quem sumiu.
 const EXPIRES_MS: i64 = 4 * 60 * 60 * 1000;
 /// Sem eventos adiados a validade é curta, para um aparelho que caiu não ficar horas na chamada.
@@ -135,14 +134,15 @@ pub(super) async fn read(room: &Room) -> Result<Vec<Member>> {
     Ok(members)
 }
 
-/// A participação deste aparelho, mantida enquanto ele estiver na chamada.
+/// Escreve a participação deste aparelho no servidor.
 #[derive(Clone)]
 pub(super) struct Own {
     client: Client,
     pub(super) room: Room,
     device: OwnedDeviceId,
     state_key: String,
-    focus: String,
+    /// Serviço de tokens anunciado. Vazio até ser escolhido.
+    pub(super) focus: String,
     video: bool,
 }
 
@@ -150,14 +150,22 @@ pub(super) struct Own {
 #[derive(Clone, Debug)]
 pub(super) struct Published {
     pub(super) event_id: String,
-    /// Identificador da saída adiada. `None` quando o servidor não oferece.
-    pub(super) delay_id: Option<String>,
     /// Quando reenviar o estado para a validade não vencer.
     pub(super) renew_at: i64,
 }
 
+/// Resposta a um reinício da saída adiada.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Restart {
+    Accepted,
+    /// A saída adiada já não existe: disparou ou foi descartada.
+    Gone,
+    /// Sem resposta. A saída marcada continua valendo.
+    Lost,
+}
+
 impl Own {
-    pub(super) fn new(client: Client, room: Room, focus: String, video: bool) -> Result<Self> {
+    pub(super) fn new(client: Client, room: Room, video: bool) -> Result<Self> {
         let (Some(user), Some(device)) = (client.user_id(), client.device_id()) else {
             return Err(salve_api::Failure::new(
                 salve_api::FailureKind::SessionExpired,
@@ -169,7 +177,7 @@ impl Own {
         let prefix = if unprefixed { "" } else { "_" };
         let state_key = format!("{prefix}{user}_{device}_m.call");
         let device = device.to_owned();
-        Ok(Self { client, room, device, state_key, focus, video })
+        Ok(Self { client, room, device, state_key, focus: String::new(), video })
     }
 
     fn content(&self, created_ts: Option<i64>, expires: i64) -> Value {
@@ -193,15 +201,21 @@ impl Own {
         content
     }
 
+    /// Marca a saída adiada. `None` quando o servidor não a oferece ou não respondeu.
     async fn schedule_leave(&self) -> Option<String> {
         let request = delayed_state_event::msc4140::Request::new(
             self.room.room_id().to_owned(),
             self.state_key.clone(),
-            DelayParameters::Timeout { timeout: LEAVE_DELAY },
+            DelayParameters::Timeout { timeout: Duration::from_millis(lease::LEAVE_DELAY_MS.unsigned_abs()) },
             &CallMemberEventContent::new_empty(None),
         );
         let response = match request {
-            Ok(request) => self.client.send(request).await.map_err(|error| error.to_string()),
+            Ok(request) => self
+                .client
+                .send(request)
+                .with_request_config(transport::request_config())
+                .await
+                .map_err(|error| error.to_string()),
             Err(error) => Err(error.to_string()),
         };
         response
@@ -210,63 +224,144 @@ impl Own {
             .map(|response| response.delay_id)
     }
 
-    /// Envia a participação. A saída adiada é marcada antes, para nenhuma queda deixá-la para trás.
-    ///
-    /// `joined_ts` preserva o momento da entrada em renovações; `delay_id` reaproveita a saída
-    /// adiada que ainda está de pé.
-    pub(super) async fn publish(
-        &self,
-        joined_ts: Option<i64>,
-        delay_id: Option<String>,
-    ) -> Result<Published> {
-        let delay_id = match delay_id {
-            Some(id) => Some(id),
-            None => self.schedule_leave().await,
-        };
+    /// Envia o estado. `leaves`: há uma saída adiada cuidando de quem sumir.
+    async fn publish(&self, joined_ts: Option<i64>, leaves: bool) -> Result<Published> {
         let now = now_ms();
-        let lifetime = if delay_id.is_some() { EXPIRES_MS } else { SHORT_EXPIRES_MS };
+        let lifetime = if leaves { EXPIRES_MS } else { SHORT_EXPIRES_MS };
         let expires = now.saturating_sub(joined_ts.unwrap_or(now)).max(0) + lifetime;
         let content = self.content(joined_ts, expires);
-        let sent = self.room.send_state_event_raw(EVENT_TYPE, &self.state_key, content).await;
-        let event_id = sent.map_err(error::sdk)?.event_id.to_string();
-        Ok(Published { event_id, delay_id, renew_at: now + lifetime - RENEW_MARGIN_MS })
+        let sent = self
+            .room
+            .send_state_event_raw(EVENT_TYPE, &self.state_key, content)
+            .with_request_config(transport::request_config())
+            .await;
+        let event_id = sent.map_err(transport::sdk_failure)?.event_id.to_string();
+        Ok(Published { event_id, renew_at: now + lifetime - RENEW_MARGIN_MS })
     }
 
-    /// Adia de novo a saída. `false`: ela já não existe (disparou ou foi descartada).
-    pub(super) async fn restart_delay(&self, delay_id: String) -> bool {
-        match self.client.update_delayed_event(delay_id, UpdateAction::Restart, None).await {
-            Ok(_) => true,
+    /// Adia de novo a saída.
+    pub(super) async fn restart_delay(&self, delay_id: String) -> Restart {
+        // Repetir não adianta: o próximo reinício já vem.
+        let limit = Duration::from_millis(lease::LEAVE_DELAY_MS.unsigned_abs());
+        let config = RequestConfig::new().timeout(limit).disable_retry();
+        match self.client.update_delayed_event(delay_id, UpdateAction::Restart, Some(config)).await {
+            Ok(_) => Restart::Accepted,
             Err(error) => {
                 log::warn!("a saída adiada não foi renovada: {error}");
-                // Uma falha de rede não apaga a saída marcada.
-                !matches!(
-                    error.client_api_error_kind(),
-                    Some(matrix_sdk::ruma::api::error::ErrorKind::NotFound)
-                )
+                match error.client_api_error_kind() {
+                    Some(matrix_sdk::ruma::api::error::ErrorKind::NotFound) => Restart::Gone,
+                    _ => Restart::Lost,
+                }
             }
         }
     }
 
-    pub(super) async fn cancel(&self, delay_id: Option<String>) {
-        if let Some(id) = delay_id
-            && let Err(error) = self.client.update_delayed_event(id, UpdateAction::Cancel, None).await
-        {
+    pub(super) async fn cancel(&self, delay_id: String) {
+        let config = Some(transport::request_config());
+        if let Err(error) = self.client.update_delayed_event(delay_id, UpdateAction::Cancel, config).await {
             log::debug!("saída adiada não cancelada: {error}");
         }
     }
 
     pub(super) async fn remove(&self, delay_id: Option<String>) {
-        let sent = self.room.send_state_event_raw(EVENT_TYPE, &self.state_key, json!({})).await;
+        let sent = self
+            .room
+            .send_state_event_raw(EVENT_TYPE, &self.state_key, json!({}))
+            .with_request_config(transport::request_config())
+            .await;
         match sent {
-            Ok(_) => self.cancel(delay_id).await,
+            Ok(_) => {
+                if let Some(id) = delay_id {
+                    self.cancel(id).await;
+                }
+            }
             Err(error) => {
                 log::warn!("a saída da chamada não foi enviada: {error}");
                 if let Some(id) = delay_id {
                     // Sem o estado, resta disparar a saída já marcada.
-                    let _ = self.client.update_delayed_event(id, UpdateAction::Send, None).await;
+                    let config = Some(transport::request_config());
+                    let _ = self.client.update_delayed_event(id, UpdateAction::Send, config).await;
                 }
             }
         }
+    }
+}
+
+/// A participação deste aparelho na chamada em curso, compartilhada com as tarefas que a escrevem.
+pub(super) struct Announcement {
+    pub(super) own: Own,
+    pub(super) published: Option<Published>,
+    pub(super) lease: Option<Lease>,
+    /// Algum estado já foi enviado: sair precisa apagá-lo.
+    pub(super) sent: bool,
+    /// Saiu: nada mais é publicado.
+    pub(super) left: bool,
+}
+
+pub(super) type Announced = Rc<RefCell<Announcement>>;
+
+impl Announcement {
+    pub(super) fn new(own: Own) -> Announced {
+        let new = Self { own, published: None, lease: None, sent: false, left: false };
+        Rc::new(RefCell::new(new))
+    }
+
+    /// A participação está no ar: foi aceita, não venceu e a saída adiada com certeza não disparou.
+    pub(super) fn holds(&self, now: i64) -> bool {
+        self.published.as_ref().is_some_and(|published| now < published.renew_at + RENEW_MARGIN_MS)
+            && self.lease.as_ref().is_none_or(|lease| lease.alive(now))
+    }
+}
+
+/// Marca a saída adiada e passa a cuidar dela.
+pub(super) async fn arm(announced: &Announced) {
+    let own = announced.borrow().own.clone();
+    let asked = now_ms();
+    let Some(id) = own.schedule_leave().await else { return };
+    if announced.borrow().left {
+        // Senão ela tiraria uma entrada feita logo em seguida.
+        own.cancel(id).await;
+    } else {
+        announced.borrow_mut().lease = Some(Lease::new(id, asked));
+    }
+}
+
+/// Publica ou renova a participação. A saída adiada é marcada antes, para nenhuma queda deixá-la
+/// para trás. `joined_ts` preserva o momento da entrada em renovações.
+///
+/// Quem chama escreve uma participação de cada vez.
+pub(super) async fn write(announced: &Announced, joined_ts: Option<i64>) -> Result<()> {
+    if announced.borrow().lease.is_none() {
+        arm(announced).await;
+    }
+    let (own, leaves) = {
+        let mut current = announced.borrow_mut();
+        if current.left {
+            return Ok(());
+        }
+        current.sent = true;
+        (current.own.clone(), current.lease.is_some())
+    };
+    let published = own.publish(joined_ts, leaves).await?;
+    let mut current = announced.borrow_mut();
+    // A saída adiada que disparou com o estado a caminho pode tê-lo apagado: publica de novo.
+    if !leaves || current.lease.is_some() {
+        current.published = Some(published);
+    }
+    Ok(())
+}
+
+/// Desfaz o que foi enviado. Quem chama marca `left` antes e espera a escrita em curso.
+pub(super) async fn withdraw(announced: &Announced) {
+    let (own, delay_id, sent) = {
+        let mut current = announced.borrow_mut();
+        current.published = None;
+        (current.own.clone(), current.lease.take().map(|lease| lease.id), current.sent)
+    };
+    if sent {
+        own.remove(delay_id).await;
+    } else if let Some(id) = delay_id {
+        own.cancel(id).await;
     }
 }
 

@@ -20,6 +20,7 @@ pub(super) struct Desk {
     pub resizing: bool,
     pub maximized: bool,
     pub text_menu: Option<Option<Field>>,
+    pub hide_tip_at: i64,
     pub tip: Option<(SharedString, f32, f32, i64)>,
     pub selector: [Rc<Cell<Option<Bounds<gpui_kit::Pixels>>>>; 2],
     pub text_anchor: (f32, f32),
@@ -39,6 +40,7 @@ pub(super) struct Desk {
     pub result_error: Option<FailureKind>,
     pub collapsed: HashSet<(RoomId, Option<RoomId>, String)>,
     pub failure: Option<(RoomId, Failure)>,
+    pub rejected: Option<(Mutation, FailureKind)>,
     pub partial: Option<events::PartialSpace>,
     pub failed_voice: Vec<(RoomId, Recording, Option<MessageId>)>,
     pub preview_seq: u64,
@@ -266,7 +268,9 @@ impl Salve {
                     .shadow_xl()
                     .border_1()
                     .border_color(rgb(p.line))
-                    .rounded(px(15.))
+                    .when(self.platform.kind() != PlatformKind::Web || self.call.is_none(), |d| {
+                        d.rounded(px(15.))
+                    })
                     .p_2()
                     .when(!name.is_empty(), |d| {
                         d.child(self.title(name, 16.).truncate().mx_3().my_2().flex_none())

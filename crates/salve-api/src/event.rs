@@ -46,6 +46,11 @@ pub enum Outcome {
     Done,
     Provider(Provider),
     Room(RoomId),
+    /// Comunidade criada. `missing` são os canais iniciais que o provedor não criou.
+    Community {
+        id: RoomId,
+        missing: Arc<[Arc<str>]>,
+    },
     People(Arc<[Person]>),
     RecoveryKey(Secret),
     Link(Arc<str>),

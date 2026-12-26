@@ -13,6 +13,7 @@ salve-api.workspace = true
 futures-util.workspace = true
 libwebrtc = "0.5.2"
 livekit = { version = "0.15", default-features = false, features = ["native", "rustls-tls-native-roots"] }
+livekit-signaling = { version = "0.4", default-features = false }
 log.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-native"] }

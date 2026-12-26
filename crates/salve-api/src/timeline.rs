@@ -106,6 +106,8 @@ pub struct Message {
     pub reply_to: Option<Reply>,
     pub reactions: Arc<[Reaction]>,
     pub edited: bool,
+    /// Alteração que o provedor ainda não aceitou. Se ele recusar, a mensagem volta ao que era.
+    pub change: Option<Change>,
     pub pinned: bool,
     /// Pessoas citadas. No texto aparecem como `@nome` ou pelo ID.
     pub mentions: Arc<[Person]>,
@@ -115,6 +117,14 @@ pub struct Message {
     pub delivery: Delivery,
     pub can_edit: bool,
     pub can_delete: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// `body` já traz o texto novo.
+    Editing,
+    /// `body` ainda traz a mensagem.
+    Deleting,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,6 +171,8 @@ pub struct Reaction {
     pub key: Arc<str>,
     pub people: Arc<[Person]>,
     pub mine: bool,
+    /// O provedor ainda não aceitou a reação desta conta, ou a retirada dela.
+    pub pending: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

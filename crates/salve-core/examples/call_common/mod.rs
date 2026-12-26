@@ -17,6 +17,7 @@ pub struct Client {
     frames: HashMap<TrackId, u64>,
     seen: HashSet<MessageId>,
     rooms: String,
+    outcomes: String,
 }
 
 fn name(call: &Call, track: &TrackId) -> String {
@@ -77,6 +78,7 @@ impl Client {
             frames: HashMap::new(),
             seen: HashSet::new(),
             rooms: String::new(),
+            outcomes: String::new(),
         }
     }
 
@@ -195,6 +197,21 @@ impl Client {
                     }
                 }
                 Event::Timeline(timeline) => {
+                    let outcomes: Vec<String> = timeline
+                        .items
+                        .iter()
+                        .filter_map(|item| match item {
+                            TimelineItem::Notice { notice: Notice::Call(outcome), .. } => {
+                                Some(format!("{outcome:?}"))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    let text = outcomes.join(",");
+                    if text != self.outcomes {
+                        self.outcomes = text;
+                        out.push(json!({"e":"outcomes","list":outcomes}));
+                    }
                     for item in timeline.items.iter() {
                         if let TimelineItem::Message(message) = item
                             && let Body::Text(text) = &message.body
@@ -212,6 +229,7 @@ impl Client {
                     "e": "failed",
                     "room": room.as_str(),
                     "failure": failure.to_string(),
+                    "kind": format!("{:?}", failure.kind),
                 })),
                 Event::IncomingCall(ring) => out.push(json!({
                     "e": "incoming",

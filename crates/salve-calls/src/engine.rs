@@ -50,6 +50,7 @@ pub enum EngineEvent {
         /// O SFU derrubou esta conexão porque outra entrou com a mesma identidade.
         duplicate: bool,
     },
+    /// Quem já estava no SFU é anunciado antes de [`EngineEvent::Connected`].
     ParticipantJoined {
         connection: ConnectionId,
         participant: ParticipantId,

@@ -50,6 +50,10 @@ pub enum FailureKind {
     /// A janela transmitida foi fechada.
     ShareSourceClosed,
     ConnectionLost,
+    /// O provedor respondeu com erro. A internet está bem.
+    ServerUnavailable,
+    /// Este aparelho entrou na chamada em outra janela.
+    OpenedElsewhere,
     Storage,
     Unexpected,
 }

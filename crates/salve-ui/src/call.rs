@@ -222,9 +222,14 @@ fn sharing(c: &Call) -> bool {
 fn mic(c: &Call) -> bool {
     c.microphone
 }
+pub(super) fn transport_ready(c: &Call) -> bool {
+    c.phase == CallPhase::Connected && c.participants.first().is_some_and(|me| me.me && me.connected)
+}
+fn denied(c: &Call) -> bool {
+    c.problem.as_ref().is_some_and(|e| e.kind == FailureKind::MicrophoneDenied)
+}
 pub(super) fn ready(c: &Call) -> bool {
-    c.phase == CallPhase::Connected
-        && c.participants.first().is_some_and(|me| me.me && me.connected && (!c.microphone || me.microphone))
+    transport_ready(c) && (!c.microphone || c.participants[0].microphone)
 }
 // O transporte pode estar conectado por vários eventos antes da publicação local.
 fn voice_transition(pending: &mut bool, old: Option<&Call>, new: Option<&Call>) -> (bool, Option<Sound>) {
@@ -508,6 +513,7 @@ impl Salve {
     }
     fn phase(&self, c: &Call) -> &'static str {
         match c.phase {
+            CallPhase::Connected if denied(c) => self.t.voice_muted,
             CallPhase::Connected if !ready(c) => self.t.mic_wait,
             CallPhase::Connected => self.t.connected,
             CallPhase::Reconnecting => self.t.reconnecting,
@@ -555,9 +561,7 @@ impl Salve {
     pub(super) fn call_failure(&self, room: &RoomId, reason: &Failure) -> Div {
         let p = self.p;
         let t = self.t;
-        if reason.kind == FailureKind::ConnectionLost
-            && reason.detail.as_ref() == "este aparelho entrou na chamada em outra janela"
-        {
+        if reason.kind == FailureKind::OpenedElsewhere {
             return row()
                 .flex_none()
                 .gap_3()
@@ -841,10 +845,20 @@ impl Salve {
                     FailureKind::CaptureDenied | FailureKind::ShareSourceClosed => "monitor-x",
                     _ => "wifi-off",
                 };
-                let mut bar = row()
-                    .gap_2()
-                    .child(icon(ic, 18., p.accent))
-                    .child(bold(self.failure(problem.kind), 14., p.accent).flex_1());
+                let mut bar = row().gap_2().child(icon(ic, 18., p.accent)).child(
+                    bold(
+                        match (c.phase, problem.kind) {
+                            (CallPhase::Reconnecting, FailureKind::ConnectionLost) => t.auto_reconnect.into(),
+                            (CallPhase::Reconnecting, FailureKind::ServerUnavailable) => {
+                                t.server_reconnect.into()
+                            }
+                            (_, kind) => self.failure(kind),
+                        },
+                        14.,
+                        p.accent,
+                    )
+                    .flex_1(),
+                );
                 let again = match problem.kind {
                     FailureKind::CameraDenied => {
                         Some(self.btn("video", t.retry, send(Command::SetCamera(true))))
@@ -901,7 +915,7 @@ impl Salve {
                 )
             }
         }
-        let waiting = !ready(c);
+        let waiting = !ready(c) || denied(c);
         if waiting || self.desk.ready_until > 0 {
             let color = if waiting { p.accent } else { p.ok };
             let status = if waiting {
@@ -1129,8 +1143,18 @@ impl Salve {
                 },
             ));
         let waiting = v.me && self.call.as_deref().is_some_and(|c| !ready(c));
+        let loading = !v.me && !v.connected && self.call.as_ref().is_none_or(|c| !transport_ready(c));
+        let state_icon = if waiting {
+            "mic-off"
+        } else if loading {
+            "clock"
+        } else {
+            "wifi-off"
+        };
         if waiting || !v.connected {
-            let text = if waiting && self.small() {
+            let text = if loading {
+                t.waiting_peer
+            } else if waiting && self.small() {
                 t.voice_off
             } else if waiting {
                 t.voice_silent
@@ -1153,7 +1177,7 @@ impl Salve {
                             .py_2()
                             .px_3()
                             .bg(rgb(p.panel))
-                            .child(icon(if waiting { "mic-off" } else { "wifi-off" }, 18., p.bad))
+                            .child(icon(state_icon, 18., if loading { p.sub } else { p.bad }))
                             .child(
                                 bold(text, if self.small() { 12. } else { 14. }, p.fg)
                                     .text_center()
@@ -1161,7 +1185,14 @@ impl Salve {
                             ),
                     )
                 })
-                .when(strip, |d| d.child(icon("wifi-off", 16., p.bad).absolute().bottom_1().right_1()));
+                .when(strip, |d| {
+                    d.child(
+                        icon(state_icon, 16., if loading { p.sub } else { p.bad })
+                            .absolute()
+                            .bottom_1()
+                            .right_1(),
+                    )
+                });
         }
         let camera = v.camera.as_ref().map(|cam| self.video.camera(cam, self.platform.now_ms()));
         if let Some(state) = camera.filter(|s| *s != CameraStatus::Playing) {

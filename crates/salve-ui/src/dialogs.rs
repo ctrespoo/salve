@@ -112,6 +112,9 @@ impl Salve {
         self.previous.take().as_ref().unwrap_or(&self.focus).focus(w, cx)
     }
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.saving() {
+            return;
+        }
         match self.dialog {
             Some(Dialog::Emoji | Dialog::React(_)) if self.desk.tone_open => {
                 self.desk.tone_open = false;
@@ -270,8 +273,10 @@ impl Salve {
                             ),
                             |d| d.child(self.field(Field::Reason, "pencil", t.reason)),
                         )
-                        .child(row().justify_end().gap_3().child(self.btn("", t.cancel, Self::close)).child(
-                            self.danger("check", t.confirm, move |s, w, cx| {
+                        .child(self.form_notice())
+                        .child(row().justify_end().gap_3().child(self.cancel_form()).child({
+                            let secure = matches!(cmd, Command::EnableEncryption(_));
+                            let submit = move |s: &mut Salve, w: &mut Window, cx: &mut Cx| {
                                 let mut cmd = cmd.clone();
                                 if let Command::Ban { reason, .. }
                                 | Command::Kick { reason, .. }
@@ -280,9 +285,21 @@ impl Salve {
                                     let v = s.text(Field::Reason, cx);
                                     *reason = (!v.is_empty()).then_some(v);
                                 }
-                                s.submit_form(cmd, w, cx)
-                            }),
-                        )),
+                                if matches!(cmd, Command::DeleteMessage { .. }) {
+                                    s.close(w, cx);
+                                    s.send(cmd)
+                                } else {
+                                    s.submit_form(cmd, w, cx)
+                                }
+                            };
+                            if let Some(status) = self.footer_progress() {
+                                self.primary("clock", status, submit).opacity(0.72)
+                            } else if secure {
+                                self.primary("lock", t.confirm, submit)
+                            } else {
+                                self.danger("check", t.confirm, submit)
+                            }
+                        })),
                 )
             }
             Dialog::Search => unreachable!(),
@@ -515,13 +532,29 @@ impl Salve {
                 ),
             )
     }
+    fn cancel_form(&self) -> Button {
+        self.btn("", self.t.cancel, Self::close).when(self.saving(), |d| d.opacity(0.38).cursor_default())
+    }
+    fn form_notice(&self) -> Div {
+        let mut slot = col().flex_none().justify_center().min_h(px(if self.small() { 58. } else { 44. }));
+        if let Some(error) = self.error {
+            slot = slot.child(self.error_bar(error).rounded(px(10.)))
+        } else if self.form.required {
+            slot = slot.child(label(self.t.required, 14., self.p.bad))
+        } else if self.footer_progress().is_some() {
+            slot = slot.child(self.hint(self.t.waiting_server))
+        }
+        slot
+    }
     pub(super) fn footer(&self, text: &'static str, action: impl Click) -> Div {
-        row().flex_wrap().justify_end().gap_3().child(self.btn("", self.t.cancel, Self::close)).child(
-            if let Some(status) = self.footer_progress() {
-                self.primary("clock", status, action).opacity(0.7)
-            } else {
-                self.primary("arrow-right", text, action)
-            },
+        col().gap_2().when(self.has_form_footer(), |d| d.child(self.form_notice())).child(
+            row().flex_wrap().justify_end().gap_3().child(self.cancel_form()).child(
+                if let Some(status) = self.footer_progress() {
+                    self.primary("clock", status, action).opacity(0.7)
+                } else {
+                    self.primary("arrow-right", text, action)
+                },
+            ),
         )
     }
     fn sheet(&self, name: impl Into<SharedString>, body: Div, width: f32) -> Div {
@@ -570,14 +603,14 @@ impl Salve {
                     .flex_none()
                     .child(self.title(name, if self.small() { 20. } else { 24. }).flex_1())
                     .when(!matches!(self.dialog, Some(Dialog::Key(_))), |d| {
-                        d.child(self.tool("x", self.t.close, Self::dismiss))
+                        d.child(
+                            self.tool("x", self.t.close, Self::dismiss)
+                                .when(self.saving(), |d| d.opacity(0.35).cursor_default()),
+                        )
                     }),
             )
             .child(col().id("dialog-body").overflow_y_scroll().child(body.flex_none()))
-            .when(self.form.required && !matches!(self.dialog, Some(Dialog::Group)), |d| {
-                d.child(label(self.t.required, 14., self.p.bad))
-            })
-            .when_some(self.error, |d, e| d.child(self.error_bar(e)));
+            .when(!self.has_form_footer(), |d| d.when_some(self.error, |d, e| d.child(self.error_bar(e))));
         center()
             .on_children_prepainted(self.video.cover())
             .absolute()

@@ -15,7 +15,7 @@ use libwebrtc::{
     video_source::{RtcVideoSource, native::NativeVideoSource},
 };
 use livekit::{
-    DataPacket, DisconnectReason, Room, RoomEvent, RoomOptions,
+    DataPacket, DisconnectReason, Room, RoomError, RoomEvent, RoomOptions,
     e2ee::{
         E2eeOptions, EncryptionType,
         key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions},
@@ -24,9 +24,11 @@ use livekit::{
     options::{TrackPublishOptions, VideoCodec, VideoEncoding},
     participant::{ConnectionQuality, Participant},
     publication::{RemoteTrackPublication, TrackPublication},
+    rtc_engine::EngineError,
     track::{LocalAudioTrack, LocalTrack, LocalVideoTrack, RemoteTrack, TrackSource as LiveKitSource},
     webrtc::{native::frame_cryptor::EncryptionState, rtp_parameters::DegradationPreference},
 };
+use livekit_signaling::SignalError;
 use salve_api::{
     CallQuality, Failure, FailureKind, MediaDeviceId, MediaDevices, ShareAudio, SharePicker, ShareSourceId,
     ShareState, TrackId,
@@ -208,6 +210,17 @@ fn unexpected(detail: impl std::fmt::Display) -> Failure {
 
 fn lost_connection(detail: impl std::fmt::Display) -> Failure {
     Failure::new(FailureKind::ConnectionLost, detail.to_string())
+}
+
+/// Um SFU que respondeu com recusa ou erro não é falta de internet.
+fn connect_failure(error: RoomError) -> Failure {
+    let kind = match &error {
+        RoomError::Engine(EngineError::Signal(
+            SignalError::Client(..) | SignalError::Server(..) | SignalError::Handshake { .. },
+        )) => FailureKind::ServerUnavailable,
+        _ => FailureKind::ConnectionLost,
+    };
+    Failure::new(kind, error.to_string())
 }
 
 pub(super) fn run(
@@ -404,7 +417,7 @@ impl Actor {
             let attempt = tokio::spawn(async move { Room::connect(&url, &token, options).await });
             let abort = attempt.abort_handle();
             let result = match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
-                Ok(Ok(result)) => result.map_err(lost_connection),
+                Ok(Ok(result)) => result.map_err(connect_failure),
                 Ok(Err(crashed)) => Err(unexpected(crashed)),
                 Err(_) => {
                     abort.abort();
@@ -455,6 +468,16 @@ impl Actor {
         link.room = Some(room);
         link._task = forward;
         let publish = link.publish;
+        // Quem já está lá é anunciado antes: ninguém pode parecer ausente por um instante.
+        let present: Vec<ParticipantId> = link
+            .room
+            .iter()
+            .flat_map(|room| room.remote_participants().into_keys())
+            .map(|identity| participant_id(&identity))
+            .collect();
+        for participant in present {
+            self.emit(EngineEvent::ParticipantJoined { connection: connection.clone(), participant });
+        }
         self.emit(EngineEvent::Connected(connection));
         if self.speaker.is_none() {
             self.start_speaker();

@@ -28,6 +28,14 @@ no navegador. As cascas só chamam `salve_core::start(Config)` e recebem um `sal
 - Cargo, remoção e banimento na comunidade propagam para categorias e canais.
 - `UpdateRoom` muda só a regra de entrada: não liga nem desliga a criptografia da sala.
 
+## Pedidos que dependem do provedor
+
+- Editar, apagar, reagir e encaminhar passam pela fila de envio e respondem quando o provedor aceita.
+  Recusados, saem da fila e o pedido falha. Sem rede ou com erro 5xx, esperam.
+- Só mensagem fica na fila depois de recusada, para tentar de novo ou descartar. As que vêm atrás
+  aparecem como falhas, e novos pedidos na conversa são recusados até ela sair.
+- Canal em criação só entra em `Event::Rooms` quando já consta na comunidade.
+
 ## Limites
 
 - O provedor precisa de sliding sync (MSC4186); sem ele a entrada falha com `ProviderUnsupported`.
@@ -49,13 +57,13 @@ no navegador. As cascas só chamam `salve_core::start(Config)` e recebem um `sal
 - Salas cifradas têm mídia cifrada ponta a ponta; salas abertas não.
 - Uma reconexão restaura o microfone. Câmera e transmissão só voltam se a pessoa pedir.
 - Fechar o núcleo ou sair da conta envia a saída. Para o processo não morrer antes, a casca Windows
-  deve enviar `LeaveCall` e esperar o `Finished`; sem isso, a saída adiada tira o aparelho em 8 s.
+  deve enviar `LeaveCall` e esperar o `Finished`; sem isso, a saída adiada tira o aparelho em 16 s.
 - Teste de ponta a ponta (três clientes Windows e um Web): `tests/calls/run.mjs`.
 
 ## Testes
 
 `cargo test -p salve-core --lib --test provider` roda sem infraestrutura. Os demais (`scenario`,
-`chat`, `extras`, `offline`, `regressions`, `browser_login`; ignorados por padrão) usam o ambiente local de
+`chat`, `extras`, `offline`, `regressions`, `refusals`, `listing`, `browser_login`; ignorados por padrão) usam o ambiente local de
 [`infra/dev`](../../infra/dev/README.md). Navegador:
 
 ```sh

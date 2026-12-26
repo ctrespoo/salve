@@ -39,6 +39,9 @@ node crates/salve-core/tests/calls/run.mjs        # precisa do playwright-core d
 $env:SALVE_TLS = "1"; node crates/salve-core/tests/calls/run.mjs
 ```
 
+`tests/calls/presenca.mjs` põe o provedor lento, parado ou com erro (cenários no topo do arquivo) e
+não abre janela nem toca som.
+
 Com `SALVE_TLS=1` o roteiro sobe o `tls-proxy.mjs`: tudo passa por `https://` e `wss://` com uma
 autoridade própria (em `.data/tls`, gerada com o `openssl` do PATH) e o provedor recusa eventos
 adiados (MSC4140), como muitos provedores reais. A conexão com o homeserver continua em `http://`: o
