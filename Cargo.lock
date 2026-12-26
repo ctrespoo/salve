@@ -9299,12 +9299,14 @@ name = "salve-calls"
 version = "0.1.0"
 dependencies = [
  "futures-channel",
+ "futures-executor",
  "futures-util",
  "libwebrtc",
  "livekit",
  "livekit-api",
  "log",
  "nokhwa",
+ "rustls",
  "salve-api",
  "serde",
  "serde_json",
@@ -9350,11 +9352,11 @@ dependencies = [
 name = "salve-desktop"
 version = "0.1.0"
 dependencies = [
- "chrono",
  "embed-resource",
  "futures-channel",
  "futures-util",
  "gpui-kit",
+ "jiff 1.1.1",
  "log",
  "ogg",
  "raw-window-handle",

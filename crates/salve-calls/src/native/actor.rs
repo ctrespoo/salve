@@ -43,7 +43,9 @@ use tokio::{
 use wasapi::Direction;
 
 type Events = mpsc::UnboundedSender<EngineEvent>;
-type Joined = livekit::RoomResult<(Room, UnboundedReceiver<RoomEvent>)>;
+type Joined = Result<(Room, UnboundedReceiver<RoomEvent>), Failure>;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub(super) enum Msg {
     Connect(Connect),
@@ -197,6 +199,9 @@ pub(super) fn run(
     events: Events,
     frames: Arc<video::Frames>,
 ) {
+    // O LiveKit e o Matrix trazem provedores TLS diferentes. Sem uma escolha, o rustls entra em
+    // pânico na primeira conexão `wss://`. Falha só quando o processo já escolheu.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
@@ -370,7 +375,17 @@ impl Actor {
         let inbox = self.inbox.clone();
         let name = connection.clone();
         let task = Task(tokio::spawn(async move {
-            let result = Room::connect(&url, &token, options).await;
+            // Em tarefa própria para um pânico do SDK virar falha, e não uma espera sem fim.
+            let attempt = tokio::spawn(async move { Room::connect(&url, &token, options).await });
+            let abort = attempt.abort_handle();
+            let result = match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
+                Ok(Ok(result)) => result.map_err(lost_connection),
+                Ok(Err(crashed)) => Err(unexpected(crashed)),
+                Err(_) => {
+                    abort.abort();
+                    Err(lost_connection("o servidor da chamada não respondeu"))
+                }
+            };
             let _ = inbox.send(Msg::Joined(name, generation, Box::new(result)));
         }));
         self.links.insert(connection, Link { generation, publish, encrypted, room: None, _task: task });
@@ -386,7 +401,7 @@ impl Actor {
         }
         let (room, mut room_events) = match result {
             Ok(joined) => joined,
-            Err(error) => return self.drop_link(&connection, Some(lost_connection(error))),
+            Err(failure) => return self.drop_link(&connection, Some(failure)),
         };
         let inbox = self.inbox.clone();
         let name = connection.clone();

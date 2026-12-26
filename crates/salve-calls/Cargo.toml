@@ -14,6 +14,7 @@ futures-util.workspace = true
 libwebrtc = "0.5.2"
 livekit = { version = "0.15", default-features = false, features = ["native", "rustls-tls-native-roots"] }
 log.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-native"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 wasapi = "0.28"
@@ -31,6 +32,7 @@ serde_json.workspace = true
 wasm-bindgen.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
+futures-executor = "0.3"
 livekit-api = { version = "0.12", default-features = false, features = ["access-token"] }
 
 [[example]]
