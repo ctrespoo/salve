@@ -85,7 +85,7 @@ impl log::Log for Logger {
         let message = record.args().to_string();
         let line = format!(
             "{} {} {}: {}\n",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+            jiff::Zoned::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
             record.level(),
             record.target(),
             redact(&message)
