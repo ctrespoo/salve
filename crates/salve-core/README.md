@@ -55,7 +55,7 @@ no navegador. As cascas só chamam `salve_core::start(Config)` e recebem um `sal
 ## Testes
 
 `cargo test -p salve-core --lib --test provider` roda sem infraestrutura. Os demais (`scenario`,
-`chat`, `extras`, `offline`, `browser_login`; ignorados por padrão) usam o ambiente local de
+`chat`, `extras`, `offline`, `regressions`, `browser_login`; ignorados por padrão) usam o ambiente local de
 [`infra/dev`](../../infra/dev/README.md). Navegador:
 
 ```sh

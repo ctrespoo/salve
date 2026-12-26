@@ -9,3 +9,5 @@ LK_CUSTOM_WEBRTC = { value = ".tools/webrtc", relative = true }
 # As dependências ficam em cache entre pastas de compilação diferentes.
 [build]
 rustc-wrapper = "sccache"
+# Deixa o computador livre durante as compilações. Para usar tudo: cargo build -j 24.
+jobs = 4

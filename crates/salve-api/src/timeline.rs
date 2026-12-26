@@ -60,13 +60,22 @@ pub enum Notice {
     SettingsChanged,
     PinsChanged,
     EncryptionEnabled,
-    CallStarted,
+    Call(CallOutcome),
     /// `None`: sem nome próprio.
     NameChanged {
         old: Option<Arc<str>>,
         new: Option<Arc<str>>,
     },
     AvatarChanged,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallOutcome {
+    /// Em curso ou já encerrada.
+    Started,
+    /// Ninguém atendeu.
+    Missed,
+    Declined,
 }
 
 /// Resultado de busca ou mensagem fixada.

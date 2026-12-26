@@ -47,10 +47,14 @@ mod web {
             self.client.poll().iter().map(|event| format!("{event}\n")).collect()
         }
 
-        /// Mostra o vídeo de uma faixa na posição pedida.
-        pub fn place(&self, track: &str, slot: u32) {
+        /// Mostra o vídeo de uma faixa na posição pedida. `covers` são retângulos `[x, y, l, a, ...]`.
+        pub fn place(&self, track: &str, slot: u32, covers: &[f32]) {
             let area = Rect { x: 10.0 + 330.0 * slot as f32, y: 40.0, width: 320.0, height: 180.0 };
-            self.video.place(&TrackId::new(track), Some(area), area, 8.0);
+            let covers: Vec<Rect> = covers
+                .chunks_exact(4)
+                .map(|cover| Rect { x: cover[0], y: cover[1], width: cover[2], height: cover[3] })
+                .collect();
+            self.video.place(&TrackId::new(track), Some(area), area, 8.0, &covers);
         }
     }
 }

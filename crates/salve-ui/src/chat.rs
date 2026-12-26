@@ -8,11 +8,11 @@ pub(super) enum Pick {
     Avatar,
     Community,
 }
-fn file_size(bytes: usize) -> String {
+pub(super) fn file_size(bytes: u64) -> String {
     if bytes >= 1_000_000 {
         format!("{:.1} MB", bytes as f64 / 1_000_000.)
     } else if bytes >= 1000 {
-        format!("{} kB", bytes.div_ceil(1000))
+        format!("{:.1} kB", bytes as f64 / 1000.)
     } else {
         format!("{bytes} B")
     }
@@ -91,7 +91,8 @@ impl Salve {
 }
 impl Salve {
     pub(super) fn chat_visible(&self) -> bool {
-        !self.drawer
+        self.desk.arriving.is_none()
+            && !self.drawer
             && !(self.small() && self.desk.pane.is_some() && self.page == Page::Chat)
             && self.dialog.is_none()
             && (self.page == Page::Chat || self.page == Page::Call && self.side_chat && !self.expanded)
@@ -224,10 +225,12 @@ impl Salve {
         {
             self.stop_preview();
             self.desk.recording = None;
+            self.desk.preparing = Some(room.clone());
             let finish = rec.finish();
             cx.spawn(async move |this, cx| {
                 let result = finish.await;
                 let _ = this.update(cx, |s, cx| {
+                    s.desk.preparing = None;
                     match result {
                         Ok(recording) => s.send_recording(room, recording, reply_to),
                         Err(e) => s.error = Some(e.kind),
@@ -306,7 +309,18 @@ impl Salve {
                                     }
                                 }
                                 Pick::Avatar => s.send(Command::SetAvatar(Some(file))),
-                                Pick::Community => s.form.photo = Some(file),
+                                Pick::Community => {
+                                    if matches!(s.dialog, Some(Dialog::Community | Dialog::Group)) {
+                                        if let Some(old) = s.form.preview.take() {
+                                            old.remove_asset(cx)
+                                        }
+                                        s.form.preview =
+                                            ImageFormat::from_mime_type(&file.mime).map(|format| {
+                                                Arc::new(Image::from_bytes(format, file.bytes.to_vec()))
+                                            });
+                                        s.form.photo = Some(file)
+                                    }
+                                }
                                 Pick::Attachment => unreachable!(),
                             }
                         }
@@ -461,7 +475,27 @@ impl Salve {
             .child(body)
     }
     pub(super) fn conversation(&self, side: bool, cx: &App) -> Div {
-        let Some(r) = self.current() else { return self.empty() };
+        if !side && self.desk.arriving.is_some() {
+            return center()
+                .flex_col()
+                .gap_3()
+                .flex_1()
+                .child(icon("circle-check", 32., self.p.ok))
+                .child(self.hint(self.t.syncing_new))
+                .child(self.btn("arrow-left", self.t.back, |s, _, _| s.desk.arriving = None));
+        }
+        let Some(r) = self.current() else {
+            if let Some(space) = self.community.as_ref().and_then(|id| self.space(id)) {
+                return center()
+                    .flex_col()
+                    .size_full()
+                    .gap_3()
+                    .child(self.community_avatar(space, 72.))
+                    .child(self.title(self.name(&space.id).to_owned(), 22.))
+                    .child(self.hint(self.t.choose_channel));
+            }
+            return self.empty();
+        };
         if self.open_error.is_some() && self.timeline.is_none() {
             return self.empty();
         }
@@ -471,8 +505,49 @@ impl Salve {
         let id = r.id.clone();
         let tight = self.small() || side || self.desk.pane.is_some() || self.width < 1100.;
         let compact_tools = self.desk.pane.is_some() && self.width < 1200.;
+        if let Membership::Invited { by } = &r.membership {
+            let waiting = self
+                .requests
+                .jobs
+                .borrow()
+                .iter()
+                .any(|j| matches!(&j.cmd,Command::Join(room)|Command::Leave(room) if room==&id));
+            return center()
+                .flex_col()
+                .flex_1()
+                .gap_4()
+                .px_5()
+                .child(self.room_avatar(r, 82.))
+                .child(self.title(self.chat_title(r), 23.).text_center())
+                .when_some(by.as_ref(), |d, v| {
+                    d.child(bold(t.invited_by.replace("{}", &v.name), 15., p.accent))
+                })
+                .child(self.hint(if direct { t.invite_dm } else { t.invite_group }).text_center())
+                .child(
+                    row()
+                        .gap_2()
+                        .when(waiting, |d| d.opacity(0.55))
+                        .child(self.btn("", t.decline, {
+                            let room = id.clone();
+                            move |s, _, _| {
+                                if !waiting {
+                                    s.send(Command::Leave(room.clone()))
+                                }
+                            }
+                        }))
+                        .child(self.primary("check", t.accept, move |s, _, _| {
+                            if !waiting {
+                                s.send(Command::Join(id.clone()))
+                            }
+                        })),
+                );
+        }
         let mut head = self
             .bar()
+            .on_mouse_down(
+                gpui_kit::MouseButton::Right,
+                context_menu(self.weak.clone(), Dialog::Room(id.clone())),
+            )
             .when(self.width < 410., |d| d.gap_1().px_2())
             .when(side, |d| d.px_4())
             .when(self.narrow() && !side, |d| {
@@ -500,25 +575,12 @@ impl Salve {
                                 _ => None,
                             },
                             |d, with| {
-                                d.cursor_pointer()
-                                    .on_mouse_down(
-                                        gpui_kit::MouseButton::Left,
-                                        context_menu(self.weak.clone(), Dialog::Person(with.clone())),
-                                    )
-                                    .on_mouse_down(
-                                        gpui_kit::MouseButton::Right,
-                                        context_menu(self.weak.clone(), Dialog::Person(with.clone())),
-                                    )
+                                d.cursor_pointer().on_mouse_down(
+                                    gpui_kit::MouseButton::Left,
+                                    context_menu(self.weak.clone(), Dialog::Person(with.clone())),
+                                )
                             },
-                        )
-                        .when(self.dialog.is_none(), |d| {
-                            d.tooltip({
-                                let name = self.chat_title(r);
-                                move |w, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(w, cx)
-                                }
-                            })
-                        }),
+                        ),
                 )
                 .when(r.encryption == Encryption::Encrypted && !side, |d| {
                     d.child(
@@ -544,11 +606,8 @@ impl Salve {
                 Presence::Unknown => "",
             };
             if !status.is_empty() {
-                title = title.child(label(
-                    format!("●  {status}"),
-                    13.,
-                    if presence == Presence::Online { p.ok } else { p.sub },
-                ))
+                title = title
+                    .child(presence_label(status, if presence == Presence::Online { p.ok } else { p.sub }))
             }
         } else if !tight && let Some(topic) = &r.topic {
             title = title.child(self.hint(topic.to_string()).truncate())
@@ -565,12 +624,10 @@ impl Salve {
                     self.tool(
                         if cam { "video" } else { "phone" },
                         if cam { t.video_call } else { t.call },
-                        send(Command::JoinCall {
-                            room: r.id.clone(),
-                            ring: true,
-                            microphone: true,
-                            camera: cam,
-                        }),
+                        {
+                            let room = r.id.clone();
+                            move |s, w, cx| s.start_voice(room.clone(), true, true, cam, w, cx)
+                        },
                     )
                     .when(self.width < 410., |d| d.size(px(34.))),
                 )
@@ -596,27 +653,45 @@ impl Salve {
         head = head.child(self.tool("ellipsis", t.more, show(Dialog::Room(id.clone()))));
         let weak = self.weak.clone();
         let mut area = fill()
+            .on_drag_move::<gpui_kit::ExternalPaths>({
+                let weak = self.weak.clone();
+                move |_, _, cx| {
+                    let _ = weak.update(cx, |s, cx| {
+                        s.desk.drag_until = s.platform.now_ms() + 500;
+                        cx.notify()
+                    });
+                }
+            })
             .on_drop(move |files: &gpui_kit::ExternalPaths, _, cx| {
-                let _ = weak.update(cx, |s, cx| s.drop_files(files.paths().to_vec(), cx));
+                let _ = weak.update(cx, |s, cx| {
+                    s.desk.drag_until = 0;
+                    s.drop_files(files.paths().to_vec(), cx)
+                });
             })
             .child(head);
-        if matches!(r.membership, Membership::Invited { .. }) {
-            return area.child(
-                center()
-                    .flex_1()
-                    .gap_2()
-                    .child(self.btn("", t.decline, send(Command::Leave(id.clone()))))
-                    .child(self.primary("", t.accept, send(Command::Join(id)))),
-            );
-        }
         let weak = self.weak.clone();
         if self.timeline.is_none() {
-            area = area.child(center().flex_1().child(self.hint(t.loading)))
+            area = area.child(fill().justify_center().gap_4().px_5().when(
+                self.slow(|cmd| matches!(cmd,Command::OpenTimeline(room) if room==&id)),
+                |d| {
+                    d.child(
+                        center().gap_2().child(icon("clock", 18., p.sub)).child(self.hint(t.opening_chat)),
+                    )
+                },
+            ))
         } else if self.timeline.as_ref().is_some_and(|tl| {
             tl.items.iter().all(|v| matches!(v, TimelineItem::Day { .. }))
                 && matches!(tl.history, History::Complete)
         }) {
-            area = area.child(center().flex_1().child(self.beginning(r)))
+            area = area.child(
+                center()
+                    .flex_1()
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Right,
+                        context_menu(self.weak.clone(), Dialog::Room(id.clone())),
+                    )
+                    .child(self.beginning(r)),
+            )
         } else {
             let items = list(self.history.clone(), move |i, _, cx| {
                 if let Some(s) = weak.upgrade() {
@@ -625,7 +700,15 @@ impl Salve {
                 div().into_any_element()
             })
             .size_full();
-            area = area.child(fill().overflow_hidden().child(items))
+            area = area.child(
+                fill()
+                    .overflow_hidden()
+                    .on_mouse_down(
+                        gpui_kit::MouseButton::Right,
+                        context_menu(self.weak.clone(), Dialog::Room(id.clone())),
+                    )
+                    .child(items),
+            )
         }
         if let Some(tl) = &self.timeline
             && tl.focus.is_some()
@@ -645,7 +728,7 @@ impl Salve {
                         History::Failed(_) => {
                             d.child(self.btn("refresh-cw", t.retry, send(Command::LoadNewer(id.clone()))))
                         }
-                        _ => d.child(self.btn("chevron-down", t.newer, send(Command::LoadNewer(id.clone())))),
+                        _ => d,
                     })
                     .child(self.primary("arrow-right", t.latest, |s, _, _| s.latest())),
             )
@@ -665,6 +748,22 @@ impl Salve {
                 ),
             )
         }
+        if self.desk.drag_until > 0 && r.permissions.send {
+            area = area.child(
+                row()
+                    .flex_none()
+                    .gap_2()
+                    .p_4()
+                    .mx_3()
+                    .rounded(px(14.))
+                    .bg(rgb(p.tint))
+                    .border_1()
+                    .border_color(rgb(p.accent))
+                    .justify_center()
+                    .child(icon("paperclip", 20., p.accent))
+                    .child(bold(t.drop_files, 16., p.accent)),
+            )
+        }
         if !side && let Some(card) = self.watch_card() {
             area = area.child(card)
         }
@@ -672,12 +771,90 @@ impl Salve {
             area = area.child(self.hint(t.typing.replace("{}", &typing.name)).px_6())
         }
         if r.permissions.send {
-            area.child(self.composer_bar(tight, cx))
+            area.children(self.outbox(&r.id, side)).child(self.composer_bar(tight, cx))
         } else {
             area.child(
                 self.hint(if r.kind == RoomKind::Announcements { t.only_admin } else { t.denied }).p_5(),
             )
         }
+    }
+    // O comando ainda não tem MessageId. Só a linha do tempo confirma a entrega.
+    fn outbox(&self, room: &RoomId, side: bool) -> Option<Div> {
+        let pending = self.requests.pending.borrow();
+        let mut rows: Vec<_> = pending
+            .iter()
+            .filter(|(_, op)| matches!(op,Pending::Post(r,_)|Pending::Voice(r,..) if r==room))
+            .collect();
+        if rows.is_empty() && self.desk.preparing.as_ref() != Some(room) {
+            return None;
+        }
+        rows.sort_unstable_by_key(|(id, _)| id.0);
+        let p = self.p;
+        let t = self.t;
+        let narrow = side || self.small();
+        let previews = self.requests.previews.borrow();
+        let mut stack = col().flex_none().items_end().gap_1().px(px(if narrow { 16. } else { 44. })).py_1();
+        if rows.len() > 2 {
+            stack = stack.child(self.hint(format!("{} · {}", t.sending, rows.len())))
+        }
+        for (id, op) in rows.iter().skip(rows.len().saturating_sub(2)) {
+            let mut bubble = col()
+                .items_end()
+                .gap_1()
+                .max_w(px(if narrow { 208. } else { 398. }))
+                .rounded(px(17.))
+                .rounded_br(px(5.))
+                .bg(rgb(p.mine))
+                .py_2()
+                .px_3()
+                .opacity(0.73);
+            let mut state = t.sending;
+            match op {
+                Pending::Post(_, draft) => {
+                    if let Some(file) = &draft.file {
+                        if let Some(preview) = previews.get(id) {
+                            bubble = bubble.child(
+                                div()
+                                    .w(px(156.))
+                                    .h(px(88.))
+                                    .overflow_hidden()
+                                    .rounded(px(10.))
+                                    .child(self.upload_image(preview)),
+                            )
+                        } else {
+                            bubble = bubble.child(
+                                row()
+                                    .gap_2()
+                                    .child(icon("paperclip", 18., p.fg))
+                                    .child(bold(file.file_name.to_string(), 14., p.fg).truncate()),
+                            )
+                        }
+                        state = t.sending_file
+                    }
+                    if matches!(draft.mode, Compose::Edit(..)) {
+                        state = t.editing_now
+                    }
+                    if !draft.text.is_empty() {
+                        bubble = bubble.child(label(draft.text.clone(), 16., p.fg).truncate())
+                    }
+                }
+                Pending::Voice(_, rec, _) => {
+                    bubble = bubble.child(row().gap_2().child(icon("mic", 18., p.fg)).child(bold(
+                        format!("{} · {}", t.voice, duration(rec.duration_ms)),
+                        15.,
+                        p.fg,
+                    )))
+                }
+                _ => continue,
+            }
+            stack = stack.child(
+                bubble.child(row().gap_1().child(icon("clock", 14., p.sub)).child(label(state, 12., p.fg))),
+            )
+        }
+        if self.desk.preparing.as_ref() == Some(room) {
+            stack = stack.child(row().gap_2().child(icon("mic", 18., p.fg)).child(self.hint(t.sending)))
+        }
+        Some(stack)
     }
     pub(super) fn upload_image(&self, image: &Arc<Image>) -> impl IntoElement + use<> {
         let t = self.t;
@@ -748,7 +925,7 @@ impl Salve {
                 })
                 .id("discard-file");
             let name = file.file_name.to_string();
-            let size = file_size(file.bytes.len());
+            let size = file_size(file.bytes.len() as u64);
             let card = if let Some(image) = &self.attachment_preview {
                 let h = if tight || self.height < 720. { 74. } else { 96. };
                 row()
@@ -802,7 +979,7 @@ impl Salve {
                             .gap_2()
                             .child(icon("paperclip", 16., p.sub))
                             .child(self.hint(file.file_name.to_string()).truncate().flex_1())
-                            .child(self.hint(file_size(file.bytes.len())))
+                            .child(self.hint(file_size(file.bytes.len() as u64)))
                             .child(
                                 self.tool("x", t.discard, move |s, _, _| {
                                     s.desk.extra.remove(i);
@@ -833,15 +1010,7 @@ impl Salve {
             bar = bar
                 .child(self.tool("trash-2", t.cancel, |s, _, _| s.cancel_recorder()))
                 .child(self.recording_tools())
-                .child(bold(duration(rec.elapsed_ms()), 14., p.fg))
-                .child(row().flex_1().gap_1().overflow_hidden().children((0..32).map(|i| {
-                    let level = self.desk.levels.iter().rev().nth(31 - i).copied().unwrap_or(0.);
-                    div().w(px(3.)).rounded_full().h(px(4. + level * 23.)).bg(rgb(if level > 0. {
-                        p.accent
-                    } else {
-                        p.edge
-                    }))
-                })))
+                .child(self.recording_wave(rec.elapsed_ms(), rec.paused()))
         } else {
             if !matches!(self.compose, Compose::Edit(..)) {
                 bar = bar.child(self.tool("plus", t.attach, |s, _, cx| s.pick(Pick::Attachment, cx)))
@@ -851,7 +1020,18 @@ impl Salve {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Textarea::new(&self.composer).appearance(false).bordered(false))
+                        .child(
+                            Textarea::new(&self.composer)
+                                .context_menu({
+                                    let weak = self.weak.clone();
+                                    move |menu, w, cx| {
+                                        Self::text_context(&weak, None, w, cx);
+                                        menu
+                                    }
+                                })
+                                .appearance(false)
+                                .bordered(false),
+                        )
                         .id("composer-input")
                         .test_support(),
                 )

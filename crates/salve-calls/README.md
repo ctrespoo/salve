@@ -12,6 +12,8 @@ Motor de mídia das chamadas, atrás do trait [`CallEngine`](src/engine.rs). A s
 
 - `Engine::new()` devolve o motor e a fila de eventos.
 - Vários SFUs: uma chamada a `connect` por SFU; só um com `publish: true`.
+- Deixar de ouvir é avisado aos outros por um dado do LiveKit (tópico `salve.state`), sem passar
+  pelo servidor Matrix.
 - E2EE compatível com o Element Call (HKDF, 256 índices). Envie as chaves dos outros assim que
   chegarem; a própria só passa a valer com `use_sender_key`.
 - Vídeo: no Windows, `VideoMethod::Frames`; na Web, `Overlay`.

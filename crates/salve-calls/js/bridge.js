@@ -32,6 +32,9 @@ const SOURCES = {
 const detail = (error) =>
   `${error?.name ?? 'Error'}: ${error?.message ?? error}`.replace(/access_token=[^&\s"']+/g, 'access_token=..');
 
+// Aviso entre aparelhos do Salve, como em src/engine.rs.
+const STATE_TOPIC = 'salve.state';
+
 const isScreen = (publication) => ['screen', 'screenAudio'].includes(SOURCES[publication.source]);
 
 // Em uma conexão cifrada, mídia em claro não é recebida: o SFU poderia forjá-la.
@@ -97,12 +100,14 @@ export class Bridge {
     try {
       if (encrypted) {
         link.worker = new Worker(this.workerUrl, { type: 'module' });
-        options.encryption = { keyProvider: this.provider, worker: link.worker };
+        // Só a mídia: com `encryption` os dados também são cifrados, e o aviso de quem deixou de
+        // ouvir se perderia enquanto a chave não chega.
+        options.e2ee = { keyProvider: this.provider, worker: link.worker };
       }
       link.room = new Room(options);
     } catch (error) {
       link.worker?.terminate();
-      this.emit({ type: 'disconnected', connection: id, failure: detail(error) });
+      this.emit({ type: 'disconnected', connection: id, failure: detail(error), duplicate: false });
       return;
     }
     // Um trabalhador que não carrega (404, CSP) deixaria a entrada esperando para sempre.
@@ -210,12 +215,31 @@ export class Bridge {
     on(RoomEvent.LocalTrackPublished, (publication) => this.#localPublished(publication));
     on(RoomEvent.LocalTrackUnpublished, (publication) => this.#localUnpublished(publication));
     on(RoomEvent.MediaDevicesChanged, () => this.refreshDevices());
-    on(RoomEvent.Reconnecting, () => this.emit({ type: 'reconnecting', connection: link.id }));
+    // Só a sinalização caída também conta: nada de novo chega enquanto ela não volta.
+    const reconnecting = () => this.emit({ type: 'reconnecting', connection: link.id });
+    on(RoomEvent.SignalReconnecting, reconnecting);
+    on(RoomEvent.Reconnecting, reconnecting);
     on(RoomEvent.Reconnected, () => this.emit({ type: 'reconnected', connection: link.id }));
+    on(RoomEvent.DataReceived, (payload, participant, _, topic) => {
+      if (topic !== STATE_TOPIC || !participant || !payload.length) return;
+      this.emit({ type: 'deafened', participant: participant.identity, deafened: payload[0] !== 0 });
+      if (payload.length > 1 && this.deafened) this.#sendState(link, [participant.identity]);
+    });
+    // Só agora os dois lados se conhecem: antes, um dado de quem chega se perde.
+    on(RoomEvent.ParticipantActive, (participant) => this.#sendState(link, [participant.identity], true));
     on(RoomEvent.Disconnected, (reason) => {
       const failure = reason === DisconnectReason.CLIENT_INITIATED ? null : `desconectado (${reason})`;
-      this.#drop(link.id, failure);
+      this.#drop(link.id, failure, reason === DisconnectReason.DUPLICATE_IDENTITY);
     });
+  }
+
+  // Com `ask`, pede o estado do outro.
+  #sendState(link, destinationIdentities, ask = false) {
+    const state = this.deafened ? 1 : 0;
+    link.room.localParticipant
+      .publishData(new Uint8Array(ask ? [state, 1] : [state]), { reliable: true, topic: STATE_TOPIC, destinationIdentities })
+      // A conexão pode ter caído no caminho.
+      .catch((error) => console.warn(detail(error)));
   }
 
   #joined(link, participant) {
@@ -242,7 +266,7 @@ export class Bridge {
     this.#drop(id, null);
   }
 
-  #drop(id, failure) {
+  #drop(id, failure, duplicate = false) {
     const link = this.links.get(id);
     if (!link) return;
     this.links.delete(id);
@@ -255,7 +279,7 @@ export class Bridge {
     if (link.publish) this.#stopLocal(link);
     link.room.disconnect().finally(() => link.worker?.terminate());
     this.emit({ type: 'speaking', connection: id, participants: [] });
-    this.emit({ type: 'disconnected', connection: id, failure });
+    this.emit({ type: 'disconnected', connection: id, failure, duplicate });
   }
 
   #stopLocal(link) {
@@ -510,6 +534,9 @@ export class Bridge {
   setDeafened(deafened) {
     this.deafened = deafened;
     for (const key of this.#remoteIdentities()) this.#applyVolume(key);
+    for (const link of this.links.values()) {
+      if (link.connected) this.#sendState(link);
+    }
   }
 
   #remoteIdentities() {
@@ -608,13 +635,34 @@ export class Bridge {
     if (element) element.style.display = 'none';
   }
 
-  placeVideo(track, x, y, width, height, clipX, clipY, clipWidth, clipHeight, radius) {
+  // `covers` são retângulos [x, y, largura, altura, ...] em que o vídeo não aparece.
+  placeVideo(track, x, y, width, height, clipX, clipY, clipWidth, clipHeight, radius, covers) {
     const element = this.videos.get(track);
     if (!element) return;
-    const top = Math.max(0, clipY - y);
-    const left = Math.max(0, clipX - x);
-    const right = Math.max(0, x + width - (clipX + clipWidth));
-    const bottom = Math.max(0, y + height - (clipY + clipHeight));
+    // O que sobra é uma união de retângulos sem sobreposição, relativos ao próprio elemento.
+    let visible = [[
+      Math.max(0, clipX - x),
+      Math.max(0, clipY - y),
+      Math.min(width, clipX + clipWidth - x),
+      Math.min(height, clipY + clipHeight - y),
+    ]];
+    for (let i = 0; i < covers.length; i += 4) {
+      const left = covers[i] - x;
+      const top = covers[i + 1] - y;
+      const right = left + covers[i + 2];
+      const bottom = top + covers[i + 3];
+      visible = visible.flatMap(([x1, y1, x2, y2]) => {
+        if (right <= x1 || left >= x2 || bottom <= y1 || top >= y2) return [[x1, y1, x2, y2]];
+        const [from, to] = [Math.max(y1, top), Math.min(y2, bottom)];
+        return [
+          [x1, y1, x2, from],
+          [x1, to, x2, y2],
+          [x1, from, left, to],
+          [right, from, x2, to],
+        ].filter(([a, b, c, d]) => c > a && d > b);
+      });
+    }
+    const path = visible.map(([x1, y1, x2, y2]) => `M${x1} ${y1}H${x2}V${y2}H${x1}Z`).join('');
     Object.assign(element.style, {
       display: 'block',
       left: `${x}px`,
@@ -622,7 +670,7 @@ export class Bridge {
       width: `${width}px`,
       height: `${height}px`,
       borderRadius: `${radius}px`,
-      clipPath: `inset(${top}px ${right}px ${bottom}px ${left}px)`,
+      clipPath: `path('${path || 'M0 0Z'}')`,
     });
   }
 }

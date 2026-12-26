@@ -84,6 +84,7 @@ extern "C" {
         clip_width: f32,
         clip_height: f32,
         radius: f32,
+        covers: &[f32],
     ) -> Result<(), JsValue>;
 }
 
@@ -171,6 +172,7 @@ enum Wire {
     Disconnected {
         connection: String,
         failure: Option<String>,
+        duplicate: bool,
     },
     ParticipantJoined {
         connection: String,
@@ -212,6 +214,10 @@ enum Wire {
     },
     KeyRecovered {
         participant: String,
+    },
+    Deafened {
+        participant: String,
+        deafened: bool,
     },
     Microphone {
         on: bool,
@@ -282,7 +288,8 @@ fn translate(wire: Wire, speaking: &mut Speaking) -> Option<EngineEvent> {
         Wire::Connected { connection: id } => EngineEvent::Connected(connection(&id)),
         Wire::Reconnecting { connection: id } => EngineEvent::Reconnecting(connection(&id)),
         Wire::Reconnected { connection: id } => EngineEvent::Reconnected(connection(&id)),
-        Wire::Disconnected { connection: id, failure } => EngineEvent::Disconnected {
+        Wire::Disconnected { connection: id, failure, duplicate } => EngineEvent::Disconnected {
+            duplicate,
             connection: connection(&id),
             failure: failure.map(|detail| Failure::new(FailureKind::ConnectionLost, detail)),
         },
@@ -325,6 +332,9 @@ fn translate(wire: Wire, speaking: &mut Speaking) -> Option<EngineEvent> {
         }),
         Wire::MissingKey { participant: who } => EngineEvent::MissingKey(participant(&who)),
         Wire::KeyRecovered { participant: who } => EngineEvent::KeyRecovered(participant(&who)),
+        Wire::Deafened { participant: who, deafened } => {
+            EngineEvent::Deafened { participant: participant(&who), deafened }
+        }
         Wire::Microphone { on } => EngineEvent::Microphone(on),
         Wire::Camera { track } => EngineEvent::Camera(track.map(TrackId::new)),
         Wire::ShareStarting => EngineEvent::Share(ShareState::Starting),
@@ -493,7 +503,9 @@ impl VideoOutput for Overlay {
         (width > 0 && height > 0).then_some((width, height))
     }
 
-    fn place(&self, track: &TrackId, area: Option<Rect>, clip: Rect, corner_radius: f32) {
+    fn place(&self, track: &TrackId, area: Option<Rect>, clip: Rect, corner_radius: f32, covers: &[Rect]) {
+        let covers: Vec<f32> =
+            covers.iter().flat_map(|cover| [cover.x, cover.y, cover.width, cover.height]).collect();
         self.0.call(|bridge| match area {
             Some(area) => bridge.place_video(
                 track.as_str(),
@@ -506,6 +518,7 @@ impl VideoOutput for Overlay {
                 clip.width,
                 clip.height,
                 corner_radius,
+                &covers,
             ),
             None => bridge.hide_video(track.as_str()),
         });

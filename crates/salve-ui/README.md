@@ -78,6 +78,10 @@ para mudar tema, idioma e som durante o uso.
 | Sem argumentos | Abra a primeira comunidade, os membros e uma pessoa para moderar. Em Segurança e dispositivos, abra a recuperação de chaves. |
 | `verificar` | Comparação dos códigos de verificação. |
 | `vazio`, `carregando`, `erro`, `offline` | Estados de sincronização e da conversa. No cenário de erro, tente novamente. |
+| `lento` | Cada comando aguarda três segundos. Entre em uma sala de voz e aguarde mais 1,8 s pela publicação do microfone. Envie uma foto para acompanhar a entrega. |
+| `lento falhar` | O primeiro pedido de ação falha. Tente criar um grupo com foto e repita sem preencher de novo. |
+| `lento arquivo` | O seletor de anexos fornece um CSV. |
+| `lento offline`, `lento envio` | Envie uma mensagem para ver a fila ou repetir um envio que falhou. |
 | `envio` | A primeira mensagem enviada falha. Abra as ações da mensagem para reenviar ou descartar. |
 | `recebida` | Chamada recebida. |
 | `chamada` | Grade de participantes. Clique em Transmitir e alterne entre janela e tela. |

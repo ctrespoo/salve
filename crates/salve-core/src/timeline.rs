@@ -3,12 +3,19 @@
 use crate::{
     actor::Ctx,
     error::{self, Result},
+    formatted::{self, Names, Style},
     manage::{parse_event, parse_room},
-    mentions, rooms,
+    mentions,
+    rooms::{self, now_ms},
     session::Session,
 };
 use futures_channel::mpsc::{self, UnboundedSender};
-use futures_util::{FutureExt, StreamExt, future::AbortHandle, lock::Mutex, pin_mut, select};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{self, AbortHandle, OptionFuture},
+    lock::Mutex,
+    pin_mut, select,
+};
 use matrix_sdk::{
     Room as SdkRoom,
     ruma::{
@@ -21,26 +28,36 @@ use matrix_sdk::{
     },
     sleep::sleep,
 };
-use matrix_sdk_ui::timeline::{
-    AnyOtherStateEventContentChange, EmbeddedEvent, EventSendState, EventTimelineItem, MembershipChange,
-    MsgLikeKind, Profile, RoomExt, Timeline, TimelineDetails, TimelineEventFocusThreadMode, TimelineFocus,
-    TimelineItem as SdkItem, TimelineItemContent, TimelineItemKind, VirtualTimelineItem,
+use matrix_sdk_ui::{
+    eyeball_im::Vector,
+    timeline::{
+        AnyOtherStateEventContentChange, EmbeddedEvent, EventSendState, EventTimelineItem, MembershipChange,
+        MsgLikeKind, Profile, RoomExt, Timeline, TimelineDetails, TimelineEventFocusThreadMode,
+        TimelineFocus, TimelineItem as SdkItem, TimelineItemContent, TimelineItemKind, VirtualTimelineItem,
+    },
 };
 use salve_api::{
-    Body, Delivery, Event, Failure, FailureKind, History, Media, Message, MessageId, Notice, Outcome, Person,
-    PreviewContent, Reaction, Reply, RoomId, TimelineItem, UserId as PersonId,
+    Body, CallOutcome, Delivery, Event, Failure, FailureKind, History, Media, Message, MessageId, Notice,
+    Outcome, Person, PreviewContent, Reaction, Reply, RoomId, TimelineItem, UserId as PersonId,
 };
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    pin::pin,
     rc::Rc,
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast::error::RecvError, watch};
+
+mod call;
 
 const PAGE: u16 = 30;
+/// Máximo de idas ao histórico em um pedido.
+const ROUNDS: u8 = 6;
 const COALESCE: Duration = Duration::from_millis(50);
+/// Espera máxima para uma mensagem enviada aparecer.
+const ECHO: Duration = Duration::from_secs(2);
 /// Mensagens carregadas em volta da que recebe o foco.
 const CONTEXT: u16 = 40;
 
@@ -51,6 +68,8 @@ pub(crate) struct Open {
     history: RefCell<History>,
     newer: RefCell<History>,
     refresh: UnboundedSender<()>,
+    /// Mensagens desta conta no último retrato que a interface recebeu.
+    mine: watch::Sender<HashSet<MessageId>>,
     task: RefCell<Option<AbortHandle>>,
 }
 
@@ -99,13 +118,45 @@ impl Timelines {
     }
 }
 
+async fn messages(timeline: &Timeline) -> usize {
+    timeline.items().await.iter().filter(|item| item.as_event().is_some()).count()
+}
+
+fn own_message(item: &TimelineItem) -> Option<&MessageId> {
+    match item {
+        TimelineItem::Message(message) if message.mine => Some(&message.id),
+        _ => None,
+    }
+}
+
 fn abort(open: &Open) {
     if let Some(task) = open.task.borrow_mut().take() {
         task.abort();
     }
 }
 
+/// Mensagens já mostradas antes de um envio.
+pub(crate) struct Shown(Option<(watch::Receiver<HashSet<MessageId>>, HashSet<MessageId>)>);
+
+impl Shown {
+    /// Espera a mensagem enviada aparecer, para a interface trocar o que mostrava no lugar dela sem
+    /// piscar. Se demorar, segue sem ela.
+    pub(crate) async fn wait(self) {
+        let Some((mut now, before)) = self.0 else { return };
+        let appeared = pin!(now.wait_for(|mine| !mine.is_subset(&before)));
+        future::select(appeared, pin!(sleep(ECHO))).await;
+    }
+}
+
 impl Session {
+    pub(crate) fn shown(&self, id: &RoomId) -> Result<Shown> {
+        Ok(Shown(self.timelines.get(&parse_room(id)?).map(|open| {
+            let now = open.mine.subscribe();
+            let before = now.borrow().clone();
+            (now, before)
+        })))
+    }
+
     /// Linha do tempo aberta pela interface.
     pub(crate) async fn open(&self, id: &RoomId) -> Result<Rc<Timeline>> {
         Ok(Rc::clone(&self.opened(&parse_room(id)?).await?.timeline))
@@ -155,6 +206,7 @@ impl Session {
             history: RefCell::new(History::Idle),
             newer: RefCell::new(History::Idle),
             refresh,
+            mine: watch::Sender::default(),
             task: RefCell::new(None),
         });
         let previous = self.timelines.open.borrow_mut().insert(room.room_id().to_owned(), Rc::clone(&open));
@@ -168,7 +220,7 @@ impl Session {
 
     /// O banco local costuma ter pouco: completa uma primeira página.
     async fn first_page(self: &Rc<Self>, ctx: &Ctx, open: Rc<Open>) {
-        if open.timeline.items().await.iter().filter(|item| item.as_event().is_some()).count() < 20 {
+        if messages(&open.timeline).await < 20 {
             let session = Rc::clone(self);
             self.spawn(ctx, async move { session.paginate(&open).await });
         }
@@ -270,11 +322,20 @@ impl Session {
         }
         open.history.replace(History::Loading);
         let _ = open.refresh.unbounded_send(());
-        let history = match open.timeline.paginate_backwards(PAGE).await {
-            Ok(true) => History::Complete,
-            Ok(false) => History::Idle,
-            Err(failure) => History::Failed(self.pagination_failure(&failure)),
-        };
+        // Um pedido pode só andar pelo que já está no aparelho, e o provedor só confirma o começo no
+        // pedido seguinte: insiste até vir meia página ou não haver mais, para o botão não ficar
+        // sem resposta.
+        let wanted = messages(&open.timeline).await + usize::from(PAGE / 2);
+        let mut history = History::Idle;
+        for _ in 0..ROUNDS {
+            match open.timeline.paginate_backwards(PAGE).await {
+                Ok(true) => history = History::Complete,
+                Ok(false) if messages(&open.timeline).await < wanted => continue,
+                Ok(false) => {}
+                Err(failure) => history = History::Failed(self.pagination_failure(&failure)),
+            }
+            break;
+        }
         open.history.replace(history);
         let _ = open.refresh.unbounded_send(());
     }
@@ -394,10 +455,13 @@ async fn publish(
             if named.replace(false) {
                 cache.clear();
             }
-            let (snapshot, missing) = snapshot(&session, &room, &open, &typing_users, &mut cache).await;
+            let (snapshot, missing, expires) =
+                snapshot(&session, &room, &open, &typing_users, &mut cache).await;
             if published.as_ref() != Some(&snapshot) {
                 published = Some(snapshot.clone());
+                let mine = snapshot.items.iter().filter_map(own_message).cloned().collect();
                 session.emit(Event::Timeline(Arc::new(snapshot)));
+                open.mine.send_replace(mine);
             }
             for event in missing {
                 if fetched.insert(event.clone())
@@ -406,7 +470,13 @@ async fn publish(
                     log::debug!("mensagem respondida indisponível: {error}");
                 }
             }
+            let expiry = expires.map(|at| {
+                let wait = u64::try_from(at - now_ms()).unwrap_or(0);
+                Box::pin(sleep(Duration::from_millis(wait.saturating_add(50)))).fuse()
+            });
+            let mut expiry: OptionFuture<_> = expiry.into();
             select! {
+                _ = expiry => {}
                 change = changes.next() => if change.is_none() { return },
                 _ = refreshes.next() => {}
                 users = typing.recv().fuse() => match users {
@@ -430,7 +500,7 @@ async fn snapshot(
     open: &Open,
     typing: &[OwnedUserId],
     cache: &mut HashMap<String, Cached>,
-) -> (salve_api::Timeline, Vec<OwnedEventId>) {
+) -> (salve_api::Timeline, Vec<OwnedEventId>, Option<i64>) {
     let items = open.timeline.items().await;
     let me = session.client.user_id();
     let can_redact = match me {
@@ -463,6 +533,8 @@ async fn snapshot(
     let mut next_cache = HashMap::with_capacity(items.len());
     let mut missing = Vec::new();
     let mut reached_start = false;
+    // Quando o primeiro toque em curso vence.
+    let mut expires = None;
     for (index, item) in items.iter().enumerate() {
         let key = item.unique_id().0.clone();
         if item.as_event().is_some_and(|event| session.is_ignored(event.sender())) {
@@ -482,8 +554,17 @@ async fn snapshot(
         if matches!(item.kind(), TimelineItemKind::Virtual(VirtualTimelineItem::TimelineStart)) {
             reached_start = true;
         }
+        // O desfecho de uma chamada depende do que veio depois dela e do relógio.
+        let ringing = item
+            .as_event()
+            .filter(|event| matches!(event.content(), TimelineItemContent::RtcNotification { .. }));
+        if let Some(event) = ringing {
+            let until = call::outcome(&items, event, false, now_ms()).1;
+            expires = expires.into_iter().chain(until).min();
+        }
         let cached = cache.remove(&key).filter(|cached| {
-            Arc::ptr_eq(&cached.source, item)
+            ringing.is_none()
+                && Arc::ptr_eq(&cached.source, item)
                 && cached.online == online
                 && cached.readers == readers[index]
                 && cached.can_redact == can_redact
@@ -492,7 +573,7 @@ async fn snapshot(
         let cached = match cached {
             Some(cached) => cached,
             None => {
-                let context = Context { session, room, ids: &ids, online, can_redact };
+                let context = Context { session, room, items: &items, ids: &ids, online, can_redact };
                 let Some(translation) = context.item(item, &key, readers[index], is_pinned).await else {
                     continue;
                 };
@@ -525,7 +606,7 @@ async fn snapshot(
         newer: if open.focus.is_some() { open.newer.borrow().clone() } else { History::Complete },
         typing: writing.into(),
     };
-    (timeline, missing)
+    (timeline, missing, expires)
 }
 
 /// O marcador do SDK também para antes do que a própria conta enviou, e isso não é novidade para ela.
@@ -543,6 +624,7 @@ fn drop_own_marker(items: &mut Vec<TimelineItem>) {
 struct Context<'a> {
     session: &'a Session,
     room: &'a SdkRoom,
+    items: &'a Vector<Arc<SdkItem>>,
     ids: &'a HashMap<&'a matrix_sdk::ruma::EventId, &'a str>,
     online: bool,
     can_redact: bool,
@@ -593,8 +675,10 @@ impl Context<'_> {
                 None => Notice::AvatarChanged,
             },
             TimelineItemContent::OtherState(state) => state_notice(state.content())?,
-            TimelineItemContent::CallInvite | TimelineItemContent::RtcNotification { .. } => {
-                Notice::CallStarted
+            TimelineItemContent::CallInvite => Notice::Call(CallOutcome::Started),
+            TimelineItemContent::RtcNotification { declined_by, .. } => {
+                let declined = declined_by.iter().any(|user| user != event.sender());
+                Notice::Call(call::outcome(self.items, event, declined, now_ms()).0)
             }
             TimelineItemContent::FailedToParseState { .. } => return None,
         };
@@ -631,7 +715,9 @@ impl Context<'_> {
         let (body, edited) = match content {
             TimelineItemContent::MsgLike(like) => match &like.kind {
                 MsgLikeKind::Message(message) => {
-                    let mut body = self.body(message.msgtype());
+                    // Quem foi citado só pelo identificador aparece com o nome.
+                    let names = rooms::link_names(self.session, self.room, message.msgtype()).await;
+                    let mut body = self.body(message.msgtype(), &names);
                     let mut text = match &body {
                         Body::Text(text) => text.to_string(),
                         _ => String::new(),
@@ -741,15 +827,22 @@ impl Context<'_> {
             TimelineDetails::Ready(original) => Some(original),
             _ => None,
         };
+        let preview = match original {
+            Some(original) => rooms::preview_of(self.session, self.room, &original.content).await,
+            None => None,
+        };
         Reply {
             id: MessageId::new(id),
             event: salve_api::EventId::new(event_id.as_str()),
             sender: original.map(|original| self.sender(&original.sender, &original.sender_profile)),
-            preview: original.and_then(|original| preview_content(&original.content)),
+            preview,
         }
     }
 
-    fn body(&self, kind: &MessageType) -> Body {
+    fn body(&self, kind: &MessageType, names: &Names) -> Body {
+        if let Some(text) = formatted::text(kind, Style::Markdown, names) {
+            return Body::Text(text.into());
+        }
         let media = &self.session.media;
         let size = |value: Option<matrix_sdk::ruma::UInt>| value.map(u64::from);
         let side = |value: Option<matrix_sdk::ruma::UInt>| value.and_then(|v| u32::try_from(v).ok());
@@ -766,9 +859,6 @@ impl Context<'_> {
             duration_ms: None,
         };
         match kind {
-            MessageType::Text(text) => Body::Text(text.body.as_str().into()),
-            MessageType::Notice(text) => Body::Text(text.body.as_str().into()),
-            MessageType::Emote(text) => Body::Text(format!("* {}", text.body).into()),
             MessageType::Image(image) => {
                 let mut result = file(&image.source, image.filename(), image.caption());
                 if let Some(info) = &image.info {
@@ -888,11 +978,11 @@ pub(crate) fn is_media(kind: &MessageType) -> bool {
     )
 }
 
-pub(crate) fn message_preview(kind: &MessageType) -> PreviewContent {
+pub(crate) fn message_preview(kind: &MessageType, names: &Names) -> PreviewContent {
+    if let Some(text) = formatted::text(kind, Style::Plain, names) {
+        return PreviewContent::Text(text.into());
+    }
     match kind {
-        MessageType::Text(text) => PreviewContent::Text(text.body.as_str().into()),
-        MessageType::Notice(text) => PreviewContent::Text(text.body.as_str().into()),
-        MessageType::Emote(text) => PreviewContent::Text(format!("* {}", text.body).into()),
         MessageType::Image(_) => PreviewContent::Image,
         MessageType::Video(_) => PreviewContent::Video,
         MessageType::Audio(audio) if audio.voice.is_some() => PreviewContent::Voice {
@@ -909,7 +999,7 @@ pub(crate) fn message_preview(kind: &MessageType) -> PreviewContent {
     }
 }
 
-pub(crate) fn preview_content(content: &TimelineItemContent) -> Option<PreviewContent> {
+pub(crate) fn preview_content(content: &TimelineItemContent, names: &Names) -> Option<PreviewContent> {
     // Entrada na sala e outros eventos de estado não são mensagens: a lista fica sem prévia.
     let like = match content {
         TimelineItemContent::MsgLike(like) => like,
@@ -919,7 +1009,7 @@ pub(crate) fn preview_content(content: &TimelineItemContent) -> Option<PreviewCo
         _ => return None,
     };
     Some(match &like.kind {
-        MsgLikeKind::Message(message) => message_preview(message.msgtype()),
+        MsgLikeKind::Message(message) => message_preview(message.msgtype(), names),
         MsgLikeKind::Redacted => PreviewContent::Deleted,
         MsgLikeKind::UnableToDecrypt(_) => PreviewContent::Undecryptable,
         MsgLikeKind::Sticker(_) => PreviewContent::Image,

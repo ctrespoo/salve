@@ -132,6 +132,17 @@ fn links(html: &str) -> Vec<(OwnedUserId, String)> {
         .collect()
 }
 
+/// Os links a pessoas de uma mensagem recebida.
+pub(crate) fn linked(kind: &MessageType) -> Vec<(OwnedUserId, String)> {
+    let formatted = match kind {
+        MessageType::Text(text) => text.formatted.as_ref(),
+        MessageType::Notice(text) => text.formatted.as_ref(),
+        MessageType::Emote(text) => text.formatted.as_ref(),
+        _ => None,
+    };
+    formatted.map(|formatted| links(&formatted.body)).unwrap_or_default()
+}
+
 /// O que uma mensagem recebida cita.
 #[derive(Default)]
 pub(crate) struct Cited {
@@ -148,16 +159,9 @@ pub(crate) fn read(
     mentions: Option<&Mentions>,
     me: Option<&UserId>,
 ) -> Cited {
-    let formatted = match kind {
-        MessageType::Text(text) => text.formatted.as_ref(),
-        MessageType::Notice(text) => text.formatted.as_ref(),
-        MessageType::Emote(text) => text.formatted.as_ref(),
-        _ => None,
-    };
-    let linked = formatted.map(|formatted| links(&formatted.body)).unwrap_or_default();
     let mut cited = Cited::default();
     let mut seen = BTreeSet::new();
-    for (user, label) in linked {
+    for (user, label) in linked(kind) {
         let name = label.strip_prefix('@').unwrap_or(&label);
         // Um link sem texto não cita ninguém pelo nome, e o "@" cairia em qualquer lugar.
         if !name.is_empty()

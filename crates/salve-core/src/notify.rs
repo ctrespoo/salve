@@ -69,7 +69,10 @@ async fn build(
         room: RoomId::new(room.room_id().as_str()),
         room_name: rooms::room_name(room).await,
         sender: rooms::person(session, room, &event.sender).await,
-        content: timeline::message_preview(&event.content.msgtype),
+        content: timeline::message_preview(
+            &event.content.msgtype,
+            &rooms::link_names(session, room, &event.content.msgtype).await,
+        ),
         mention: actions.iter().any(Action::is_highlight),
     })
 }

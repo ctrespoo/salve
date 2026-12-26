@@ -156,6 +156,12 @@ impl SpaceTree {
         self.channels.contains_key(room)
     }
 
+    /// Nome do canal segundo a hierarquia, para antes de a sala sincronizar.
+    pub(crate) fn name_of(&self, room: &SdkRoomId) -> Option<&str> {
+        let hierarchy = self.hierarchies.get(self.channels.get(room)?)?;
+        hierarchy.get(room)?.name.as_deref()
+    }
+
     pub(crate) fn is_stale(&self, room: &SdkRoomId) -> bool {
         self.moved.contains(room)
     }
@@ -290,8 +296,10 @@ impl SpaceTree {
         let summary = self.hierarchies.get(root).and_then(|rooms| rooms.get(id));
         let joined = local.as_ref().is_some_and(|room| room.state() == RoomState::Joined);
         let invited = local.as_ref().is_some_and(|room| room.state() == RoomState::Invited);
+        // Recém-ingressado, o canal ainda não sincronizou: sem nome nem tipo, vale o da hierarquia.
+        let synced = joined && local.as_ref().is_some_and(|room| room.create_content().is_some());
         let (name, kind, restricted, open) = match (&local, summary) {
-            (Some(room), _) if joined => {
+            (Some(room), _) if synced || (joined && summary.is_none()) => {
                 let levels = rooms::power_levels(room).await;
                 let kind = if is_call_type(room.room_type().as_ref()) {
                     ChannelKind::Voice

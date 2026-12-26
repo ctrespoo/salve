@@ -10,6 +10,7 @@ mod chat;
 mod dialogs;
 mod entry;
 mod events;
+mod feedback;
 mod links;
 mod manage;
 mod messages;
@@ -124,6 +125,8 @@ enum Filter {
 }
 #[derive(Clone)]
 enum Dialog {
+    Account,
+    Stage,
     RoleFilter,
     Language,
     Person(Person),
@@ -146,7 +149,6 @@ enum Dialog {
     Channel(RoomId),
     Category(RoomId),
     Room(RoomId),
-    SpaceQuick(RoomId),
     Settings(RoomId),
     Moderate(RoomId, UserId),
     Confirm { title: String, detail: String, action: Command },
@@ -184,6 +186,8 @@ struct Draft {
 }
 #[derive(Default)]
 struct Form {
+    failed: bool,
+    pending: Vec<RequestId>,
     settings: manage::Section,
     discard: bool,
     history: Option<HistoryAccess>,
@@ -203,7 +207,10 @@ struct Form {
     category: Option<RoomId>,
 }
 enum Pending {
+    Forward,
+    Page(RoomId, bool),
     Results(RoomId, u64),
+    LeaveCall,
     JoinCall(RoomId),
     JoinLink(EventId),
     SeekEvent(RoomId, EventId),
@@ -216,6 +223,7 @@ enum Pending {
     Provider,
     People,
     Open(RoomId),
+    Members(RoomId),
     Media(MediaId),
     Save(Media),
     Play(Media, bool),
@@ -226,6 +234,8 @@ enum Pending {
 }
 #[derive(Default)]
 struct Requests {
+    jobs: RefCell<Vec<feedback::Job>>,
+    previews: RefCell<HashMap<RequestId, Arc<Image>>>,
     seq: Cell<u64>,
     pending: RefCell<HashMap<RequestId, Pending>>,
 }
@@ -412,7 +422,7 @@ impl Salve {
                 if matches!(event, InputEvent::Change) && matches!(field, Name | Topic | Reason) {
                     this.form.required = false;
                 }
-                if matches!(event, InputEvent::PressEnter { .. }) {
+                if !this.saving() && matches!(event, InputEvent::PressEnter { .. }) {
                     match field {
                         User if this.provider.as_ref().is_some_and(|p| p.password) => {
                             this.fields[&Password].update(cx, |i, cx| i.focus(w, cx))
@@ -455,6 +465,7 @@ impl Salve {
             match event {
                 InputEvent::PressEnter { shift: false, .. } if this.dialog.is_none() => this.post(w, cx),
                 InputEvent::Change => {
+                    this.expand_shortcode(w, cx);
                     this.desk.suggestion = 0;
                     this.typing(cx)
                 }
@@ -521,7 +532,8 @@ impl Salve {
             community: None,
             chat: None,
             timeline: None,
-            history: ListState::new(0, ListAlignment::Bottom, px(200.)),
+            // O salto centralizado precisa das alturas medidas de meia tela antes do alvo.
+            history: ListState::new(0, ListAlignment::Bottom, (w.viewport_size().height * 0.5).max(px(540.))),
             receipts: HashMap::new(),
             drafts: HashMap::new(),
             compose: Compose::New,
@@ -674,10 +686,6 @@ impl Salve {
             .or_else(|| self.space(id).map(|r| r.permissions))
             .unwrap_or_default()
     }
-    fn request(&self, cmd: Command, op: Pending) {
-        let id = self.requests.start(op);
-        self.backend.send(id, cmd)
-    }
     fn send(&self, cmd: Command) {
         if matches!(cmd, Command::SetDeafened(_)) && self.call.is_none() {
             return;
@@ -686,20 +694,24 @@ impl Salve {
             self.desk.last_call.replace(Some((room.clone(), *ring, *microphone, *camera)));
         }
         let op = match &cmd {
+            Command::LeaveCall => Pending::LeaveCall,
+            Command::Forward { .. } => Pending::Forward,
             Command::JoinCall { room, .. } => Pending::JoinCall(room.clone()),
             Command::SetPinned { room, .. } => Pending::Pin(room.clone()),
             Command::StartDirect(_)
             | Command::CreateGroup { .. }
             | Command::CreateCommunity { .. }
-            | Command::CreateCategory { .. }
             | Command::Join(_)
             | Command::MakeInviteLink(_) => Pending::Navigate(None),
             Command::JoinByAddress(url) => links::message_link(url)
                 .map_or(Pending::Navigate(None), |(_, event)| Pending::JoinLink(event)),
-            Command::CreateChannel { community, .. } => Pending::Navigate(Some(community.clone())),
+            Command::CreateCategory { community, .. } | Command::CreateChannel { community, .. } => {
+                Pending::Navigate(Some(community.clone()))
+            }
             Command::DiscoverProvider { .. } => Pending::Provider,
             Command::FindPeople { .. } => Pending::People,
             Command::Recover { .. } => Pending::Recovery,
+            Command::WatchMembers(id) => Pending::Members(id.clone()),
             Command::OpenTimeline(id) => Pending::Open(id.clone()),
             Command::FocusLatest(id) => Pending::Live(id.clone()),
             _ => Pending::Other,
@@ -707,14 +719,36 @@ impl Salve {
         self.request(cmd, op)
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.update_feedback(cx);
+        if self.dialog.is_none() && self.incoming.is_some() {
+            self.show(Dialog::Incoming, w, cx);
+            cx.notify()
+        }
+        if self.dialog.is_none()
+            && let Some((id, _)) = &self.desk.arriving
+            && (self.room(id).is_some() || self.space(id).is_some())
+            && let Some((id, parent)) = self.desk.arriving.take()
+        {
+            self.outcome(Pending::Navigate(parent), Outcome::Room(id), w, cx);
+            cx.notify()
+        }
+        if let Some((_, _, _, until)) = &mut self.desk.tip
+            && *until != 0
+            && *until <= self.platform.now_ms()
+        {
+            *until = 0;
+            cx.notify()
+        }
+        if self.desk.drag_until > 0 && self.platform.now_ms() > self.desk.drag_until {
+            self.desk.drag_until = 0;
+            cx.notify()
+        }
         self.read_visible(w);
+        self.scroll_history(cx);
         if let Some(rec) = &self.recorder
             && !rec.paused()
         {
-            if self.desk.levels.len() == 32 {
-                self.desk.levels.pop_front();
-            }
-            self.desk.levels.push_back(rec.level().clamp(0., 1.))
+            self.desk.levels.push(rec.level().clamp(0., 1.))
         }
         if self.chat_visible()
             && let Some(t) = &self.timeline
@@ -735,6 +769,14 @@ impl Salve {
             }
         }
         let now = self.platform.now_ms();
+        if self.desk.ready_until > 0 && now >= self.desk.ready_until {
+            self.desk.ready_until = 0;
+            cx.notify()
+        }
+        if self.stream_ended && now >= self.desk.stream_end_until {
+            self.stream_ended = false;
+            cx.notify()
+        }
         if matches!(self.desk.jump,Some(Jump::Shown(_,until)) if until<=now) {
             self.desk.jump = None;
             cx.notify()
@@ -810,7 +852,7 @@ impl Render for Salve {
         self.desk.maximized = w.is_maximized();
         self.update_placeholder(w, cx);
         self.media.generation += 1;
-        self.video.begin(self.dialog.is_some(), self.platform.now_ms(), cx);
+        self.video.begin(self.platform.now_ms(), cx);
         let p = self.p;
         let signed = self.account().is_some();
         let mut root = col()
@@ -824,6 +866,13 @@ impl Render for Salve {
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
             .track_focus(&self.focus)
+            .on_mouse_down(
+                gpui_kit::MouseButton::Left,
+                cx.listener(|s, _, _, cx| {
+                    s.desk.tip = None;
+                    cx.notify()
+                }),
+            )
             .capture_action(cx.listener(Self::paste_image))
             .capture_action(cx.listener(|s, _: &gpui_kit::component::input::MoveUp, w, cx| {
                 if s.suggestion_key("up", w, cx) || s.edit_last(w, cx) {
@@ -937,14 +986,18 @@ impl Render for Salve {
                         .bg(rgb(p.panel))
                         .shadow_lg()
                         .child(icon("circle-check", 18., p.ok))
-                        .child(bold(self.t.copied, 14., p.fg)),
+                        .child(bold(
+                            if self.desk.forwarded { self.t.forwarded } else { self.t.copied },
+                            14.,
+                            p.fg,
+                        )),
                 ),
             );
         }
         if let Some(dialog) = &self.dialog {
             use gpui_kit::{Animation, AnimationExt as _};
             let modal = self.modal(dialog, cx);
-            root = if self.reduced {
+            root = if self.reduced || matches!(dialog, Dialog::Language | Dialog::Provider) {
                 root.child(modal)
             } else {
                 root.child(modal.with_animation(
@@ -953,6 +1006,46 @@ impl Render for Salve {
                     |d, t| d.opacity(t),
                 ))
             };
+        }
+        if self.saving() {
+            root = root.child(div().absolute().inset_0().size_full().occlude().cursor_default())
+        }
+        if let Some(feedback) = self.feedback() {
+            root = root.child(feedback)
+        }
+        if let Some(key) = self.desk.text_menu {
+            root = root.child(self.edit_menu(key))
+        }
+        if let Some((name, x, y, 0)) = &self.desk.tip
+            && self.dialog.is_none()
+            && self.desk.text_menu.is_none()
+        {
+            let rail = *x < 80.;
+            let y = y - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
+            let top = if rail {
+                y - 17.
+            } else if y < 100. {
+                y + 32.
+            } else {
+                y - 69.
+            };
+            root = root.child(
+                row()
+                    .absolute()
+                    .top(px(top.max(4.)))
+                    .when(rail, |d| d.left(px(if self.small() { 65. } else { 81. })))
+                    .when(!rail && *x > self.width * 0.5, |d| d.right(px((self.width - x - 20.).max(6.))))
+                    .when(!rail && *x <= self.width * 0.5, |d| d.left(px(x - 12.)))
+                    .bg(rgb(p.panel))
+                    .rounded(px(9.))
+                    .border_1()
+                    .border_color(rgb(p.line))
+                    .shadow_lg()
+                    .py_1()
+                    .px_3()
+                    .max_w(px(275.))
+                    .child(bold(name.clone(), 13., p.fg)),
+            )
         }
         self.video.end(w, cx);
         if self.platform.kind() == PlatformKind::Windows {

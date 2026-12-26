@@ -28,7 +28,7 @@ fn markdown(text: &str) -> String {
     result
 }
 fn setup(item: &TimelineItem) -> bool {
-    matches!(item, TimelineItem::Notice { .. })
+    matches!(item, TimelineItem::Notice {notice,..} if !matches!(notice,Notice::Call(_)))
 }
 pub(super) fn locked(item: &TimelineItem) -> bool {
     matches!(item,TimelineItem::Message(m) if m.body==Body::Undecryptable)
@@ -115,11 +115,16 @@ impl Salve {
         let start = raw.items[..end].iter().rposition(|v| !setup(v)).map_or(0, |i| i + 1);
         let mut lines = Vec::new();
         let mut names = Vec::new();
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
         let mut joined = true;
         let mut left = true;
         for v in &raw.items[start..=end] {
             let TimelineItem::Notice { who, notice, timestamp_ms, .. } = v else { continue };
-            names.push(who.name.as_ref());
+            if seen.insert(&who.id) {
+                unique.push(who);
+                names.push(who.name.as_ref());
+            }
             joined &= matches!(notice, Notice::Joined);
             left &= matches!(notice, Notice::Left);
             let (template, extra) = match notice {
@@ -134,7 +139,7 @@ impl Salve {
                 Notice::RoomRenamed { new, .. } => (t.renamed, new.as_ref()),
                 Notice::TopicChanged(n) => (t.changed, n.as_ref()),
                 Notice::EncryptionEnabled => (t.secured, ""),
-                Notice::CallStarted => (t.started, ""),
+                Notice::Call(_) => continue,
                 Notice::NameChanged { new, .. } => (t.rename_detail, new.as_deref().unwrap_or(t.unknown)),
                 Notice::AvatarChanged | Notice::RoomAvatarChanged => (t.changed_avatar, ""),
                 Notice::SettingsChanged => (t.changed_settings, ""),
@@ -174,12 +179,14 @@ impl Salve {
         if names.len() == 2 {
             summary = names.join(t.and_names)
         }
-        summary = if joined {
+        summary = if names.len() == 1 && (joined || left) {
+            (if joined { t.joined } else { t.left }).replace("{}", &summary)
+        } else if joined {
             t.joined_many.replace("{}", &summary)
         } else if left {
             t.left_many.replace("{}", &summary)
         } else {
-            format!("{} · {}", t.activity, t.activity_count.replace("{}", &names.len().to_string()))
+            format!("{} · {}", t.activity, t.activity_count.replace("{}", &lines.len().to_string()))
         };
         let open = self.desk.expanded.contains(id);
         let key = id.clone();
@@ -201,7 +208,7 @@ impl Salve {
                 .id(format!("activity-{id}"))
                 .child(space())
                 .when(!open && !self.small(), |d| {
-                    d.children(lines.iter().take(3).map(|(who, _, _)| self.face(who, 22.).ml(px(-6.))))
+                    d.children(unique.iter().take(3).map(|who| self.face(who, 22.).ml(px(-6.))))
                 })
                 .text_color(rgb(p.sub)),
             )
@@ -237,7 +244,7 @@ impl Salve {
         if index == 0 {
             let action = send(Command::LoadOlder(tl.room.clone()));
             return item.items_center().child(match &tl.history {
-                History::Idle => div().child(self.btn("", t.older, action)),
+                History::Idle => div(),
                 History::Loading => self.hint(t.loading),
                 History::Failed(f) => col().child(self.hint(self.failure(f.kind))).child(self.btn(
                     "refresh-cw",
@@ -257,6 +264,28 @@ impl Salve {
         match entry {
             TimelineItem::Day { timestamp_ms } => item.child(self.divider(&self.day(*timestamp_ms), p.sub)),
             TimelineItem::NewMessages => item.child(self.divider(t.new_messages, p.accent)),
+            TimelineItem::Notice { notice: Notice::Call(outcome), who, timestamp_ms, .. } => {
+                let (ic, title, c) = match outcome {
+                    CallOutcome::Started => ("phone", t.called, p.fg),
+                    CallOutcome::Missed => ("phone-off", t.missed, p.bad),
+                    CallOutcome::Declined => ("phone-off", t.declined_call, p.bad),
+                };
+                item.items_center().child(
+                    row()
+                        .py_2()
+                        .px_3()
+                        .gap_2()
+                        .rounded(px(14.))
+                        .bg(rgb(p.panel))
+                        .child(icon(ic, 18., c))
+                        .child(
+                            col()
+                                .child(bold(title, 14., c))
+                                .child(label(who.name.to_string(), 12., p.sub).truncate()),
+                        )
+                        .child(label(self.time(*timestamp_ms), 12., p.sub)),
+                )
+            }
             TimelineItem::Notice { id, .. } => item.items_center().child(self.activity(id)),
             TimelineItem::Message(m) => {
                 let small = side || self.width < 1030. || self.desk.pane.is_some() && self.width < 1430.;
@@ -438,7 +467,20 @@ impl Salve {
                 }
                 let avatar = if small { 32. } else { 40. };
                 let quick = self.dialog.is_none();
+                let waiting = self.pending(|cmd| match cmd {
+                    Command::DeleteMessage { room, message, .. }
+                    | Command::RetrySend { room, message }
+                    | Command::ToggleReaction { room, message, .. } => room == &tl.room && message == &m.id,
+                    Command::SetPinned { room, event, .. } => {
+                        room == &tl.room && m.event.as_ref() == Some(event)
+                    }
+                    _ => false,
+                });
                 let block = row()
+                    .when(waiting, |d| d.opacity(0.65))
+                    .when(m.mine && matches!(m.delivery, Delivery::Queued | Delivery::Sending { .. }), |d| {
+                        d.opacity(0.73)
+                    })
                     .id(format!("message-{}", m.event.as_ref().map_or(m.id.as_str(), EventId::as_str)))
                     .on_mouse_down(
                         gpui_kit::MouseButton::Right,
@@ -546,14 +588,41 @@ impl Salve {
                         }),
                 ),
                 Delivery::Queued => {
-                    status.child(icon("clock", 14., p.sub)).child(label(t.queued, 12., p.sub))
+                    status.child(icon("wifi-off", 14., p.accent)).child(label(t.queued_offline, 12., p.fg))
                 }
-                Delivery::Sending { progress_percent } => status.child(label(
-                    progress_percent.map(|n| format!("{n}%")).unwrap_or_else(|| t.sending.into()),
-                    12.,
-                    p.sub,
-                )),
-                Delivery::Failed(f) => status.child(label(self.failure(f.kind), 12., p.bad)),
+                Delivery::Sending { progress_percent } => status
+                    .child(icon("clock", 14., p.sub))
+                    .when_some(*progress_percent, |d, n| {
+                        d.child(
+                            div().w(px(74.)).h(px(4.)).bg(rgb(p.edge)).rounded_full().child(
+                                div()
+                                    .w(px(0.74 * f32::from(n.min(100))))
+                                    .h_full()
+                                    .rounded_full()
+                                    .bg(rgb(p.accent)),
+                            ),
+                        )
+                    })
+                    .child(label(
+                        progress_percent.map_or_else(|| t.sending.to_owned(), |n| format!("{n}%")),
+                        12.,
+                        p.fg,
+                    )),
+                Delivery::Failed(_) if self.pending(|cmd|matches!(cmd,Command::RetrySend{room,message} if message==&m.id && Some(room)==self.chat.as_ref()))=>status.child(icon("clock",14.,p.sub)).child(label(t.sending,12.,p.fg)),
+Delivery::Failed(f) => status
+                    .child(icon("circle-alert", 15., p.bad))
+                    .child(label(self.failure(f.kind), 12., p.bad))
+                    .when_some(self.chat.clone(), |d, room| {
+                        d.child(
+                            self.btn(
+                                "refresh-cw",
+                                t.retry,
+                                send(Command::RetrySend { room, message: m.id.clone() }),
+                            )
+                            .id(("retry-post", index))
+                            .bg(rgb(p.risk)),
+                        )
+                    }),
             }
         }
 
@@ -592,7 +661,12 @@ impl Salve {
                     .overflow_hidden()
                     .justify_center()
                     .bg(rgb(p.side))
-                    .when(picture.is_none() && !video, |d| d.child(self.hint(t.loading)))
+                    .when(
+                        picture.is_none()
+                            && !video
+                            && self.slow(|cmd| matches!(cmd,Command::LoadMedia(id) if id==key)),
+                        |d| d.child(icon("image", 24., p.sub)).child(self.hint(t.loading).ml_2()),
+                    )
                     .when_some(picture, |d, i| {
                         d.child(img(i).size_full().object_fit(ObjectFit::Contain).rounded(px(12.)))
                     })
@@ -689,9 +763,7 @@ impl Salve {
                     .child(
                         col()
                             .child(bold(v.file_name.to_string(), 14., p.fg))
-                            .when_some(v.size_bytes, |d, n| {
-                                d.child(self.hint(format!("{:.1} KB", n as f64 / 1024.)))
-                            }),
+                            .when_some(v.size_bytes, |d, n| d.child(self.hint(chat::file_size(n)))),
                     )
                     .child(icon("download", 18., p.sub)),
                 )
@@ -831,6 +903,48 @@ impl Salve {
                     submit(Command::DiscardFailed { room: id.clone(), message: m.id.clone() }),
                 ));
         }
+        if let Body::Text(text) = &m.body {
+            for (i, url) in text
+                .split_whitespace()
+                .map(|s| {
+                    s.split_once("](")
+                        .map_or(s, |(_, v)| v)
+                        .trim_start_matches('<')
+                        .trim_end_matches(['>', ')', ',', '.', ';', '!', '?'])
+                })
+                .filter(|v| allowed(v))
+                .enumerate()
+            {
+                let address = url.to_owned();
+                let copy = address.clone();
+                d = d
+                    .child(
+                        self.menu(
+                            "link",
+                            if i == 0 {
+                                t.open_link.to_owned()
+                            } else {
+                                format!("{} · {}", t.open_link, url)
+                            },
+                            move |s, w, cx| {
+                                s.close(w, cx);
+                                if !s.visit_link(&address, w, cx) {
+                                    s.platform.open_url(&address)
+                                }
+                            },
+                        )
+                        .id(("open-url", i)),
+                    )
+                    .child(
+                        self.menu("copy", t.copy_address, move |s, w, cx| {
+                            s.copy_text(copy.clone(), cx);
+                            s.close(w, cx)
+                        })
+                        .id(("copy-url", i)),
+                    )
+                    .child(self.rule())
+            }
+        }
         let can_send = room.permissions.send && sent(m);
         if can_send {
             d = d
@@ -969,6 +1083,32 @@ mod tests {
         assert_eq!(collapsed.items.len(), 3);
         assert_eq!(collapsed.items.last(), Some(&readable));
         assert_eq!(raw.items.len(), 5);
+    }
+    #[test]
+    fn calls_stay_visible_between_activity_summaries() {
+        let event = |id: &str, notice| TimelineItem::Notice {
+            id: MessageId::new(id),
+            who: example().sender,
+            timestamp_ms: 1,
+            notice,
+        };
+        let call = event("ring", Notice::Call(CallOutcome::Missed));
+        let raw = Arc::new(Timeline {
+            focus: None,
+            newer: History::Complete,
+            room: RoomId::new("r"),
+            items: Arc::from([
+                event("create", Notice::Created),
+                event("join", Notice::Joined),
+                call.clone(),
+                event("leave", Notice::Left),
+            ]),
+            history: History::Complete,
+            typing: Arc::default(),
+        });
+        let visible = project(raw);
+        assert_eq!(visible.items.len(), 3);
+        assert_eq!(visible.items[1], call);
     }
     #[test]
     fn markers_require_a_message_below() {

@@ -11,6 +11,7 @@ mod auth;
 mod calls;
 mod config;
 mod error;
+mod formatted;
 mod manage;
 mod media;
 mod mentions;

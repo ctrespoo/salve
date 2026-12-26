@@ -27,6 +27,11 @@ impl Salve {
             || f.notify.is_some_and(|n| self.room(id).is_some_and(|r| r.notify != n))
     }
     fn save_settings(&mut self, id: &RoomId, w: &mut Window, cx: &mut Cx) {
+        if self.saving() {
+            return;
+        }
+        let before = self.requests.seq.get();
+        self.error = None;
         if self.permissions(id).change_settings {
             let name = self.text(Field::Name, cx);
             if name.is_empty() {
@@ -44,7 +49,7 @@ impl Salve {
                 }
             }
             if self.form.photo.is_some() || self.form.remove_photo {
-                let image = self.form.photo.take();
+                let image = self.form.photo.clone();
                 self.send(Command::SetRoomAvatar { room: id.clone(), image })
             }
             if let Some(history) = self.form.history
@@ -58,7 +63,10 @@ impl Salve {
         {
             self.send(Command::SetNotifications { room: id.clone(), mode })
         }
-        self.close(w, cx)
+        self.wait_form(before, w, cx);
+        if !self.saving() {
+            self.close(w, cx)
+        }
     }
     fn option_card(&self, title: &'static str, help: &'static str, on: bool, action: impl Click) -> Button {
         let p = self.p;
@@ -173,12 +181,10 @@ impl Salve {
                                     .child(self.title(self.value(Field::Name, cx), 19.).truncate())
                                     .child(
                                         self.hint(
-                                            t.community_count.replace(
-                                                "{}",
-                                                &r.map(|r| r.member_count)
+                                            self.member_count(
+                                                r.map(|r| r.member_count)
                                                     .or_else(|| c.map(|c| c.member_count))
-                                                    .unwrap_or_default()
-                                                    .to_string(),
+                                                    .unwrap_or_default(),
                                             ),
                                         ),
                                     )

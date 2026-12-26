@@ -18,7 +18,7 @@ use matrix_sdk::{
         },
     },
 };
-use salve_api::{Event, Failure, FailureKind, Outcome, Person, Presence, Profile, RoomId, UserId};
+use salve_api::{Event, Failure, FailureKind, Outcome, Person, Presence, Profile, RoomId, Upload, UserId};
 use std::{collections::BTreeSet, rc::Rc, sync::Arc};
 
 /// Pessoa a partir do perfil público, sem contexto de sala.
@@ -212,11 +212,19 @@ async fn existing_direct(
     Ok(None)
 }
 
-pub(crate) async fn create_group(session: &Session, name: &str, invite: &[UserId]) -> Result<Outcome> {
+pub(crate) async fn create_group(
+    session: &Session,
+    name: &str,
+    avatar: Option<Upload>,
+    invite: &[UserId],
+) -> Result<Outcome> {
     let invite = invite.iter().map(parse_user).collect::<Result<Vec<_>>>()?;
     let mut request = private_room(invite)?;
     request.name = Some(name.to_owned());
     request.preset = Some(RoomPreset::PrivateChat);
+    if let Some(avatar) = avatar {
+        request.initial_state.push(session.avatar_state(&avatar).await?);
+    }
     let room = session.client.create_room(request).await.map_err(error::sdk)?;
     let _ = session.rooms_dirty.unbounded_send(Some(room.room_id().to_owned()));
     Ok(Outcome::Room(RoomId::new(room.room_id().as_str())))

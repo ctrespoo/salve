@@ -1,5 +1,4 @@
 use super::*;
-use gpui_kit::component::tooltip::Tooltip;
 
 impl Salve {
     fn watch_members(&mut self, id: Option<RoomId>) {
@@ -10,13 +9,23 @@ impl Salve {
             self.send(Command::UnwatchMembers(old))
         }
         self.members = None;
+        self.desk.member_error = None;
         self.desk.member_room = id.clone();
         if let Some(id) = id {
             self.send(Command::WatchMembers(id))
         }
     }
     pub(super) fn page(&mut self, page: Page, w: &mut Window, cx: &mut Cx) {
-        self.requests.clear_dialog();
+        self.desk.arriving = None;
+        if !self.saving() {
+            self.requests.clear_dialog();
+        }
+        if page == Page::Call
+            && self.side_chat
+            && let Some(call) = &self.call
+        {
+            self.select_chat(Some(call.room.clone()), w, cx);
+        }
         if let Page::Members(id) = &page {
             self.watch_members(Some(id.clone()));
             self.role_filter = None;
@@ -76,12 +85,15 @@ impl Salve {
         }
     }
     pub(super) fn select_chat(&mut self, id: Option<RoomId>, w: &mut Window, cx: &mut Cx) {
+        self.desk.arriving = None;
         if self.chat == id {
             return;
         }
         self.stop_typing();
         self.desk.pane = None;
         self.desk.jump = None;
+        self.desk.paging = None;
+        self.desk.center_event = None;
         self.desk.to_live = false;
         self.desk.query_id += 1;
         self.desk.expanded.clear();
@@ -129,6 +141,9 @@ impl Salve {
         self.drawer = self.narrow();
     }
     pub(super) fn back(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.desk.text_menu.take().is_some() {
+            return;
+        }
         if self.dialog.is_some() {
             self.dismiss(w, cx)
         } else if self.expanded {
@@ -168,6 +183,11 @@ impl Salve {
         }
     }
     pub(super) fn keyboard(&mut self, e: &gpui_kit::KeyDownEvent, w: &mut Window, cx: &mut Cx) {
+        if self.saving() {
+            cx.stop_propagation();
+            w.prevent_default();
+            return;
+        }
         let k = &e.keystroke;
         if !k.modifiers.shift && k.key == "tab" && self.suggestion_key("tab", w, cx) {
             cx.stop_propagation();
@@ -371,14 +391,12 @@ impl Salve {
                         })
                         .on_mouse_down(
                             gpui_kit::MouseButton::Right,
-                            context_menu(self.weak.clone(), Dialog::SpaceQuick(c.id.clone())),
+                            context_menu(self.weak.clone(), Dialog::Room(c.id.clone())),
                         )
                         .rounded(px(19.))
                         .when(active, |d| d.border_2().border_color(rgb(SUN)).p(px(3.)))
                         .child(badge)
-                        .when(self.dialog.is_none(), |d| {
-                            d.tooltip(move |w, cx| Tooltip::new(name.clone()).build(w, cx))
-                        }),
+                        .when(self.dialog.is_none(), |d| self.with_tip(d, name.into())),
                     ),
             );
         }
@@ -415,6 +433,10 @@ impl Salve {
             .when_some(self.account(), |d, a| {
                 d.child(
                     self.hit("profile", t.profile, |s, w, cx| s.page(Page::Settings(Tab::Profile), w, cx))
+                        .on_mouse_down(
+                            gpui_kit::MouseButton::Right,
+                            context_menu(self.weak.clone(), Dialog::Account),
+                        )
                         .relative()
                         .child(self.avatar(a.user_id.as_str(), &a.display_name, a.avatar.as_ref(), 44.))
                         .child(
@@ -474,6 +496,11 @@ impl Salve {
                 let (ic, color) = match delivery {
                     Some(Delivery::Read { .. }) => ("check-check", p.accent),
                     Some(Delivery::Queued | Delivery::Sending { .. }) => ("clock", tone),
+                    Some(Delivery::Failed(_))
+                        if self.pending(|cmd| matches!(cmd,Command::RetrySend{room:r,..} if *r==room.id)) =>
+                    {
+                        ("clock", tone)
+                    }
                     Some(Delivery::Failed(_)) => ("circle-alert", p.bad),
                     _ => ("check", tone),
                 };
@@ -500,6 +527,34 @@ impl Salve {
             txt = format!("{} · {}", t.draft, draft.text);
             preview_row = row().gap_1().child(icon("pencil", 14., p.accent))
         }
+        let pending = self.requests.pending.borrow();
+        let posting = pending
+            .iter()
+            .filter(|(_, op)| match op {
+                Pending::Post(target, _) | Pending::Voice(target, ..) => target == &room.id,
+                _ => false,
+            })
+            .max_by_key(|(id, _)| id.0);
+        if let Some((_, op)) = posting {
+            txt = match op {
+                Pending::Post(_, draft) => draft
+                    .file
+                    .as_ref()
+                    .map_or_else(|| draft.text.to_string(), |file| file.file_name.to_string()),
+                _ => t.voice.into(),
+            };
+            preview_row = row().gap_1().child(icon("clock", 14., p.accent))
+        } else if self.pending(|cmd| match cmd {
+            Command::SetNotifications { room: r, .. }
+            | Command::SetFavourite { room: r, .. }
+            | Command::SetUnread { room: r, .. }
+            | Command::Join(r)
+            | Command::Leave(r) => r == &room.id,
+            _ => false,
+        }) {
+            preview_row = preview_row.opacity(0.64).child(icon("clock", 14., p.accent))
+        }
+        drop(pending);
         if room.favourite {
             preview_row = preview_row.child(icon("heart", 14., p.accent))
         }
@@ -630,13 +685,13 @@ impl Salve {
                     && (!self.communities.iter().any(|space| {
                         space.categories.iter().any(|cat| cat.channels.iter().any(|c| c.id == r.id))
                     }) || matches!(r.membership, Membership::Invited { .. }))
-                    && (self.filter != Filter::Unread || r.unread > 0 || r.marked_unread)
+                    && (self.filter != Filter::Unread || r.mentions>0 || r.unread > 0 || r.marked_unread)
                     && (self.filter != Filter::Groups || r.kind == RoomKind::Group)
                     && (query.is_empty() || picker::fold(self.name(&r.id)).contains(&query) || matches!(&r.kind,RoomKind::Direct{with,..} if with.id.as_str().to_lowercase().contains(&query)))
             })
             .map(|(i, _)| i)
             .collect();
-        indices.sort_by_key(|&i| !self.rooms[i].favourite);
+        indices.sort_by_key(|&i| (!self.rooms[i].favourite, std::cmp::Reverse(self.rooms[i].active_ms)));
         let invitations: Vec<_> = self
             .communities
             .iter()
@@ -848,35 +903,76 @@ impl Salve {
                     let local = self.call.as_ref().filter(|ca| ca.room == channel.id);
                     if voice
                         && let Some(c) = local
-                        && c.phase == CallPhase::Connected
-                        && matches!(c.share, ShareState::On { .. })
-                        && let Some(me) = c.participants.iter().find(|v| v.me)
-                        && !room
-                            .and_then(|r| r.call.as_ref())
-                            .is_some_and(|call| call.participants.iter().any(|p| p.person.id == me.person.id))
+                        && let Some(me) = c.participants.first().filter(|v| v.me)
                     {
+                        let ready = call::ready(c);
                         list = list.child(
                             self.person_button(&me.person, format!("broadcast-{}", c.room))
                                 .ml_10()
                                 .mr_3()
+                                .h(px(if ready { 38. } else { 53. }))
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .opacity(if ready { 1. } else { 0.48 })
+                                        .child(self.face(&me.person, 28.)),
+                                )
+                                .child(
+                                    fill()
+                                        .child(bold(t.you, 14., p.fg))
+                                        .when(!ready, |d| d.child(label(t.voice_silent, 12., p.accent))),
+                                )
+                                .when(ready && matches!(c.share, ShareState::On { .. }), |d| {
+                                    d.child(live(t.live))
+                                })
+                                .when(!ready || !me.microphone, |d| d.child(icon("mic-off", 16., p.bad)))
+                                .when(ready && me.speaking, |d| d.child(icon("audio-lines", 16., p.ok))),
+                        );
+                    }
+                    if voice && let Some(c) = local {
+                        for v in c.participants.iter().filter(|v| {
+                            !v.me
+                                && !room.and_then(|r| r.call.as_ref()).is_some_and(|rc| {
+                                    rc.participants.iter().any(|m| m.person.id == v.person.id)
+                                })
+                        }) {
+                            let name = self.participant_name(v, &v.person.name);
+                            let dialog = Dialog::Volume(v.person.id.clone(), v.device.clone());
+                            list = list.child(
+                                self.interactive(
+                                    format!("live-{}-{}", v.person.id, v.device),
+                                    name.clone(),
+                                    show(dialog.clone()),
+                                )
+                                .on_mouse_down(
+                                    gpui_kit::MouseButton::Right,
+                                    context_menu(self.weak.clone(), dialog),
+                                )
+                                .ml_10()
+                                .mr_3()
                                 .h(px(38.))
                                 .gap_2()
-                                .child(self.face(&me.person, 28.))
-                                .child(label(t.you, 14., p.fg).flex_1())
-                                .child(live(t.live)),
-                        )
+                                .child(self.face(&v.person, 28.))
+                                .child(label(name, 14., p.fg).flex_1().truncate())
+                                .when(!v.connected, |d| d.opacity(0.6).child(icon("wifi-off", 16., p.bad)))
+                                .when(v.connected && v.share.is_some(), |d| d.child(live(t.live)))
+                                .when(v.deafened, |d| d.child(icon("volume-x", 16., p.sub))),
+                            );
+                        }
                     }
                     if voice && let Some(call) = room.and_then(|v| v.call.as_ref()) {
                         for m in call.participants.iter() {
-                            let participant =
-                                local.filter(|c| c.phase == CallPhase::Connected).and_then(|ca| {
-                                    ca.participants
-                                        .iter()
-                                        .find(|v| v.me && v.person.id == m.person.id)
-                                        .or_else(|| {
-                                            ca.participants.iter().find(|v| v.person.id == m.person.id)
-                                        })
-                                });
+                            if (local.is_some() || self.desk.left_room.as_ref() == Some(&channel.id))
+                                && self.account().is_some_and(|a| a.user_id == m.person.id)
+                            {
+                                continue;
+                            }
+                            let participant = local.and_then(|ca| {
+                                ca.participants
+                                    .iter()
+                                    .find(|v| v.me && v.person.id == m.person.id)
+                                    .or_else(|| ca.participants.iter().find(|v| v.person.id == m.person.id))
+                            });
                             list = list.child(
                                 self.interactive(
                                     format!("voice-{}-{}", channel.id, m.person.id),
@@ -912,7 +1008,9 @@ impl Salve {
                                     |d| d.child(live(t.live)),
                                 )
                                 .when_some(participant, |d, v| {
-                                    if v.speaking {
+                                    if !v.connected {
+                                        d.opacity(0.6).child(icon("wifi-off", 16., p.bad))
+                                    } else if v.speaking {
                                         d.child(icon("audio-lines", 16., p.ok))
                                     } else if !v.microphone {
                                         d.child(icon("mic-off", 16., p.sub))

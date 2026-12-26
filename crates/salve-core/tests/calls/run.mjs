@@ -325,6 +325,7 @@ try {
     // Sem eventos adiados a sobra fica até o aplicativo reabrir ou a participação vencer.
     await sleep(3000);
     check('a sobra da queda segue na sala', !!person(alice, carol), participants(alice));
+    check('e aparece desconectada', await alice.until(() => person(alice, carol)?.connected === false, 40000), person(alice, carol));
     const opened = Date.now();
     carol.events = [];
     await carol.start();
@@ -445,7 +446,7 @@ try {
   const mine = (client) => client.call?.participants?.find((p) => p.me);
   const state = async (mic, deafened) =>
     (await wendy.until(() => wendy.call?.mic === mic && wendy.call.deafened === deafened && mine(wendy)?.mic === mic)) &&
-    (await alice.until(() => person(alice, wendy)?.mic === mic));
+    (await alice.until(() => person(alice, wendy)?.mic === mic && person(alice, wendy)?.deafened === deafened));
   check('entra com o microfone', await state(true, false), wendy.call);
   await wendy.run('deafen on');
   check('deixar de ouvir para o microfone', await state(false, true), wendy.call);

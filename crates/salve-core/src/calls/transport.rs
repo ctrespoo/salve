@@ -28,6 +28,14 @@ pub(super) fn is_local(address: &str) -> bool {
     })
 }
 
+/// O SFU que um endereço nomeia: `ws`, `wss`, `http` e `https` chegam ao mesmo lugar.
+pub(super) fn sfu_key(address: &str) -> String {
+    let Ok(url) = Url::parse(address) else { return address.to_owned() };
+    let host = url.host_str().unwrap_or_default();
+    let port = url.port_or_known_default().unwrap_or_default();
+    format!("{host}:{port}{}", url.path().trim_end_matches('/'))
+}
+
 /// Sem TLS só na própria máquina: os tokens não podem viajar em texto aberto.
 pub(super) fn is_safe_url(address: &str, secure: &str, insecure: &str) -> bool {
     let Ok(url) = Url::parse(address) else { return false };
@@ -193,5 +201,11 @@ mod tests {
         assert!(is_safe_url("ws://salve.localhost:17980", "wss", "ws"));
         assert!(!is_safe_url("http://localhost.example.org", "https", "http"));
         assert!(!is_safe_url("ws://sfu.example", "wss", "ws"));
+    }
+
+    #[test]
+    fn same_sfu_under_other_schemes() {
+        assert_eq!(sfu_key("wss://sfu.example/"), sfu_key("https://SFU.example:443"));
+        assert_ne!(sfu_key("ws://localhost:17980"), sfu_key("ws://localhost:17981"));
     }
 }

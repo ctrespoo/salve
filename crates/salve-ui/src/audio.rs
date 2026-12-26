@@ -63,6 +63,86 @@ impl Salve {
             self.platform.player().pause()
         }
     }
+    fn play_preview(&mut self, from: u64, cx: &mut Cx) {
+        self.stop_preview();
+        let Some(rec) = &self.recorder else { return };
+        let task = rec.preview();
+        let seq = self.desk.preview_seq;
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.desk.preview_seq != seq || !s.chat_visible() {
+                    return;
+                }
+                match result {
+                    Ok(rec) => {
+                        let player = s.platform.player();
+                        player.set_speed(1.);
+                        player.play_audio("salve-preview", &rec.audio.mime, rec.audio.bytes, from)
+                    }
+                    Err(f) => s.error = Some(f.kind),
+                }
+                cx.notify()
+            });
+        })
+        .detach()
+    }
+    pub(super) fn recording_wave(&self, total: u64, paused: bool) -> Div {
+        let position = self
+            .platform
+            .player()
+            .status()
+            .filter(|s| paused && s.id.as_ref() == "salve-preview")
+            .map(|s| s.position_ms.min(total));
+        let bars = if self.small() {
+            25
+        } else if self.width < 1080. {
+            45
+        } else {
+            84
+        };
+        let mut wave = row().min_w_0().flex_1().overflow_hidden().h(px(36.)).gap(px(2.));
+        for i in 0..bars {
+            let levels = &self.desk.levels;
+            let start = i * levels.len() / bars;
+            let end = ((i + 1) * levels.len() / bars).max(start + 1).min(levels.len());
+            let level = levels[start..end].iter().copied().fold(0., f32::max);
+            let active = position.map_or(level > 0., |pos| pos * bars as u64 > total * i as u64);
+            wave = wave.child(div().flex_1().rounded_full().h(px(4. + level * 23.)).bg(rgb(if active {
+                self.p.accent
+            } else {
+                self.p.edge
+            })))
+        }
+        if paused {
+            let bounds = Rc::new(Cell::new((0., 1.)));
+            let area = bounds.clone();
+            let weak = self.weak.clone();
+            wave = wave
+                .relative()
+                .cursor_pointer()
+                .child(
+                    canvas(
+                        move |b, _, _| area.set((f32::from(b.left()), f32::from(b.size.width))),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+                .on_mouse_down(gpui_kit::MouseButton::Left, move |e, _, cx| {
+                    let (left, width) = bounds.get();
+                    let at = ((f32::from(e.position.x) - left) / width).clamp(0., 1.);
+                    let _ = weak.update(cx, |s, cx| s.play_preview((total as f32 * at) as u64, cx));
+                });
+        }
+        let time = if paused && !self.small() {
+            format!("{} / {}", chat::duration(position.unwrap_or(0)), chat::duration(total))
+        } else {
+            chat::duration(position.unwrap_or(total))
+        };
+        row().flex_1().min_w_0().gap_2().child(bold(time, 13., self.p.fg)).child(wave)
+    }
     pub(super) fn recording_tools(&self) -> Div {
         let t = self.t;
         let Some(rec) = &self.recorder else { return div() };
@@ -86,32 +166,22 @@ impl Salve {
                         if playing { "pause" } else { "play" },
                         if playing { t.pause } else { t.play },
                         move |s, _, cx| {
-                            s.stop_preview();
                             if playing {
-                                return;
+                                s.stop_preview()
+                            } else {
+                                let from = s
+                                    .platform
+                                    .player()
+                                    .status()
+                                    .filter(|status| {
+                                        status.id.as_ref() == "salve-preview"
+                                            && s.recorder
+                                                .as_ref()
+                                                .is_some_and(|r| status.position_ms < r.elapsed_ms())
+                                    })
+                                    .map_or(0, |s| s.position_ms);
+                                s.play_preview(from, cx)
                             }
-                            let Some(rec) = &s.recorder else { return };
-                            let task = rec.preview();
-                            let seq = s.desk.preview_seq;
-                            cx.spawn(async move |this, cx| {
-                                let result = task.await;
-                                let _ = this.update(cx, |s, cx| {
-                                    if s.desk.preview_seq != seq || !s.chat_visible() {
-                                        return;
-                                    }
-                                    match result {
-                                        Ok(rec) => s.platform.player().play_audio(
-                                            "salve-preview",
-                                            &rec.audio.mime,
-                                            rec.audio.bytes,
-                                            0,
-                                        ),
-                                        Err(f) => s.error = Some(f.kind),
-                                    }
-                                    cx.notify()
-                                });
-                            })
-                            .detach()
                         },
                     )
                     .id("preview-voice"),

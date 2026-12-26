@@ -65,7 +65,7 @@ impl VideoOutput for Output {
         self.latest_frame(track).map(|frame| (frame.width, frame.height))
     }
 
-    fn place(&self, _: &TrackId, _: Option<Rect>, _: Rect, _: f32) {}
+    fn place(&self, _: &TrackId, _: Option<Rect>, _: Rect, _: f32, _: &[Rect]) {}
 }
 
 /// Converte os quadros de uma faixa remota até ela acabar ou a tarefa ser abortada.

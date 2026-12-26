@@ -1,7 +1,11 @@
 //! Um "aparelho" de teste que fala com o núcleo só pelo contrato de `salve-api`.
 
+// Cada arquivo de teste usa uma parte.
+#![allow(dead_code)]
+
 use salve_api::*;
 use salve_core::{Config, DefaultChannels, DpapiSecrets, OAuthRedirect};
+use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -194,4 +198,91 @@ impl Device {
     pub fn online(&mut self) {
         self.wait("conexão", |state| (state.connection == Some(Connection::Online)).then_some(()));
     }
+}
+
+pub const PASSWORD: &str = "Senha-de-teste-123";
+
+pub fn server() -> Arc<str> {
+    std::env::var("SALVE_E2E").expect("defina SALVE_E2E=localhost:18008").into()
+}
+
+pub fn register(name: &'static str, user: &str) -> (Device, Account) {
+    let mut device = Device::start(name, &data_dir(name));
+    device.ok(Command::Register {
+        server: server(),
+        user: user.into(),
+        password: Secret::new(PASSWORD),
+        token: None,
+    });
+    let account = device.signed_in();
+    device.online();
+    (device, account)
+}
+
+pub fn step(text: &str) {
+    println!("== {text}");
+}
+
+pub fn say(device: &mut Device, room: &RoomId, text: &str) {
+    let mentions = Mentions::default();
+    device.ok(Command::SendText { room: room.clone(), text: text.into(), mentions, reply_to: None });
+}
+
+pub fn see(device: &mut Device, room: &RoomId, text: &str) -> Message {
+    device.wait(&format!("mensagem {text:?}"), |state| {
+        state.text(room, text).filter(|message| message.event.is_some())
+    })
+}
+
+/// Outro cliente da mesma conta, falando direto com o servidor, como o Element faria.
+pub struct Raw {
+    pub token: String,
+    pub user: String,
+    sent: u32,
+}
+
+impl Raw {
+    pub fn login(user: &str) -> Self {
+        let body = json!({
+            "type": "m.login.password",
+            "identifier": { "type": "m.id.user", "user": user },
+            "password": PASSWORD,
+        });
+        let response = request("POST", "/login", "", &body);
+        let token = response["access_token"].as_str().expect("token").to_owned();
+        let user = response["user_id"].as_str().expect("usuário").to_owned();
+        Self { token, user, sent: 0 }
+    }
+
+    pub fn message(&mut self, room: &RoomId, content: Value) -> EventId {
+        self.sent += 1;
+        let stamp = std::time::UNIX_EPOCH.elapsed().expect("relógio").as_nanos();
+        let path = format!("/rooms/{}/send/m.room.message/{stamp}{}", room.as_str(), self.sent);
+        let response = request("PUT", &path, &self.token, &content);
+        EventId::new(response["event_id"].as_str().expect("evento"))
+    }
+
+    pub fn text(&mut self, room: &RoomId, body: &str) -> EventId {
+        self.message(room, json!({ "msgtype": "m.text", "body": body }))
+    }
+
+    pub fn get(&self, path: &str) -> Value {
+        request("GET", path, &self.token, &Value::Null)
+    }
+
+    pub fn account_data(&self, room: &RoomId, kind: &str, content: &Value) {
+        let path = format!("/user/{}/rooms/{}/account_data/{kind}", self.user, room.as_str());
+        request("PUT", &path, &self.token, content);
+    }
+}
+
+pub fn request(method: &str, path: &str, token: &str, body: &Value) -> Value {
+    let url = format!("http://{}/_matrix/client/v3{}", server(), path.replace('#', "%23"));
+    let mut command = std::process::Command::new("curl");
+    command.args(["-s", "-X", method, &url, "-H", &format!("Authorization: Bearer {token}")]);
+    if !body.is_null() {
+        command.args(["-d", &body.to_string()]);
+    }
+    let output = command.output().expect("curl");
+    serde_json::from_slice(&output.stdout).expect("JSON do servidor")
 }

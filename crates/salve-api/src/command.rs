@@ -59,6 +59,7 @@ pub enum Command {
     StartDirect(UserId),
     CreateGroup {
         name: Arc<str>,
+        avatar: Option<Upload>,
         invite: Vec<UserId>,
     },
     CreateCommunity {
@@ -193,6 +194,8 @@ pub enum Command {
         room: RoomId,
         typing: bool,
     },
+    // Os envios respondem quando a mensagem já apareceu em `Event::Timeline`, ainda a caminho do
+    // servidor. O andamento segue em `Delivery`.
     SendText {
         room: RoomId,
         text: Arc<str>,

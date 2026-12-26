@@ -6,96 +6,9 @@
 mod support;
 
 use salve_api::*;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::sync::Arc;
-use support::{Device, data_dir};
-
-const PASSWORD: &str = "Senha-de-teste-123";
-
-fn server() -> Arc<str> {
-    std::env::var("SALVE_E2E").expect("defina SALVE_E2E=localhost:18008").into()
-}
-
-fn register(name: &'static str, user: &str) -> (Device, Account) {
-    let mut device = Device::start(name, &data_dir(name));
-    device.ok(Command::Register {
-        server: server(),
-        user: user.into(),
-        password: Secret::new(PASSWORD),
-        token: None,
-    });
-    let account = device.signed_in();
-    device.online();
-    (device, account)
-}
-
-fn step(text: &str) {
-    println!("== {text}");
-}
-
-fn say(device: &mut Device, room: &RoomId, text: &str) {
-    let mentions = Mentions::default();
-    device.ok(Command::SendText { room: room.clone(), text: text.into(), mentions, reply_to: None });
-}
-
-fn see(device: &mut Device, room: &RoomId, text: &str) -> Message {
-    device.wait(&format!("mensagem {text:?}"), |state| {
-        state.text(room, text).filter(|message| message.event.is_some())
-    })
-}
-
-/// Outro cliente da mesma conta, falando direto com o servidor, como o Element faria.
-struct Raw {
-    token: String,
-    user: String,
-    sent: u32,
-}
-
-impl Raw {
-    fn login(user: &str) -> Self {
-        let body = json!({
-            "type": "m.login.password",
-            "identifier": { "type": "m.id.user", "user": user },
-            "password": PASSWORD,
-        });
-        let response = request("POST", "/login", "", &body);
-        let token = response["access_token"].as_str().expect("token").to_owned();
-        let user = response["user_id"].as_str().expect("usuário").to_owned();
-        Self { token, user, sent: 0 }
-    }
-
-    fn message(&mut self, room: &RoomId, content: Value) -> EventId {
-        self.sent += 1;
-        let stamp = std::time::UNIX_EPOCH.elapsed().expect("relógio").as_nanos();
-        let path = format!("/rooms/{}/send/m.room.message/{stamp}{}", room.as_str(), self.sent);
-        let response = request("PUT", &path, &self.token, &content);
-        EventId::new(response["event_id"].as_str().expect("evento"))
-    }
-
-    fn text(&mut self, room: &RoomId, body: &str) -> EventId {
-        self.message(room, json!({ "msgtype": "m.text", "body": body }))
-    }
-
-    fn get(&self, path: &str) -> Value {
-        request("GET", path, &self.token, &Value::Null)
-    }
-
-    fn account_data(&self, room: &RoomId, kind: &str, content: &Value) {
-        let path = format!("/user/{}/rooms/{}/account_data/{kind}", self.user, room.as_str());
-        request("PUT", &path, &self.token, content);
-    }
-}
-
-fn request(method: &str, path: &str, token: &str, body: &Value) -> Value {
-    let url = format!("http://{}/_matrix/client/v3{}", server(), path.replace('#', "%23"));
-    let mut command = std::process::Command::new("curl");
-    command.args(["-s", "-X", method, &url, "-H", &format!("Authorization: Bearer {token}")]);
-    if !body.is_null() {
-        command.args(["-d", &body.to_string()]);
-    }
-    let output = command.output().expect("curl");
-    serde_json::from_slice(&output.stdout).expect("JSON do servidor")
-}
+use support::{Device, PASSWORD, Raw, data_dir, register, say, see, server, step};
 
 fn found(device: &mut Device, command: Command) -> FoundMessages {
     match device.ok(command) {
@@ -186,7 +99,10 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
         kind: ChannelKind::Text,
         access: Access::Public,
     });
-    let room = ana.wait("canal", |state| state.room(&open).filter(|room| room.permissions.pin).cloned());
+    // O retrato pode sair antes de o estado inteiro da sala nova chegar.
+    let room = ana.wait("canal", |state| {
+        state.room(&open).filter(|room| room.permissions.pin && room.access.is_some()).cloned()
+    });
     assert!(room.permissions.enable_encryption && room.permissions.mention_everyone);
     assert_eq!(room.access, Some(Access::Public));
     assert_eq!(room.history, Some(HistoryAccess::Everything));
@@ -413,7 +329,8 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     assert_eq!(rui.room(Command::JoinByAddress(link)), open);
 
     step("encaminhar de sala cifrada para aberta");
-    let group = ana.room(Command::CreateGroup { name: "Segredo".into(), invite: vec![rui_id.clone()] });
+    let group =
+        ana.room(Command::CreateGroup { name: "Segredo".into(), avatar: None, invite: vec![rui_id.clone()] });
     rui.wait("convite", |state| state.room(&group).map(|_| ()));
     rui.ok(Command::Join(group.clone()));
     ana.wait("rui entrou", |state| state.room(&group).filter(|r| r.member_count == 2).map(|_| ()));
@@ -541,7 +458,8 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     }
 
     step("convite recusado");
-    let refused = ana.room(Command::CreateGroup { name: "Recusa".into(), invite: vec![bia_id.clone()] });
+    let refused =
+        ana.room(Command::CreateGroup { name: "Recusa".into(), avatar: None, invite: vec![bia_id.clone()] });
     ana.ok(Command::OpenTimeline(refused.clone()));
     bia.wait("convite", |state| state.room(&refused).map(|_| ()));
     bia.ok(Command::Leave(refused.clone()));

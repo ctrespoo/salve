@@ -68,6 +68,7 @@ impl Session {
         let content = mentions::content(&room, text, cited).await;
         let reply_to = self.event_id(id, reply_to).await?;
         self.show_latest(ctx, id).await?;
+        let shown = self.shown(id)?;
         if let Some(event) = reply_to {
             let timeline = self.open(id).await?;
             timeline.send_reply(content, event).await.map_err(error::unexpected)?;
@@ -75,6 +76,7 @@ impl Session {
             let content = RoomMessageEventContent::from(content);
             room.send_queue().send(content.into()).await.map_err(error::unexpected)?;
         }
+        shown.wait().await;
         Ok(Outcome::Done)
     }
 
@@ -144,10 +146,12 @@ impl Session {
         config.in_reply_to = self.event_id(id, reply_to).await?;
         self.show_latest(ctx, id).await?;
         let timeline = self.open(id).await?;
+        let shown = self.shown(id)?;
         let source =
             AttachmentSource::Data { bytes: file.bytes.to_vec(), filename: file.file_name.to_string() };
         // Pela fila de envio: aparece na hora e sobrevive à falta de rede.
         timeline.send_attachment(source, mime, config).use_send_queue().await.map_err(error::unexpected)?;
+        shown.wait().await;
         Ok(Outcome::Done)
     }
 

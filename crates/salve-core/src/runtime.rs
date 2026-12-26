@@ -47,7 +47,15 @@ impl VideoOutput for NoVideo {
         None
     }
 
-    fn place(&self, _track: &TrackId, _area: Option<Rect>, _clip: Rect, _corner_radius: f32) {}
+    fn place(
+        &self,
+        _track: &TrackId,
+        _area: Option<Rect>,
+        _clip: Rect,
+        _corner_radius: f32,
+        _covers: &[Rect],
+    ) {
+    }
 }
 
 /// Inicia os serviços. Chame na thread da interface.

@@ -25,6 +25,18 @@ fn main() {
     gpui_kit::application().with_assets(salve_ui::Assets).run(|cx| {
         let (tx, events) = unbounded();
         let backend = Rc::new(Demo::new(tx));
+        // "lento": latência de 3 s por comando, sem bloquear eventos ou comandos paralelos.
+        if flag("lento") {
+            let demo = Rc::downgrade(&backend);
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
+                    let Some(service) = demo.upgrade() else { break };
+                    service.poll();
+                }
+            })
+            .detach();
+        }
         backend.boot();
         if ["miniaturas", "fim", "recusou", "expirou", "atendeu", "reconectar"].into_iter().any(flag) {
             let demo = backend.clone();
@@ -191,6 +203,13 @@ impl Platform for Desktop {
         println!("URL {url}")
     }
     fn pick_files(&self, _: FileFilter, _: bool) -> LocalFuture<Result<Vec<Upload>, Failure>> {
+        if flag("arquivo") {
+            return ready(vec![Upload {
+                file_name: "tempos.csv".into(),
+                mime: "text/csv".into(),
+                bytes: Arc::from(b"lap,time\n1,94.20\n".as_slice()),
+            }]);
+        }
         ready(vec![Upload {
             file_name: "Curva do Sol.png".into(),
             mime: "image/png".into(),
@@ -299,5 +318,5 @@ impl VideoOutput for Frames {
     fn size(&self, t: &TrackId) -> Option<(u32, u32)> {
         self.latest_frame(t).map(|v| (v.width, v.height))
     }
-    fn place(&self, _: &TrackId, _: Option<Rect>, _: Rect, _: f32) {}
+    fn place(&self, _: &TrackId, _: Option<Rect>, _: Rect, _: f32, _: &[Rect]) {}
 }

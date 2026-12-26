@@ -33,10 +33,19 @@ impl Salve {
             password: Secret::new(password.as_str()),
         })
     }
+    fn selector_bounds(&self, provider: bool) -> Div {
+        let target = self.desk.selector[usize::from(provider)].clone();
+        div()
+            .absolute()
+            .inset_0()
+            .child(canvas(move |b, _, _| target.set(Some(b)), |_, _, _, _| {}).size_full())
+    }
     fn provider_button(&self) -> Div {
         let p = self.p;
         col().gap_2().child(bold(self.t.provider, 14., p.fg)).child(
             self.hit("server", self.t.choose_provider, show(Dialog::Provider))
+                .relative()
+                .child(self.selector_bounds(true))
                 .h(px(if self.height < 812. { 44. } else { 50. }))
                 .border_1()
                 .border_color(rgb(p.edge))
@@ -51,6 +60,9 @@ impl Salve {
     pub(super) fn entry(&self, _cx: &App) -> Div {
         let p = self.p;
         let t = self.t;
+        if matches!(self.session, SessionState::Restoring) {
+            return center().size_full().gap_4().bg(rgb(p.bg)).child(self.logo()).child(self.hint(t.loading));
+        }
         let wide = self.width >= 940.;
         let pad = if self.small() { 16. } else { 48. };
         let short = self.height < 812.;
@@ -76,6 +88,8 @@ impl Salve {
             .h(px(if short { 48. } else { 76. }))
             .child(
                 self.btn("globe", self.lang.name(), show(Dialog::Language))
+                    .relative()
+                    .child(self.selector_bounds(false))
                     .bg(rgb(p.bg))
                     .text_color(rgb(p.sub))
                     .child(icon("chevron-down", 14., p.sub)),

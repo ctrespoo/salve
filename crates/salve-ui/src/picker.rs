@@ -53,6 +53,43 @@ fn catalog() -> &'static [Emoji] {
             .collect()
     })
 }
+fn rank(e: &Emoji, q: &str) -> u8 {
+    if q.is_empty() {
+        return 6;
+    }
+    if e.glyph == q
+        || e.tags.split_whitespace().next_back().is_some_and(|aliases| aliases.split(',').any(|s| s == q))
+    {
+        return 0;
+    }
+    if e.glyph == "❤️" && ("coracao".starts_with(q) || "heart".starts_with(q)) {
+        return 1;
+    }
+    if !e.tags.contains(q) {
+        return 6;
+    }
+    if e.tags.starts_with(q) || fold(e.pt).starts_with(q) {
+        return 2;
+    }
+    if e.tags.split([' ', ',']).any(|tag| tag == q) {
+        return 3;
+    }
+    if e.tags.split([' ', ',']).any(|tag| tag.starts_with(q)) {
+        return 4;
+    }
+    5
+}
+fn ranked(q: &str) -> impl Iterator<Item = &'static Emoji> {
+    let mut found: Vec<_> = catalog()
+        .iter()
+        .filter_map(|e| {
+            let score = rank(e, q);
+            (score < 6).then_some((score, e))
+        })
+        .collect();
+    found.sort_by_key(|(score, _)| *score);
+    found.into_iter().map(|(_, e)| e)
+}
 fn has_tag(text: &str, tag: &str) -> bool {
     text.match_indices(tag).any(|(i, _)| {
         text[..i].chars().next_back().is_none_or(|c| !c.is_alphanumeric())
@@ -150,7 +187,12 @@ impl Salve {
         })
     }
     fn emoji_results(&self, q: &str, cx: &App) -> Vec<(&'static str, &'static str)> {
-        if q.is_empty() && self.desk.group == 10 {
+        if !q.is_empty() {
+            ranked(q)
+                .map(|e| (e.value(self.desk.tone), e.label(self.lang)))
+                .filter(|(s, _)| self.supported(s, cx))
+                .collect()
+        } else if self.desk.group == 10 {
             self.desk
                 .recent
                 .iter()
@@ -167,9 +209,7 @@ impl Salve {
         } else {
             catalog()
                 .iter()
-                .filter(|e| {
-                    if q.is_empty() { e.group == self.desk.group } else { e.tags.contains(q) || e.glyph == q }
-                })
+                .filter(|e| e.group == self.desk.group)
                 .map(|e| (e.value(self.desk.tone), e.label(self.lang)))
                 .filter(|(s, _)| self.supported(s, cx))
                 .collect()
@@ -293,6 +333,27 @@ impl Salve {
                 ),
             )
     }
+    pub(super) fn expand_shortcode(&mut self, w: &mut Window, cx: &mut Cx) {
+        let state = self.composer.read(cx);
+        let end = state.cursor();
+        let value = state.value();
+        let Some(token) = value
+            .get(..end)
+            .and_then(|v| v.split_whitespace().next_back())
+            .filter(|s| s.len() > 2 && s.starts_with(':') && s.ends_with(':') && value[..end].ends_with(s))
+        else {
+            return;
+        };
+        let q = fold(&token[1..token.len() - 1]);
+        if let Some(e) = catalog().iter().find(|e| rank(e, &q) == 0 && self.supported(e.glyph, cx)) {
+            let key = e.value(self.desk.tone);
+            self.composer.update(cx, |s, cx| {
+                s.set_selected_range(end - token.len()..end, cx);
+                s.replace(key.to_owned(), w, cx)
+            });
+            self.remember(key)
+        }
+    }
     fn suggestions(&self, cx: &App) -> Option<(usize, Vec<Suggestion>)> {
         if !self.composer_focused || !self.chat_visible() || self.desk.suggestion == usize::MAX {
             return None;
@@ -328,7 +389,7 @@ impl Salve {
                 }
             }
         } else if token.starts_with(':') && !q.is_empty() {
-            for e in catalog().iter().filter(|e| e.tags.contains(&q) && self.supported(e.glyph, cx)).take(5) {
+            for e in ranked(&q).filter(|e| self.supported(e.glyph, cx)).take(5) {
                 list.push(Suggestion {
                     value: e.value(self.desk.tone).into(),
                     label: e.label(self.lang).into(),
@@ -408,6 +469,12 @@ mod tests {
         assert!(catalog().len() > 1800);
         assert!(catalog().iter().any(|e| e.tags.contains(&fold("Coração")) && e.tags.contains("heart")));
         assert!(catalog().iter().all(|e| !e.pt.is_empty() && !e.en.is_empty()));
+    }
+    #[test]
+    fn search_prioritizes_shortcuts_and_names() {
+        for (q, glyph) in [("cora", "❤️"), ("coracao", "❤️"), ("tad", "🎉"), ("tada", "🎉")] {
+            assert_eq!(ranked(q).next().map(|e| e.glyph), Some(glyph), "{q}");
+        }
     }
     #[test]
     fn mentions_only_whole_names() {

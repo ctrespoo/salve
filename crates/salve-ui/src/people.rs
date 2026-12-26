@@ -19,14 +19,18 @@ impl Salve {
                 send(Command::MakeInviteLink(id.clone())),
             ))
         } else {
-            d = d.child(self.hint(t.gather)).child(self.field(Field::Name, "users", t.group_name))
+            d = d
+                .child(self.creation_photo())
+                .child(self.field(Field::Name, "users", t.group_name))
+                .when(self.form.required, |d| d.child(label(t.required, 14., p.bad)))
         }
+        let busy = self.slow(|cmd| matches!(cmd, Command::FindPeople { .. }));
         d = d.child(self.field(Field::Query, "search", t.find_people)).child(self.btn(
-            "search",
-            t.search,
+            if busy { "clock" } else { "search" },
+            if busy { t.searching_now } else { t.search },
             |s, _, cx| s.find_people(cx),
         ));
-        if self.form.searched && self.form.people.is_empty() {
+        if !busy && self.form.searched && self.form.people.is_empty() {
             d = d.child(self.hint(t.none));
         }
         for person in self.form.people.iter() {
@@ -35,11 +39,12 @@ impl Salve {
                 continue;
             }
             d = d.child(
-                self.hit(format!("user{}", person.id), person.name.to_string(), move |s, _, _| {
+                self.hit(format!("user{}", person.id), person.name.to_string(), move |s, w, cx| {
                     if direct {
-                        s.send(Command::StartDirect(target.id.clone()))
+                        s.submit_form(Command::StartDirect(target.id.clone()), w, cx)
                     } else {
-                        s.form.selected.push(target.clone())
+                        s.form.selected.push(target.clone());
+                        s.fields[&Field::Query].update(cx, |i, cx| i.focus(w, cx))
                     }
                 })
                 .gap_3()
@@ -77,10 +82,13 @@ impl Salve {
                 let cmd = if let Some(id) = &room {
                     Command::Invite { room: id.clone(), users }
                 } else {
-                    Command::CreateGroup { name: s.text(Field::Name, cx), invite: users }
+                    Command::CreateGroup {
+                        avatar: s.form.photo.clone(),
+                        name: s.text(Field::Name, cx),
+                        invite: users,
+                    }
                 };
-                s.close(w, cx);
-                s.send(cmd)
+                s.submit_form(cmd, w, cx)
             }))
         }
         d
@@ -92,9 +100,31 @@ impl Salve {
             return;
         }
         if !self.visit_link(&address, w, cx) {
-            self.close(w, cx);
-            self.send(Command::JoinByAddress(address))
+            self.submit_form(Command::JoinByAddress(address), w, cx)
         }
+    }
+    pub(super) fn member_count(&self, n: u32) -> String {
+        if n == 1 { self.t.one_member.into() } else { self.t.community_count.replace("{}", &n.to_string()) }
+    }
+    fn creation_photo(&self) -> Div {
+        let t = self.t;
+        row()
+            .gap_3()
+            .child(
+                center()
+                    .size(px(66.))
+                    .rounded(px(19.))
+                    .bg(rgb(self.p.tint))
+                    .when_some(self.form.preview.clone(), |d, i| {
+                        d.child(img(i).size_full().object_fit(ObjectFit::Cover).rounded(px(19.)))
+                    })
+                    .when(self.form.preview.is_none(), |d| d.child(icon("image", 25., self.p.accent))),
+            )
+            .child(self.btn(
+                "image",
+                if self.form.preview.is_some() { t.avatar } else { t.add_photo },
+                |s, _, cx| s.pick(chat::Pick::Community, cx),
+            ))
     }
     pub(super) fn community_form(&self) -> Div {
         let t = self.t;
@@ -104,11 +134,7 @@ impl Salve {
             .child(self.btn("arrow-right", t.join, Self::join_address))
             .child(self.divider(t.or, self.p.sub))
             .child(self.field(Field::Name, "users", t.name))
-            .child(self.btn(
-                "image",
-                self.form.photo.as_ref().map(|u| u.file_name.to_string()).unwrap_or_else(|| t.avatar.into()),
-                |s, _, cx| s.pick(chat::Pick::Community, cx),
-            ))
+            .child(self.creation_photo())
             .child(self.toggle(t.defaults, self.form.defaults, |s, _, _| s.form.defaults = !s.form.defaults))
             .child(self.footer(t.new_community, |s, w, cx| {
                 if s.text(Field::Name, cx).is_empty() {
@@ -117,11 +143,10 @@ impl Salve {
                 }
                 let cmd = Command::CreateCommunity {
                     name: s.text(Field::Name, cx),
-                    avatar: s.form.photo.take(),
+                    avatar: s.form.photo.clone(),
                     with_default_channels: s.form.defaults,
                 };
-                s.close(w, cx);
-                s.send(cmd)
+                s.submit_form(cmd, w, cx)
             }))
     }
     pub(super) fn room_form(&self, id: &RoomId, category: bool) -> Div {
@@ -148,7 +173,9 @@ impl Salve {
                     }),
                 ),
             );
-            if let Some(space) = self.space(id) {
+            if let Some(space) =
+                self.space(id).filter(|space| space.categories.iter().any(|c| c.id.is_some()))
+            {
                 d = d.child(self.section(t.category)).child(row().gap_2().flex_wrap().children(
                     space.categories.iter().map(|c| {
                         let id = c.id.clone();
@@ -193,8 +220,7 @@ impl Salve {
                     access: s.form.access.unwrap_or(Access::Community),
                 }
             };
-            s.close(w, cx);
-            s.send(cmd)
+            s.submit_form(cmd, w, cx)
         }))
     }
     pub(super) fn encryption(&self, e: Encryption) -> &'static str {
@@ -243,8 +269,15 @@ impl Salve {
         let t = self.t;
         let perm = self.permissions(id);
         let room = id.clone();
-        let quick = matches!(self.dialog, Some(Dialog::SpaceQuick(_)));
-        let leave = if self.space(id).is_some() { t.leave_space } else { t.leave_room };
+
+        let voice = self.room(id).is_some_and(|r| r.kind == RoomKind::Voice);
+        let leave = if self.space(id).is_some() {
+            t.leave_space
+        } else if voice {
+            t.leave_channel
+        } else {
+            t.leave_room
+        };
         if let Some(space) = self.space(id)
             && let Membership::Invited { by } = &space.membership
         {
@@ -264,11 +297,7 @@ impl Salve {
                             d.child(self.hint(topic.to_string()).text_center())
                         })
                         .when(space.member_count > 0, |d| {
-                            d.child(pill(
-                                t.community_count.replace("{}", &space.member_count.to_string()),
-                                p.accent,
-                                p.tint,
-                            ))
+                            d.child(pill(self.member_count(space.member_count), p.accent, p.tint))
                         }),
                 )
                 .when_some(by.as_ref(), |d, who| {
@@ -279,15 +308,38 @@ impl Salve {
                             .child(bold(t.invited_by.replace("{}", &who.name), 15., p.fg).flex_1()),
                     )
                 })
-                .child(self.primary("check", t.join_space, submit(Command::Join(id.clone()))))
-                .child(self.btn("", t.decline, submit(Command::Leave(id.clone()))));
+                .child(self.primary("check", t.join_space, {
+                    let target = id.clone();
+                    move |s, w, cx| s.submit_form(Command::Join(target.clone()), w, cx)
+                }))
+                .child(self.btn("", t.decline, {
+                    let target = id.clone();
+                    move |s, w, cx| s.submit_form(Command::Leave(target.clone()), w, cx)
+                }));
         }
         let mut d = col();
         if let Some(r) = self.room(id) {
             if matches!(r.membership, Membership::Invited { .. }) {
                 return d
-                    .child(self.menu("check", t.accept, submit(Command::Join(id.clone()))))
-                    .child(self.menu("x", t.decline, submit(Command::Leave(id.clone()))));
+                    .child(self.menu("check", t.accept, {
+                        let target = id.clone();
+                        move |s, w, cx| s.submit_form(Command::Join(target.clone()), w, cx)
+                    }))
+                    .child(self.menu("x", t.decline, {
+                        let target = id.clone();
+                        move |s, w, cx| s.submit_form(Command::Leave(target.clone()), w, cx)
+                    }));
+            }
+            if voice {
+                let channel = id.clone();
+                if self.call.as_ref().is_some_and(|c| c.room == *id) {
+                    d = d.child(self.menu("phone-off", t.leave_voice, Self::leave_voice))
+                } else if self.call.is_none() && r.permissions.join_call {
+                    d = d.child(self.menu("headphones", t.join_voice, move |s, w, cx| {
+                        s.close(w, cx);
+                        s.join_voice(channel.clone(), w, cx)
+                    }))
+                }
             }
             let muted = r.notify == NotifyMode::Muted;
             let unread = r.unread > 0 || r.marked_unread;
@@ -362,7 +414,7 @@ impl Salve {
                     .child(self.rule());
             }
         }
-        if !quick && perm.manage_channels && self.space(id).is_some() {
+        if perm.manage_channels && self.space(id).is_some() {
             d = d.child(self.menu("hash", t.new_channel, show(Dialog::Channel(id.clone())))).child(self.menu(
                 "plus",
                 t.new_category,
@@ -370,7 +422,7 @@ impl Salve {
             ))
         }
         let direct = self.room(id).is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. }));
-        d.when(!direct && !quick, |d| {
+        d.when(!direct, |d| {
             d.child(self.menu("users", t.members, move |s, w, cx| {
                 s.close(w, cx);
                 if s.chat.as_ref() == Some(&room) {
@@ -383,9 +435,7 @@ impl Salve {
         .when(perm.invite && !direct, |d| {
             d.child(self.menu("user-plus", t.invite_people, show(Dialog::Invite(id.clone()))))
         })
-        .when(!quick, |d| {
-            d.child(self.menu("settings", self.settings_title(id), show(Dialog::Settings(id.clone()))))
-        })
+        .child(self.menu("settings", self.settings_title(id), show(Dialog::Settings(id.clone()))))
         .child(self.rule())
         .when(self.room(id).is_some(), |d| {
             d.child(self.menu("shield-alert", t.report, show(Dialog::Report(id.clone(), None))))
@@ -409,6 +459,26 @@ impl Salve {
             Role::Moderator => self.t.mod_role,
             Role::Member => self.t.member,
         }
+    }
+    pub(super) fn members_wait(&self) -> Div {
+        let mut d = col().gap_3().p_4();
+        if let Some(kind) = self.desk.member_error {
+            d = d.child(self.hint(self.failure(kind))).child(self.btn(
+                "refresh-cw",
+                self.t.retry,
+                |s, _, _| {
+                    s.desk.member_error = None;
+                    if let Some(id) = s.desk.member_room.clone() {
+                        s.send(Command::WatchMembers(id))
+                    }
+                },
+            ))
+        } else if self
+            .slow(|cmd| matches!(cmd,Command::WatchMembers(id) if Some(id)==self.desk.member_room.as_ref()))
+        {
+            d = d.child(self.hint(self.t.loading))
+        }
+        d
     }
     pub(super) fn members_page(&self, id: &RoomId, cx: &App) -> Div {
         let t = self.t;
@@ -444,7 +514,7 @@ impl Salve {
                 )
             }
         } else {
-            list = list.child(self.hint(t.loading).p_5())
+            list = list.child(self.members_wait())
         }
         let filter = if self.desk.banned {
             t.banned

@@ -1,0 +1,310 @@
+use super::*;
+
+// Pedidos com uma superfície própria (histórico, envios, mídia e voz) não
+// competem por espaço com a confirmação transitória dos demais comandos.
+const WAIT_MS: i64 = 240;
+fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
+    use Command::*;
+    Some(match cmd {
+        CreateGroup { .. } => t.creating_group,
+        CreateChannel { .. } => t.creating_channel,
+        CreateCategory { .. } => t.creating_category,
+        CreateCommunity { .. } => t.creating_space,
+        StartDirect(_) => t.opening_chat,
+        Join(_) | JoinByAddress(_) => t.joining_room,
+        Leave(_) => t.leaving_room,
+        Invite { .. } => t.sending_invites,
+        FindPeople { .. } => t.searching_now,
+        ToggleReaction { .. } => t.sending_reaction,
+        DeleteMessage { .. } => t.deleting_now,
+        SetPinned { .. } => t.pinning_now,
+        Forward { .. } => t.forwarding_now,
+        EnableEncryption(_) => t.securing_now,
+        SetAvatar(_) | SetRoomAvatar { .. } => t.photo_now,
+        SetRole { .. } | Kick { .. } | Ban { .. } | Unban { .. } => t.moderation_now,
+        SetDisplayName(_)
+        | RenameDevice { .. }
+        | UpdateRoom { .. }
+        | SetHistoryAccess { .. }
+        | SetNotifications { .. }
+        | SetFavourite { .. }
+        | SetUnread { .. }
+        | SetIgnored { .. }
+        | SelectCamera(_)
+        | SelectSpeaker(_)
+        | SelectMicrophone(_) => t.saving_changes,
+        RetrySend { .. } => t.sending,
+        LeaveCall => t.leave_voice_now,
+        MakeMessageLink { .. }
+        | MakeInviteLink(_)
+        | FocusMessage { .. }
+        | FocusLatest(_)
+        | Watch(_)
+        | StopWatching
+        | LoadProfile(_) => t.loading,
+        Report { .. }
+        | DiscardFailed { .. }
+        | StartVerification { .. }
+        | ConfirmVerification { .. }
+        | AcceptVerification(_)
+        | CancelVerification(_)
+        | EnableRecovery
+        | SignOut
+        | StartShare { .. }
+        | StopShare
+        | DeclineCall(_)
+        | SetCamera(_)
+        | SetMicrophone(_)
+        | SetDeafened(_) => t.submitting,
+        SignInWithPassword { .. }
+        | SignInWithBrowser { .. }
+        | Register { .. }
+        | CancelSignIn
+        | Recover { .. }
+        | DiscoverProvider { .. }
+        | WatchMembers(_)
+        | UnwatchMembers(_)
+        | OpenTimeline(_)
+        | CloseTimeline(_)
+        | LoadOlder(_)
+        | LoadNewer(_)
+        | SearchMessages { .. }
+        | LoadPinned(_)
+        | MarkRead(_)
+        | SetTyping { .. }
+        | SendText { .. }
+        | SendFile { .. }
+        | SendVoice { .. }
+        | EditMessage { .. }
+        | LoadMedia(_)
+        | JoinCall { .. }
+        | RefreshShareSources
+        | RefreshMediaDevices
+        | SetParticipantVolume { .. }
+        | SetShareVolume { .. } => return None,
+    })
+}
+pub(super) struct Job {
+    pub id: RequestId,
+    pub cmd: Command,
+    since: i64,
+    visible: bool,
+    transferring: bool,
+}
+impl Job {
+    fn reveal(&mut self, now: i64) -> bool {
+        if self.visible || now.saturating_sub(self.since) < WAIT_MS {
+            return false;
+        }
+        self.visible = true;
+        true
+    }
+}
+impl Salve {
+    pub(super) fn request(&self, cmd: Command, op: Pending) {
+        let track = activity(&cmd, self.t).is_some();
+        let local = matches!(
+            cmd,
+            Command::OpenTimeline(_)
+                | Command::LoadMedia(_)
+                | Command::SearchMessages { .. }
+                | Command::LoadPinned(_)
+                | Command::WatchMembers(_)
+                | Command::SetParticipantVolume { .. }
+                | Command::SetShareVolume { .. }
+        );
+        if track
+            && self
+                .requests
+                .jobs
+                .borrow()
+                .iter()
+                .any(|j| j.cmd == cmd && self.requests.pending.borrow().contains_key(&j.id))
+        {
+            return;
+        }
+        let transferring = matches!(op, Pending::Save(_) | Pending::Play(..) | Pending::Seek(..));
+        let id = self.requests.start(op);
+        if track || local || transferring {
+            self.requests.jobs.borrow_mut().push(Job {
+                id,
+                cmd: cmd.clone(),
+                since: self.platform.now_ms(),
+                visible: false,
+                transferring,
+            });
+        }
+        if let Some(Pending::Post(_, d)) = self.requests.pending.borrow().get(&id)
+            && let Some(file) = &d.file
+            && let Some(format) = ImageFormat::from_mime_type(&file.mime)
+        {
+            let image = if self.attachment.as_ref().is_some_and(|a| Arc::ptr_eq(&a.bytes, &file.bytes)) {
+                self.attachment_preview.clone()
+            } else {
+                None
+            };
+            self.requests.previews.borrow_mut().insert(
+                id,
+                image.unwrap_or_else(|| Arc::new(Image::from_bytes(format, file.bytes.to_vec()))),
+            );
+        }
+        self.backend.send(id, cmd)
+    }
+    pub(super) fn pending(&self, matches: impl Fn(&Command) -> bool) -> bool {
+        self.requests.jobs.borrow().iter().any(|j| matches(&j.cmd))
+    }
+    pub(super) fn slow(&self, matches: impl Fn(&Command) -> bool) -> bool {
+        self.requests.jobs.borrow().iter().any(|j| j.visible && matches(&j.cmd))
+    }
+    pub(super) fn footer_progress(&self) -> Option<&'static str> {
+        if !matches!(
+            self.dialog,
+            Some(
+                Dialog::Group
+                    | Dialog::Community
+                    | Dialog::Category(_)
+                    | Dialog::Channel(_)
+                    | Dialog::Invite(_)
+                    | Dialog::Rename(_)
+                    | Dialog::Report(..)
+            )
+        ) {
+            return None;
+        }
+        self.requests
+            .jobs
+            .borrow()
+            .iter()
+            .find(|j| j.visible && self.form.pending.contains(&j.id))
+            .and_then(|j| activity(&j.cmd, self.t))
+    }
+    pub(super) fn saving(&self) -> bool {
+        !self.form.pending.is_empty()
+    }
+    pub(super) fn submit_form(&mut self, cmd: Command, w: &mut Window, cx: &mut Cx) {
+        if self.saving() {
+            return;
+        }
+        self.error = None;
+        let before = self.requests.seq.get();
+        self.send(cmd);
+        self.wait_form(before, w, cx)
+    }
+    pub(super) fn wait_form(&mut self, before: u64, w: &mut Window, cx: &mut Cx) {
+        if before != self.requests.seq.get() {
+            self.form.failed = false;
+            self.error = None
+        }
+        self.form.pending.extend((before + 1..=self.requests.seq.get()).map(RequestId));
+        if self.saving() {
+            self.desk.tip = None;
+            self.layer.focus(w, cx)
+        }
+    }
+    pub(super) fn complete_job(&mut self, id: RequestId, ok: bool) {
+        let jobs = self.requests.jobs.get_mut();
+        if let Some(i) = jobs.iter().position(|v| v.id == id) {
+            let job = jobs.remove(i);
+            if ok
+                && !self.form.failed
+                && job.visible
+                && activity(&job.cmd, self.t) == Some(self.t.saving_changes)
+            {
+                self.desk.saved_until = self.platform.now_ms() + 1700
+            }
+        }
+    }
+    pub(super) fn update_feedback(&mut self, cx: &mut Cx) {
+        let now = self.platform.now_ms();
+        let live = self.requests.pending.get_mut();
+        let jobs = self.requests.jobs.get_mut();
+        jobs.retain(|job| live.contains_key(&job.id));
+        for job in jobs {
+            if job.reveal(now) {
+                cx.notify()
+            }
+        }
+        if self.desk.saved_until != 0 && now >= self.desk.saved_until {
+            self.desk.saved_until = 0;
+            cx.notify()
+        }
+    }
+    pub(super) fn feedback(&self) -> Option<Div> {
+        let jobs = self.requests.jobs.borrow();
+        let job = jobs.iter().rev().find(|j| {
+            j.visible
+                && (j.transferring || activity(&j.cmd, self.t).is_some())
+                && (!self.saving() || self.form.pending.contains(&j.id))
+        });
+        if self.footer_progress().is_some() {
+            return None;
+        }
+        let (ic, text, tone) = if let Some(j) = job {
+            if matches!(j.cmd, Command::FindPeople { .. } | Command::RetrySend { .. }) {
+                return None;
+            }
+            (
+                "clock",
+                if j.transferring {
+                    self.t.loading
+                } else if matches!(j.cmd, Command::LeaveCall)
+                    && self.desk.leaving.as_ref().is_some_and(|c| c.microphone)
+                {
+                    self.t.leaving_live
+                } else {
+                    activity(&j.cmd, self.t)?
+                },
+                self.p.accent,
+            )
+        } else if self.desk.saved_until != 0 && self.error.is_none() && !self.saving() {
+            ("circle-check", self.t.changes_saved, self.p.ok)
+        } else {
+            return None;
+        };
+        Some(
+            center()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom(px(if self.dialog.is_some() { 22. } else { 108. }))
+                .child(
+                    row().on_children_prepainted(self.video.cover()).child(
+                        row()
+                            .gap_2()
+                            .py_2()
+                            .px_4()
+                            .rounded(px(18.))
+                            .shadow_lg()
+                            .bg(rgb(self.p.panel))
+                            .border_1()
+                            .border_color(rgb(self.p.line))
+                            .child(icon(ic, 18., tone))
+                            .child(bold(text, 14., self.p.fg)),
+                    ),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn slow_job_reveals_once_and_uses_current_language() {
+        let mut job = Job {
+            id: RequestId(1),
+            cmd: Command::CreateGroup { name: "G".into(), avatar: None, invite: vec![] },
+            since: 100,
+            transferring: false,
+            visible: false,
+        };
+        assert!(!job.reveal(100 + WAIT_MS - 1));
+        assert!(job.reveal(100 + WAIT_MS));
+        assert!(!job.reveal(2000));
+        for lang in [Language::Portuguese, Language::English] {
+            let t = lang.texts();
+            assert_eq!(activity(&job.cmd, t), Some(t.creating_group));
+            assert_eq!(activity(&Command::OpenTimeline(RoomId::new("r")), t), None);
+        }
+    }
+}

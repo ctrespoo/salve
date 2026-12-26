@@ -76,6 +76,28 @@ try {
   await host.waitForFunction('window.run');
   say('ok', await run(host, 'restore', ''));
 
+  await guest.reload();
+  await guest.waitForFunction('window.run');
+  say('ok', await run(guest, 'members', ''));
+
+  // Entrada recusada: o convite tem de continuar depois de recarregar.
+  say('ok', await run(host, 'other', await known));
+  await guest.setRequestInterception(true);
+  const cors = Object.fromEntries(['origin', 'headers', 'methods'].map((k) => [`access-control-allow-${k}`, '*']));
+  const block = (r) => {
+    if (!r.url().includes('/join/')) return r.continue();
+    const status = r.method() === 'OPTIONS' ? 204 : 403;
+    const body = '{"errcode":"M_FORBIDDEN","error":"teste"}';
+    return r.respond({ status, headers: cors, contentType: 'application/json', body });
+  };
+  guest.on('request', block);
+  say('ok', await run(guest, 'refused', ''));
+  guest.off('request', block);
+  await guest.setRequestInterception(false);
+  await guest.reload();
+  await guest.waitForFunction('window.run');
+  say('ok', await run(guest, 'kept', ''));
+
   if (process.argv.includes('--oauth')) {
     const third = await browser.createBrowserContext();
     let gotUrl;

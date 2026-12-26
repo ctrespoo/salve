@@ -297,7 +297,9 @@ async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {
 
         C::FindPeople { query } => people::find(&*ctx.session()?, &query).await,
         C::StartDirect(user) => people::start_direct(&*ctx.session()?, &user).await,
-        C::CreateGroup { name, invite } => people::create_group(&*ctx.session()?, &name, &invite).await,
+        C::CreateGroup { name, avatar, invite } => {
+            people::create_group(&*ctx.session()?, &name, avatar, &invite).await
+        }
         C::CreateCommunity { name, avatar, with_default_channels } => {
             let session = ctx.session()?;
             let defaults = with_default_channels.then_some(&ctx.config.default_channels);

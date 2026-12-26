@@ -38,6 +38,8 @@ pub struct Room {
     pub history: Option<HistoryAccess>,
     pub pinned: Arc<[EventId]>,
     pub latest: Option<Preview>,
+    /// Ordena a lista. Sem mensagens, é quando a pessoa entrou ou foi convidada.
+    pub active_ms: i64,
     pub member_count: u32,
     pub permissions: Permissions,
     /// Chamada em curso, mesmo que esta conta não participe dela.

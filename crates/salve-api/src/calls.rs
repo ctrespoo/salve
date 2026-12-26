@@ -48,6 +48,10 @@ pub struct Participant {
     pub microphone: bool,
     pub camera: Option<TrackId>,
     pub share: Option<RemoteShare>,
+    /// Não está ouvindo a chamada. Só se sabe de quem usa o Salve.
+    pub deafened: bool,
+    /// `false` enquanto entra e depois que a conexão dela cai.
+    pub connected: bool,
     /// Falta a chave para decifrar o que esta pessoa envia.
     pub undecryptable: bool,
     /// 100 é o volume original, até 200. Só vale neste aparelho. Outro aparelho desta conta começa em 0,
@@ -173,9 +177,9 @@ pub trait VideoOutput {
 
     /// Posiciona o vídeo sobre a interface. Só em [`VideoMethod::Overlay`]. `None` esconde.
     ///
-    /// O vídeo fica acima de tudo que o GPUI desenha. Esconda-o se um menu ou diálogo o cobrir.
-    /// `clip` limita a área visível e `corner_radius` arredonda os cantos.
-    fn place(&self, track: &TrackId, area: Option<Rect>, clip: Rect, corner_radius: f32);
+    /// O vídeo fica acima de tudo que o GPUI desenha. `covers` são os menus e diálogos abertos: ali o
+    /// vídeo não aparece. `clip` limita a área visível e `corner_radius` arredonda os cantos.
+    fn place(&self, track: &TrackId, area: Option<Rect>, clip: Rect, corner_radius: f32, covers: &[Rect]);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

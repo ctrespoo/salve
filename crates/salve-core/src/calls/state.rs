@@ -34,6 +34,8 @@ pub(super) enum Link {
     Waiting {
         at: i64,
     },
+    /// É o mesmo SFU de outra conexão, por outro endereço: fica fechada para uma não derrubar a outra.
+    Alias,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -113,6 +115,14 @@ pub(super) struct Active {
     /// Serviço do SFU em que este aparelho publica.
     pub(super) focus: Option<String>,
     pub(super) links: BTreeMap<String, (Link, Retry)>,
+    /// SFU que cada serviço indicou, para reconhecer dois endereços do mesmo.
+    pub(super) sfus: HashMap<String, String>,
+    /// Vezes que o SFU derrubou uma conexão por identidade repetida.
+    pub(super) duplicates: u32,
+    /// Conexão e identidade de quem o SFU diz estar lá.
+    pub(super) present: HashSet<(String, String)>,
+    /// Aparelhos que avisaram não estar ouvindo.
+    pub(super) deaf_peers: HashSet<String>,
     pub(super) connected_at_ms: Option<i64>,
 
     /// Os demais aparelhos, em ordem de entrada.
@@ -187,7 +197,8 @@ impl Active {
             // Antes da primeira conexão não há o que reconectar.
             _ if self.connected_at_ms.is_none() => CallPhase::Connecting,
             Some(Link::Reconnecting | Link::Waiting { .. } | Link::Fetching) => CallPhase::Reconnecting,
-            Some(Link::Connecting) | None => CallPhase::Connecting,
+            // O endereço em que se publica nunca é um apelido.
+            Some(Link::Connecting | Link::Alias) | None => CallPhase::Connecting,
         }
     }
 
@@ -232,6 +243,12 @@ impl Active {
             microphone,
             camera,
             share,
+            deafened: if me { self.deafened } else { self.deaf_peers.contains(identity) },
+            connected: if me {
+                self.connected()
+            } else {
+                self.present.iter().any(|(_, who)| who == identity)
+            },
             undecryptable: !me && self.undecryptable(identity, now_ms()),
             // Este aparelho não se ouve: o volume dele não muda com o dos outros da conta.
             volume_percent: if me { 100 } else { volumes.get(user).copied().unwrap_or(default) },

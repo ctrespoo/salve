@@ -115,6 +115,60 @@ impl Salve {
         self.desk.to_live = false;
         self.after_timeline();
     }
+    pub(super) fn scroll_history(&mut self, cx: &mut Cx) {
+        if !self.chat_visible() {
+            return;
+        }
+        let Some(t) = self.timeline.as_ref() else { return };
+        let view = self.history.viewport_bounds();
+        if view.size.height <= px(0.) {
+            return;
+        }
+        if let Some(event) = self.desk.center_event.take()
+            && let Some(i) = t
+                .items
+                .iter()
+                .position(|item| matches!(item,TimelineItem::Message(m) if m.event.as_ref()==Some(&event)))
+        {
+            // Com alinhamento inferior a âncora fica depois da última linha.
+            // Materialize o topo da área visível antes de consultar a posição do resultado.
+            let at_end = self.history.logical_scroll_top().item_ix == self.history.item_count();
+            if at_end {
+                self.history.scroll_by(-view.size.height);
+            }
+            if let Some(b) = self.history.bounds_for_item(i + 1) {
+                let margin = ((view.size.height - b.size.height) * 0.5).max(px(0.));
+                self.history.scroll_by(b.top() - view.top() - margin);
+            } else if at_end {
+                self.history.scroll_to_end();
+            }
+            cx.notify();
+            return;
+        }
+        let top = self.history.logical_scroll_top().item_ix;
+        let newest = top == self.history.item_count();
+        let near_start = top <= 2 || newest && self.history.max_offset_for_scrollbar().y <= px(90.);
+        let near_end = newest
+            || self
+                .history
+                .bounds_for_item(t.items.len())
+                .is_some_and(|b| b.bottom() <= view.bottom() + px(90.));
+        let forward = if near_start && matches!(t.history, History::Idle) {
+            false
+        } else if near_end && t.focus.is_some() && matches!(t.newer, History::Idle) {
+            true
+        } else {
+            return;
+        };
+        if self.desk.paging.is_some() {
+            return;
+        }
+        self.desk.paging = Some((t.room.clone(), forward));
+        self.request(
+            if forward { Command::LoadNewer(t.room.clone()) } else { Command::LoadOlder(t.room.clone()) },
+            Pending::Page(t.room.clone(), forward),
+        )
+    }
     pub(super) fn after_timeline(&mut self) {
         let (Some(t), Some(Jump::Waiting(event) | Jump::Requested(event))) =
             (&self.timeline, &self.desk.jump)
@@ -132,6 +186,7 @@ impl Salve {
             if !visible {
                 self.history.scroll_to(gpui_kit::ListOffset { item_ix: i + 1, offset_in_item: px(0.) })
             }
+            self.desk.center_event = Some(event.clone());
             self.desk.jump = Some(Jump::Shown(event.clone(), self.platform.now_ms() + 2800));
         } else if matches!(self.desk.jump, Some(Jump::Waiting(_))) {
             self.request(
@@ -193,20 +248,26 @@ impl Salve {
             );
         if pane == Pane::Members {
             panel = panel.child(div().px_3().py_2().child(self.field(Field::MemberQuery, "search", "")));
-            let Some(all) = self.members.clone() else { return panel.child(self.hint(t.loading).p_4()) };
+            let Some(all) = self.members.clone() else { return panel.child(self.members_wait()) };
             let q = self.value(Field::MemberQuery, cx).to_lowercase();
             let mut rows = Vec::new();
-            for (i, name) in [t.admin, t.mod_role, t.online, t.absent].into_iter().enumerate() {
+            for (i, name) in
+                [t.admin, t.mod_role, t.online, t.absent, t.pending_members].into_iter().enumerate()
+            {
                 let start = rows.len();
                 for (j, m) in all.iter().enumerate() {
-                    let group = match m.role {
-                        Role::Admin => 0,
-                        Role::Moderator => 1,
-                        _ if matches!(m.presence, Presence::Online | Presence::Away) => 2,
-                        _ => 3,
+                    let group = if m.state == MemberState::Invited {
+                        4
+                    } else {
+                        match m.role {
+                            Role::Admin => 0,
+                            Role::Moderator => 1,
+                            _ if matches!(m.presence, Presence::Online | Presence::Away) => 2,
+                            _ => 3,
+                        }
                     };
                     if i == group
-                        && m.state == MemberState::Joined
+                        && matches!(m.state, MemberState::Joined | MemberState::Invited)
                         && (m.person.name.to_lowercase().contains(&q) || m.person.id.as_str().contains(&q))
                     {
                         rows.push((Some(j), String::new()))
@@ -232,6 +293,9 @@ impl Salve {
                                     let m = &all[j];
                                     d.child(
                                         s.person_button(&m.person, format!("side-{j}"))
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .hover(move |d| d.bg(rgb(p.hover)))
                                             .px_3()
                                             .gap_3()
@@ -239,12 +303,20 @@ impl Salve {
                                             .child(s.face(&m.person, 34.))
                                             .child(
                                                 bold(m.person.name.to_string(), 14., p.fg)
-                                                    .flex_1()
+                                                    .w(px(if s.small() {
+                                                        (s.width - 124.).max(52.)
+                                                    } else if s.width < 1150. {
+                                                        156.
+                                                    } else {
+                                                        212.
+                                                    }))
                                                     .truncate(),
                                             )
-                                            .when(m.presence == Presence::Online, |d| {
-                                                d.child(div().size(px(8.)).rounded_full().bg(rgb(p.ok)))
-                                            }),
+                                            .when(
+                                                m.state == MemberState::Joined
+                                                    && m.presence == Presence::Online,
+                                                |d| d.child(div().size(px(8.)).rounded_full().bg(rgb(p.ok))),
+                                            ),
                                     )
                                 } else {
                                     d.child(s.section(&rows[i].1).ml_3())
@@ -315,7 +387,10 @@ impl Salve {
             )
         }
         if self.desk.busy {
-            body = body.child(self.hint(if pane == Pane::Search { t.searching_history } else { t.loading }))
+            if self.slow(|cmd| matches!(cmd, Command::SearchMessages { .. } | Command::LoadPinned(_))) {
+                body =
+                    body.child(self.hint(if pane == Pane::Search { t.searching_history } else { t.loading }))
+            }
         } else if let Some(kind) = self.desk.result_error {
             body = body.child(self.hint(self.failure(kind))).child(self.btn(
                 "refresh-cw",
@@ -345,6 +420,18 @@ impl Salve {
             fill().id(format!("results-{}", self.desk.query)).overflow_y_scroll().child(body.flex_none()),
         )
     }
+    fn destination_name(&self, r: &Room) -> String {
+        let name = self.chat_title(r);
+        if let Some(c) = self
+            .communities
+            .iter()
+            .find(|c| c.categories.iter().any(|cat| cat.channels.iter().any(|ch| ch.id == r.id)))
+        {
+            format!("{name} · {}", self.name(&c.id))
+        } else {
+            name
+        }
+    }
     pub(super) fn jump_rooms(&self, cx: &App, forward: bool) -> Vec<&Room> {
         let q = picker::fold(&self.value(Field::PaletteQuery, cx));
         self.rooms
@@ -352,8 +439,8 @@ impl Salve {
             .map(AsRef::as_ref)
             .filter(|r| {
                 r.membership == Membership::Joined
-                    && (!forward || r.permissions.send)
-                    && picker::fold(&self.chat_title(r)).contains(&q)
+                    && (!forward || (r.permissions.send && r.kind != RoomKind::Voice))
+                    && (q.is_empty() || picker::fold(&self.destination_name(r)).contains(&q))
             })
             .collect()
     }
@@ -428,7 +515,7 @@ impl Salve {
         let mut options = col().gap_1();
         for (i, room) in rooms.into_iter().enumerate().skip(start) {
             let id = room.id.clone();
-            let name = self.chat_title(room);
+            let name = self.destination_name(room);
             options = options.child(
                 self.hit(format!("to-{id}"), name.clone(), move |s, w, cx| {
                     s.choose_destination(id.clone(), w, cx)
@@ -482,7 +569,12 @@ impl Salve {
                                         .destinations
                                         .iter()
                                         .take(3)
-                                        .map(|id| self.name(id))
+                                        .map(|id| {
+                                            self.room(id).map_or_else(
+                                                || self.name(id).to_owned(),
+                                                |r| self.destination_name(r),
+                                            )
+                                        })
                                         .collect::<Vec<_>>()
                                         .join(", "),
                                     13.,
@@ -510,9 +602,8 @@ impl Salve {
                                     s.error = Some(FailureKind::NotFound);
                                     return;
                                 };
-                                let to = std::mem::take(&mut s.form.destinations);
-                                s.send(Command::Forward { from, message: id, to });
-                                s.close(w, cx)
+                                let to = s.form.destinations.clone();
+                                s.submit_form(Command::Forward { from, message: id, to }, w, cx)
                             }
                         }))
                     }),
@@ -546,6 +637,7 @@ impl Salve {
     }
     pub(super) fn copy_text(&mut self, value: String, cx: &mut App) {
         cx.write_to_clipboard(ClipboardItem::new_string(value));
+        self.desk.forwarded = false;
         self.desk.copied_until = self.platform.now_ms() + 1600;
     }
     pub(super) fn profile_card(&self, person: &Person) -> Div {
@@ -575,7 +667,7 @@ impl Salve {
                             Presence::Offline => (t.absent, p.sub),
                             Presence::Unknown => return d,
                         };
-                        d.child(label(format!("● {status}"), 13., c).mt_10())
+                        d.child(presence_label(status, c).mt_10())
                     }),
             )
             .child(self.title(v.name.to_string(), 21.).truncate().mx_3())
@@ -593,7 +685,11 @@ impl Salve {
         let other = self.account().is_some_and(|a| a.user_id != v.id);
         if other {
             d = d.child(
-                self.primary("message-circle", t.message, submit(Command::StartDirect(v.id.clone()))).m_2(),
+                self.primary("message-circle", t.message, {
+                    let id = v.id.clone();
+                    move |s, w, cx| s.submit_form(Command::StartDirect(id.clone()), w, cx)
+                })
+                .m_2(),
             )
         }
         if let Some(pr) = profile {
@@ -676,8 +772,7 @@ impl Salve {
                     s.form.required = true;
                     return;
                 }
-                s.send(Command::Report { room: room.clone(), event: event.clone(), reason });
-                s.close(w, cx)
+                s.submit_form(Command::Report { room: room.clone(), event: event.clone(), reason }, w, cx)
             }))
     }
     pub(super) fn category_menu(&self, id: &RoomId, cat: &Option<RoomId>, title: &str) -> Div {

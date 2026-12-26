@@ -1,5 +1,5 @@
-//! Toque de chamada: `m.rtc.notification` (MSC4075), o aviso antigo `call.notify` e a recusa
-//! (MSC4310).
+//! Toque de chamada: `m.rtc.notification` (MSC4075) e a recusa (MSC4310). O aviso antigo,
+//! `call.notify`, só é recebido: enviar os dois contaria duas menções por ligação.
 
 use matrix_sdk::{
     Room,
@@ -11,7 +11,6 @@ use std::cell::RefCell;
 /// Quanto tempo um toque vale.
 pub(super) const LIFETIME_MS: i64 = 30_000;
 const NOTIFICATION: &str = "org.matrix.msc4075.rtc.notification";
-const LEGACY: &str = "org.matrix.msc4075.call.notify";
 const DECLINE: &str = "org.matrix.msc4310.rtc.decline";
 
 /// Conteúdos como chegam do servidor. O `EventContent` da ruma gera apelidos que não usamos e
@@ -78,7 +77,7 @@ pub(super) fn expiry(server_ts: i64, sender_ts: Option<i64>, lifetime: Option<i6
 
 /// Chama quem está na sala. Sem resposta do servidor a chamada segue, só não toca.
 ///
-/// O identificador do aviso é anotado em `sent` assim que existe, antes do aviso antigo.
+/// O identificador do aviso é anotado em `sent`.
 pub(super) async fn send(
     room: &Room,
     membership: &str,
@@ -95,27 +94,16 @@ pub(super) async fn send(
         "m.relates_to": { "rel_type": "m.reference", "event_id": membership },
         "m.call.intent": intent,
     });
-    // Clientes antigos só entendem este.
-    let legacy = json!({
-        "application": "m.call",
-        "call_id": "",
-        "notify_type": "ring",
-        "m.mentions": { "room": true },
-    });
-    for (kind, content) in [(NOTIFICATION, notification), (LEGACY, legacy)] {
-        let mut result = room.send_raw(kind, content.clone()).await;
-        // Na Web, cifrar pode falhar uma vez com o IndexedDB (`TransactionInactiveError`). Sem a
-        // segunda tentativa, só o formato antigo chega e a chamada de vídeo toca como de voz.
-        if result.is_err() {
-            result = room.send_raw(kind, content).await;
+    let mut result = room.send_raw(NOTIFICATION, notification.clone()).await;
+    // Na Web, cifrar pode falhar uma vez com o IndexedDB (`TransactionInactiveError`).
+    if result.is_err() {
+        result = room.send_raw(NOTIFICATION, notification).await;
+    }
+    match result {
+        Ok(response) => {
+            sent.replace(Some(response.response.event_id));
         }
-        match result {
-            Ok(response) if kind == NOTIFICATION => {
-                sent.replace(Some(response.response.event_id));
-            }
-            Ok(_) => {}
-            Err(error) => log::warn!("o toque {kind} não foi enviado: {error}"),
-        }
+        Err(error) => log::warn!("o toque não foi enviado: {error}"),
     }
 }
 

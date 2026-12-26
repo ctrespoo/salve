@@ -1,9 +1,13 @@
 use super::*;
 impl Salve {
     pub(super) fn show(&mut self, dialog: Dialog, w: &mut Window, cx: &mut Cx) {
-        if matches!(self.dialog, Some(Dialog::Key(_))) {
+        if matches!(self.dialog, Some(Dialog::Key(_)))
+            || (self.saving() && matches!(dialog, Dialog::Incoming | Dialog::Verify | Dialog::Update))
+        {
             return;
         }
+        self.desk.tip = None;
+        self.desk.text_menu = None;
         let point = w.mouse_position();
         self.desk.anchor = (
             point.x.into(),
@@ -236,7 +240,7 @@ impl Salve {
             Dialog::Community => (t.community, self.community_form()),
             Dialog::Channel(id) => (t.new_channel, self.room_form(id, false)),
             Dialog::Category(id) => (t.new_category, self.room_form(id, true)),
-            Dialog::SpaceQuick(id) | Dialog::Room(id) => (
+            Dialog::Room(id) => (
                 if self.space(id).is_some_and(|c| matches!(c.membership, Membership::Invited { .. })) {
                     t.space_invite
                 } else {
@@ -276,8 +280,7 @@ impl Salve {
                                     let v = s.text(Field::Reason, cx);
                                     *reason = (!v.is_empty()).then_some(v);
                                 }
-                                s.close(w, cx);
-                                s.send(cmd)
+                                s.submit_form(cmd, w, cx)
                             }),
                         )),
                 )
@@ -339,11 +342,11 @@ impl Salve {
                     t.name,
                     col().gap_4().child(self.field(Field::Name, "laptop", device.as_str())).child(
                         self.footer(t.save, move |s, w, cx| {
-                            s.send(Command::RenameDevice {
-                                device: id.clone(),
-                                name: s.text(Field::Name, cx),
-                            });
-                            s.close(w, cx)
+                            s.submit_form(
+                                Command::RenameDevice { device: id.clone(), name: s.text(Field::Name, cx) },
+                                w,
+                                cx,
+                            )
                         }),
                     ),
                 )
@@ -353,7 +356,39 @@ impl Salve {
             Dialog::Picker => return self.sheet(t.what, self.picker_view(), 690.),
             Dialog::CallOptions => (t.devices, self.call_options()),
             Dialog::Restricted => (t.access, self.hint(t.restricted)),
-            Dialog::Volume(user, device) => (t.volume, self.volumes(user, device)),
+            Dialog::Volume(user, device) => (
+                self.call
+                    .as_ref()
+                    .and_then(|c| c.participants.iter().find(|v| v.person.id == *user && v.device == *device))
+                    .map_or(t.volume, |v| v.person.name.as_ref()),
+                self.volumes(user, device),
+            ),
+            Dialog::Stage => (t.live, self.stage_options()),
+            Dialog::Account => (
+                t.profile,
+                col()
+                    .child(self.menu("user", t.profile, |s, w, cx| {
+                        s.close(w, cx);
+                        s.page(Page::Settings(Tab::Profile), w, cx)
+                    }))
+                    .child(self.menu("settings", t.settings, |s, w, cx| {
+                        s.close(w, cx);
+                        s.page(Page::Settings(Tab::Appearance), w, cx)
+                    }))
+                    .child(self.rule())
+                    .child(
+                        self.menu(
+                            "log-out",
+                            t.logout,
+                            show(Dialog::Confirm {
+                                title: t.logout.into(),
+                                detail: self.account().map(|a| a.user_id.to_string()).unwrap_or_default(),
+                                action: Command::SignOut,
+                            }),
+                        )
+                        .text_color(rgb(self.p.bad)),
+                    ),
+            ),
         };
         self.sheet(name.to_owned(), body, 526.)
     }
@@ -481,21 +516,23 @@ impl Salve {
             )
     }
     pub(super) fn footer(&self, text: &'static str, action: impl Click) -> Div {
-        row()
-            .flex_wrap()
-            .justify_end()
-            .gap_3()
-            .child(self.btn("", self.t.cancel, Self::close))
-            .child(self.primary("arrow-right", text, action))
+        row().flex_wrap().justify_end().gap_3().child(self.btn("", self.t.cancel, Self::close)).child(
+            if let Some(status) = self.footer_progress() {
+                self.primary("clock", status, action).opacity(0.7)
+            } else {
+                self.primary("arrow-right", text, action)
+            },
+        )
     }
     fn sheet(&self, name: impl Into<SharedString>, body: Div, width: f32) -> Div {
         let p = self.p;
         let name = name.into();
         match &self.dialog {
+            Some(Dialog::Account | Dialog::Stage) => return self.popup(name, body, 288., 380.),
             Some(Dialog::Message(_)) => return self.popup("".into(), body, 284., 512.),
             Some(Dialog::Forward(_)) => return self.popup(name, body, 412., 544.),
             Some(Dialog::Person(_)) => return self.popup("".into(), body, 350., 570.),
-            Some(Dialog::SpaceQuick(id) | Dialog::Room(id))
+            Some(Dialog::Room(id))
                 if !self.space(id).is_some_and(|c| matches!(c.membership, Membership::Invited { .. })) =>
             {
                 return self.popup(name, body, 302., 496.);
@@ -537,8 +574,20 @@ impl Salve {
                     }),
             )
             .child(col().id("dialog-body").overflow_y_scroll().child(body.flex_none()))
-            .when(self.form.required, |d| d.child(label(self.t.required, 14., self.p.bad)))
+            .when(self.form.required && !matches!(self.dialog, Some(Dialog::Group)), |d| {
+                d.child(label(self.t.required, 14., self.p.bad))
+            })
             .when_some(self.error, |d, e| d.child(self.error_bar(e)));
-        center().absolute().inset_0().size_full().occlude().bg(rgba(0x060714aa)).child(panel)
+        center()
+            .on_children_prepainted(self.video.cover())
+            .absolute()
+            .inset_0()
+            .size_full()
+            .occlude()
+            .bg(rgba(0x060714aa))
+            .when(matches!(self.dialog, Some(Dialog::Group)), |d| {
+                d.flex_col().justify_start().pt(px((self.height - 680.).clamp(8., 200.) * 0.5))
+            })
+            .child(panel)
     }
 }

@@ -75,7 +75,7 @@ mod web {
                     if let Some(track) = self.videos.get(*label) {
                         let area = Rect { x: 10.0, y: 10.0, width: 320.0, height: 180.0 };
                         let clip = Rect { x: 10.0, y: 10.0, width: 300.0, height: 180.0 };
-                        self.video.place(track, Some(area), clip, 12.0);
+                        self.video.place(track, Some(area), clip, 12.0, &[]);
                     }
                 }
                 ["leave"] => engine.leave(),

@@ -19,6 +19,7 @@ mod smoke {
         connection: Option<Connection>,
         rooms: Vec<Arc<Room>>,
         timeline: Option<Arc<Timeline>>,
+        members: Option<Arc<[Member]>>,
         finished: Vec<(RequestId, Result<Outcome, Failure>)>,
     }
 
@@ -79,6 +80,7 @@ mod smoke {
                     Event::Connection(connection) => state.connection = Some(connection),
                     Event::Rooms(rooms) => state.rooms = rooms.to_vec(),
                     Event::Timeline(timeline) => state.timeline = Some(timeline),
+                    Event::Members { members, .. } => state.members = Some(members),
                     Event::Finished { request, result } => state.finished.push((request, result)),
                     _ => {}
                 }
@@ -126,6 +128,18 @@ mod smoke {
             .await
         }
 
+        /// Quem aceita o convite vê os dois na lista de membros.
+        async fn both_members(&mut self, room: &RoomId) -> Result<(), String> {
+            self.state.members = None;
+            self.ok(Command::WatchMembers(room.clone())).await?;
+            self.wait("os dois membros", |state| {
+                let members = state.members.as_ref()?;
+                let joined = members.iter().filter(|member| member.state == MemberState::Joined);
+                (joined.count() == 2).then_some(())
+            })
+            .await
+        }
+
         async fn register(&mut self, server: &str, user: &str) -> Result<Account, String> {
             self.ok(Command::Register {
                 server: server.into(),
@@ -149,21 +163,63 @@ mod smoke {
                 device.ok(Command::OpenTimeline(room.clone())).await?;
                 device
                     .ok(Command::SendText {
-                        room,
+                        room: room.clone(),
                         text: "oi do convidado".into(),
                         mentions: Default::default(),
                         reply_to: None,
                     })
                     .await?;
                 device.see("oi do anfitrião").await?;
+                device.both_members(&room).await?;
                 Ok("convidado recebeu".into())
+            }
+            "other" => {
+                device.signed_in().await?;
+                device
+                    .ok(Command::CreateGroup {
+                        name: "Outra".into(),
+                        avatar: None,
+                        invite: vec![UserId::new(arg)],
+                    })
+                    .await?;
+                Ok("segundo convite".into())
+            }
+            "refused" => {
+                let room = device.room("Outra").await?;
+                let error = device.ok(Command::Join(room)).await.err().ok_or("a entrada devia falhar")?;
+                Ok(format!("entrada recusada: {error}"))
+            }
+            "kept" => {
+                device.signed_in().await?;
+                let room = device.room("Outra").await?;
+                let invited = device
+                    .state
+                    .rooms
+                    .iter()
+                    .any(|r| r.id == room && matches!(r.membership, Membership::Invited { .. }));
+                if !invited {
+                    return Err("o convite sumiu".into());
+                }
+                device.ok(Command::Join(room.clone())).await?;
+                device.both_members(&room).await?;
+                Ok("convite continuou e foi aceito".into())
+            }
+            "members" => {
+                device.signed_in().await?;
+                let room = device.room("Web").await?;
+                device.both_members(&room).await?;
+                Ok("membros depois de recarregar".into())
             }
             // `arg` é `conta,@convidado:servidor`.
             "host" => {
                 let (user, guest) = arg.split_once(',').ok_or("argumento")?;
                 device.register(server, user).await?;
                 let Outcome::Room(room) = device
-                    .ok(Command::CreateGroup { name: "Web".into(), invite: vec![UserId::new(guest)] })
+                    .ok(Command::CreateGroup {
+                        name: "Web".into(),
+                        avatar: None,
+                        invite: vec![UserId::new(guest)],
+                    })
                     .await?
                 else {
                     return Err("sem sala".into());

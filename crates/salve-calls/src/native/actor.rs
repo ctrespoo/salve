@@ -6,7 +6,7 @@ use super::{
     mixer::Kind,
     screen, video,
 };
-use crate::{Connect, ConnectionId, EngineEvent, ParticipantId, TrackSource};
+use crate::{Connect, ConnectionId, EngineEvent, ParticipantId, STATE_TOPIC, TrackSource};
 use futures_channel::mpsc;
 use futures_util::StreamExt;
 use libwebrtc::{
@@ -15,7 +15,7 @@ use libwebrtc::{
     video_source::{RtcVideoSource, native::NativeVideoSource},
 };
 use livekit::{
-    DisconnectReason, Room, RoomEvent, RoomOptions,
+    DataPacket, DisconnectReason, Room, RoomEvent, RoomOptions,
     e2ee::{
         E2eeOptions, EncryptionType,
         key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions},
@@ -37,7 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::JoinHandle,
 };
 use wasapi::Direction;
@@ -92,6 +92,22 @@ struct Link {
     room: Option<Room>,
     /// Entrada em andamento ou repasse dos eventos da sala.
     _task: Task,
+    /// Avisos de quem deixou de ouvir, depois de entrar na sala.
+    state: Option<(UnboundedSender<DataPacket>, Task)>,
+}
+
+impl Link {
+    /// Conta aos outros, ou só a um deles, se este aparelho está ouvindo. Com `ask`, pede o dele.
+    fn send_state(&self, deafened: bool, to: Option<ParticipantIdentity>, ask: bool) {
+        let Some((queue, _)) = &self.state else { return };
+        // A fila só fecha com a conexão.
+        let _ = queue.send(DataPacket {
+            payload: if ask { vec![u8::from(deafened), 1] } else { vec![u8::from(deafened)] },
+            topic: Some(STATE_TOPIC.to_owned()),
+            reliable: true,
+            destination_identities: to.into_iter().collect(),
+        });
+    }
 }
 
 struct Remote {
@@ -143,6 +159,7 @@ struct Actor {
     mixer: SharedMixer,
     apm: SharedApm,
     speaker: Option<(Worker, Option<String>)>,
+    deafened: bool,
     microphone: Option<Microphone>,
     microphone_wanted: bool,
     camera: Option<Camera>,
@@ -224,6 +241,7 @@ pub(super) fn run(
             mixer: SharedMixer::default(),
             apm: audio::new_apm(),
             speaker: None,
+            deafened: false,
             microphone: None,
             microphone_wanted: false,
             camera: None,
@@ -281,7 +299,7 @@ impl Actor {
             Msg::Connect(connect) => self.connect(connect),
             Msg::Disconnect(connection) => {
                 if self.links.contains_key(&connection) {
-                    self.drop_link(&connection, None);
+                    self.drop_link(&connection, None, false);
                 }
             }
             Msg::Leave => self.leave(),
@@ -299,6 +317,10 @@ impl Actor {
             Msg::Camera(on) => self.set_camera(on).await,
             Msg::Deafen(deafened) => {
                 self.mixer.lock().unwrap_or_else(PoisonError::into_inner).deafened = deafened;
+                self.deafened = deafened;
+                for link in self.links.values() {
+                    link.send_state(deafened, None, false);
+                }
             }
             Msg::RefreshShareSources => self.refresh_share_sources(),
             Msg::StartShare(source, audio) => self.start_share(source, audio).await,
@@ -359,17 +381,20 @@ impl Actor {
         }
     }
 
+    #[expect(deprecated, reason = "`e2ee` é a opção que não cifra os dados")]
     fn connect(&mut self, connect: Connect) {
         let Connect { connection, url, token, publish, encrypted } = connect;
         if self.links.contains_key(&connection) {
-            self.drop_link(&connection, None);
+            self.drop_link(&connection, None, false);
         }
         let generation = self.next_generation();
         let mut options = RoomOptions::default();
         // As assinaturas são escolhidas uma a uma: tela só para quem decide assistir.
         options.auto_subscribe = false;
         if encrypted {
-            options.encryption =
+            // Só a mídia: com `encryption` os dados também são cifrados, e o aviso de quem deixou de
+            // ouvir se perderia enquanto a chave não chega.
+            options.e2ee =
                 Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider: self.keys.clone() });
         }
         let inbox = self.inbox.clone();
@@ -388,7 +413,10 @@ impl Actor {
             };
             let _ = inbox.send(Msg::Joined(name, generation, Box::new(result)));
         }));
-        self.links.insert(connection, Link { generation, publish, encrypted, room: None, _task: task });
+        self.links.insert(
+            connection,
+            Link { generation, publish, encrypted, room: None, _task: task, state: None },
+        );
     }
 
     async fn joined(&mut self, connection: ConnectionId, generation: u64, result: Joined) {
@@ -401,7 +429,7 @@ impl Actor {
         }
         let (room, mut room_events) = match result {
             Ok(joined) => joined,
-            Err(failure) => return self.drop_link(&connection, Some(failure)),
+            Err(failure) => return self.drop_link(&connection, Some(failure), false),
         };
         let inbox = self.inbox.clone();
         let name = connection.clone();
@@ -413,6 +441,17 @@ impl Actor {
             }
         }));
         let Some(link) = self.links.get_mut(&connection) else { return };
+        // O envio espera o SDK, inclusive durante uma reconexão: fora do ator, e em ordem.
+        let local = room.local_participant();
+        let (state, mut queue) = unbounded_channel();
+        let sender = Task(tokio::spawn(async move {
+            while let Some(packet) = queue.recv().await {
+                if let Err(error) = local.publish_data(packet).await {
+                    log::warn!("estado não enviado: {error}");
+                }
+            }
+        }));
+        link.state = Some((state, sender));
         link.room = Some(room);
         link._task = forward;
         let publish = link.publish;
@@ -440,7 +479,7 @@ impl Actor {
     }
 
     /// Esquece uma conexão e tudo que veio dela. Se era a de publicação, para as capturas.
-    fn drop_link(&mut self, connection: &ConnectionId, failure: Option<Failure>) {
+    fn drop_link(&mut self, connection: &ConnectionId, failure: Option<Failure>, duplicate: bool) {
         let Some(link) = self.links.remove(connection) else { return };
         let gone: Vec<TrackId> = self
             .remotes
@@ -459,7 +498,7 @@ impl Actor {
         }
         self.speaking.remove(connection);
         self.emit_speaking();
-        self.emit(EngineEvent::Disconnected { connection: connection.clone(), failure });
+        self.emit(EngineEvent::Disconnected { connection: connection.clone(), failure, duplicate });
     }
 
     /// Para microfone, câmera e tela. Nada recomeça sem um novo pedido.
@@ -485,9 +524,10 @@ impl Actor {
 
     fn leave(&mut self) {
         self.stop_local();
+        self.deafened = false;
         let connections: Vec<_> = self.links.keys().cloned().collect();
         for connection in connections {
-            self.drop_link(&connection, None);
+            self.drop_link(&connection, None, false);
         }
         self.speaker = None;
         self.watched.clear();
@@ -670,10 +710,32 @@ impl Actor {
                 self.apply_sender_key();
                 self.emit(EngineEvent::Reconnected(connection));
             }
+            RoomEvent::DataReceived { payload, topic, participant: Some(participant), .. }
+                if topic.as_deref() == Some(STATE_TOPIC) =>
+            {
+                let Some(&state) = payload.first() else { return };
+                let identity = participant.identity();
+                self.emit(EngineEvent::Deafened {
+                    participant: participant_id(&identity),
+                    deafened: state != 0,
+                });
+                if payload.len() > 1
+                    && self.deafened
+                    && let Some(link) = self.links.get(&connection)
+                {
+                    link.send_state(true, Some(identity), false);
+                }
+            }
+            // Só agora os dois lados se conhecem: antes, um dado de quem chega se perde.
+            RoomEvent::ParticipantActive(participant) => {
+                if let Some(link) = self.links.get(&connection) {
+                    link.send_state(self.deafened, Some(participant.identity()), true);
+                }
+            }
             RoomEvent::Disconnected { reason } => {
                 let failure = (reason != DisconnectReason::ClientInitiated)
                     .then(|| lost_connection(format!("{reason:?}")));
-                self.drop_link(&connection, failure);
+                self.drop_link(&connection, failure, reason == DisconnectReason::DuplicateIdentity);
             }
             RoomEvent::E2eeStateChanged {
                 participant: Participant::Remote(participant),

@@ -1,5 +1,8 @@
 use super::*;
-use gpui_kit::component::tooltip::Tooltip;
+
+pub(super) fn presence_label(status: &'static str, color: u32) -> Div {
+    row().gap_1().child(div().size(px(8.)).rounded_full().bg(rgb(color))).child(label(status, 13., color))
+}
 pub(super) const SUN: u32 = 0xffca38;
 pub(super) const INK: u32 = 0x17181e;
 pub(super) const RED: u32 = 0xc82e45;
@@ -217,15 +220,7 @@ impl Salve {
             .cursor_pointer()
             .rounded(px(12.))
             .active(|d| d.opacity(0.84))
-            .focus_visible(move |d| {
-                d.shadow(vec![gpui_kit::BoxShadow {
-                    color: rgb(p.focus).into(),
-                    offset: Default::default(),
-                    blur_radius: px(0.),
-                    spread_radius: px(2.),
-                    inset: false,
-                }])
-            })
+            .focus_visible(move |d| d.border_1().border_color(rgb(p.focus)))
             .on_click(move |event, w, cx| {
                 // Um arrasto sobre o texto seleciona, sem abrir as ações da mensagem.
                 if let gpui_kit::ClickEvent::Mouse(mouse) = event {
@@ -236,6 +231,10 @@ impl Salve {
                 }
                 cx.stop_propagation();
                 let _ = weak.update(cx, |s, cx| {
+                    if s.saving() {
+                        return;
+                    }
+                    s.desk.tip = None;
                     action(s, w, cx);
                     cx.notify()
                 });
@@ -273,6 +272,62 @@ impl Salve {
     pub(super) fn primary(&self, ic: &str, text: impl Into<SharedString>, action: impl Click) -> Button {
         self.colored_btn(ic, text, INK, action).bg(rgb(SUN)).text_color(rgb(INK))
     }
+    pub(super) fn with_tip(&self, button: Button, name: SharedString) -> Button {
+        let weak = self.weak.clone();
+        button.on_hover(move |inside, w, cx| {
+            let _ = weak.update(cx, |s, cx| {
+                if *inside && s.dialog.is_none() {
+                    let pos = w.mouse_position();
+                    s.desk.tip = Some((name.clone(), pos.x.into(), pos.y.into(), s.platform.now_ms() + 420))
+                } else if s.desk.tip.as_ref().is_some_and(|v| v.0 == name) {
+                    s.desk.tip = None
+                }
+                cx.notify()
+            });
+        })
+    }
+    pub(super) fn text_context(weak: &WeakEntity<Salve>, field: Option<Field>, w: &mut Window, cx: &mut App) {
+        let weak = weak.clone();
+        w.defer(cx, move |w, cx| {
+            let _ = weak.update(cx, |s, cx| {
+                let p = w.mouse_position();
+                s.desk.tip = None;
+                s.desk.text_anchor = (
+                    p.x.into(),
+                    f32::from(p.y) - if s.platform.kind() == PlatformKind::Windows { 34. } else { 0. },
+                );
+                s.desk.text_menu = Some(field);
+                cx.notify()
+            });
+        });
+    }
+    pub(super) fn edit_menu(&self, key: Option<Field>) -> Div {
+        use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll};
+        let mut items = col();
+        for (n, title) in [self.t.cut, self.t.copy, self.t.paste, self.t.select_all].into_iter().enumerate() {
+            if matches!(key, Some(Field::Password | Field::Token | Field::Key)) && n < 2 {
+                continue;
+            }
+            items = items.child(self.menu("", title, move |s, w, cx| {
+                s.desk.text_menu = None;
+                if let Some(k) = key {
+                    s.fields[&k].update(cx, |i, cx| i.focus(w, cx))
+                } else {
+                    s.composer.update(cx, |i, cx| i.focus(w, cx))
+                }
+                w.dispatch_action(
+                    match n {
+                        0 => Box::new(Cut),
+                        1 => Box::new(Copy),
+                        2 => Box::new(Paste),
+                        _ => Box::new(SelectAll),
+                    },
+                    cx,
+                )
+            }))
+        }
+        self.popup_at("".into(), items, 220., 220., true)
+    }
     pub(super) fn tool(&self, ic: &str, name: impl Into<SharedString>, action: impl Click) -> Button {
         self.tinted_tool(ic, name, self.p.sub, action)
     }
@@ -292,7 +347,7 @@ impl Salve {
             .size(px(40.))
             .text_color(rgb(self.p.sub))
             .child(icon(ic, 20., color))
-            .when(self.dialog.is_none(), |d| d.tooltip(move |w, cx| Tooltip::new(n.clone()).build(w, cx)))
+            .when(self.dialog.is_none(), |d| self.with_tip(d, n))
     }
     pub(super) fn choice(&self, text: impl Into<SharedString>, active: bool, action: impl Click) -> Button {
         let p = self.p;
@@ -327,6 +382,13 @@ impl Salve {
                     .child(icon(ic, 18., p.sub))
                     .child(
                         Input::new(&self.fields[&key])
+                            .context_menu({
+                                let weak = self.weak.clone();
+                                move |menu, w, cx| {
+                                    Self::text_context(&weak, Some(key), w, cx);
+                                    menu
+                                }
+                            })
                             .appearance(false)
                             .bordered(false)
                             .when(matches!(key, Field::Password | Field::Key), |d| d.mask_toggle()),

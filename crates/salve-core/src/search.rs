@@ -3,6 +3,7 @@
 
 use crate::{
     error::{self, Result},
+    formatted::without_quote,
     mentions, rooms,
     session::Session,
     timeline,
@@ -40,15 +41,11 @@ fn fold(text: &str) -> String {
     text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
 }
 
-/// Respostas de clientes antigos repetem a mensagem citada no começo do texto.
-fn without_quote(body: &str) -> &str {
-    if body.starts_with("> <") { body.split_once("\n\n").map_or(body, |(_, rest)| rest) } else { body }
-}
-
-fn content_of(kind: &MessageType) -> PreviewContent {
-    match timeline::message_preview(kind) {
+async fn content_of(session: &Session, room: &SdkRoom, kind: &MessageType) -> PreviewContent {
+    let names = rooms::link_names(session, room, kind).await;
+    match timeline::message_preview(kind, &names) {
         PreviewContent::Text(text) => {
-            let mut body = without_quote(&text).to_owned();
+            let mut body = text.to_string();
             mentions::read(&mut body, kind, None, None);
             PreviewContent::Text(body.into())
         }
@@ -131,7 +128,7 @@ impl Session {
                     continue;
                 }
                 let time = message.origin_server_ts.0.into();
-                let content = content_of(kind);
+                let content = content_of(self, &room, kind).await;
                 items.push(found(self, &room, &message.event_id, &message.sender, time, content).await);
             }
             let end = page.end.filter(|end| from.as_ref() != Some(end));
@@ -185,7 +182,7 @@ impl Session {
                         Some(Relation::Replacement(edit)) => Some(edit.new_content.msgtype),
                         _ => None,
                     });
-                content_of(edited.as_ref().unwrap_or(&message.content.msgtype))
+                content_of(self, &room, edited.as_ref().unwrap_or(&message.content.msgtype)).await
             } else {
                 PreviewContent::Other
             };

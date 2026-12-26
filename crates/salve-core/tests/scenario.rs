@@ -355,8 +355,11 @@ fn community_messages_media_moderation_and_recovery() {
     });
     let Outcome::Media(plain) = bob.ok(Command::LoadMedia(file.id)) else { panic!("mídia") };
     assert_eq!(&*plain, b"conteudo cifrado");
-    let group = alice
-        .room(Command::CreateGroup { name: "Sexta".into(), invite: vec![bob_id.clone(), carol_id.clone()] });
+    let group = alice.room(Command::CreateGroup {
+        name: "Sexta".into(),
+        avatar: None,
+        invite: vec![bob_id.clone(), carol_id.clone()],
+    });
     carol.wait("convite do grupo", |state| state.room(&group).map(|_| ()));
     carol.ok(Command::Join(group.clone()));
     carol.wait("grupo cifrado", |state| {

@@ -78,7 +78,7 @@ pub fn members() -> Arc<[Member]> {
                 _ => Role::Member,
             },
             presence: Presence::Online,
-            state: MemberState::Joined,
+            state: if flag("pendentes") && i == 7 { MemberState::Invited } else { MemberState::Joined },
             can_moderate: !matches!(i, 0 | 4),
         })
         .collect()
@@ -101,6 +101,7 @@ fn perms() -> Permissions {
 }
 pub fn room(name: &str, kind: RoomKind) -> Room {
     Room {
+        active_ms: 0,
         id: RoomId::new(name),
         name: name.into(),
         topic: None,
@@ -151,6 +152,12 @@ pub fn rooms() -> Vec<Arc<Room>> {
         }
         r.avatar = (!flag("iniciais")).then(|| MediaId::new(avatar));
         r.unread = unread;
+        if flag("dmconvite") && i == 0 {
+            r.membership = Membership::Invited { by: Some(user(0)) }
+        }
+        if flag("grupoconvite") && who == "Café das seis" {
+            r.membership = Membership::Invited { by: Some(user(7)) }
+        }
         if flag("links") && who == "Café das seis" {
             r.id = RoomId::new("!cafe:salve.test")
         }
@@ -283,6 +290,19 @@ pub fn message(i: usize, minute: i64, text: &str) -> Message {
 }
 pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
     let mut items = vec![TimelineItem::Day { timestamp_ms: NOW }];
+    if flag("registro") && id.as_str() == "Bia Santos" {
+        for (i, outcome) in
+            [CallOutcome::Started, CallOutcome::Missed, CallOutcome::Declined].into_iter().enumerate()
+        {
+            items.push(TimelineItem::Notice {
+                id: MessageId::new(format!("call{i}")),
+                who: user(0),
+                notice: Notice::Call(outcome),
+                timestamp_ms: NOW - (3 - i as i64) * 60000,
+            })
+        }
+        return items;
+    }
     if id.as_str() == "geral" && flag("atividade") {
         for i in 0..5 {
             items.push(TimelineItem::Notice {
@@ -306,7 +326,7 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
         {
             items.push(TimelineItem::Notice {
                 id: MessageId::new(format!("n{i}")),
-                who: user(i),
+                who: user(if flag("repetida") { 0 } else { i }),
                 notice,
                 timestamp_ms: NOW,
             });
@@ -445,6 +465,8 @@ pub fn call(room: RoomId) -> Call {
         participants: [4, 0, 3, 2]
             .into_iter()
             .map(|i| Participant {
+                connected: true,
+                deafened: false,
                 undecryptable: false,
                 person: user(i),
                 device: DeviceId::new(i.to_string()),

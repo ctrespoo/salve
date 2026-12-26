@@ -123,7 +123,7 @@ impl Salve {
     // Depois do layout, inclusive ao voltar de um diálogo ou rolar até o fim.
     pub(super) fn read_visible(&mut self, w: &Window) {
         let Some(r) = self.current() else { return };
-        if r.unread == 0 {
+        if r.unread == 0 && r.mentions == 0 {
             self.read_marker = None;
             return;
         }
@@ -157,7 +157,7 @@ impl Salve {
         if bounds.size.height <= px(0.) || !(bottom || visible) {
             return;
         }
-        let key = (r.id.clone(), r.unread, stamp);
+        let key = (r.id.clone(), r.unread.max(r.mentions), stamp);
         if self.read_marker.as_ref() != Some(&key) {
             self.send(Command::MarkRead(r.id.clone()));
             self.read_marker = Some(key)
@@ -222,7 +222,11 @@ impl Salve {
                 }
             }
             Event::Rooms(rooms) => {
-                if self.chat.as_ref().is_some_and(|id| !rooms.iter().any(|r| &r.id == id && r.unread > 0)) {
+                if self
+                    .chat
+                    .as_ref()
+                    .is_some_and(|id| !rooms.iter().any(|r| &r.id == id && (r.unread > 0 || r.mentions > 0)))
+                {
                     self.read_marker = None;
                 }
                 if self.desk.pane == Some(Pane::Pins)
@@ -251,6 +255,7 @@ impl Salve {
                     }
                 }
                 if self.chat.is_none()
+                    && self.desk.arriving.is_none()
                     && self.community.is_none()
                     && !self.narrow()
                     && let Some(room) = self
@@ -262,7 +267,19 @@ impl Salve {
                 }
             }
             Event::Communities(v) => {
+                let pending = self
+                    .community
+                    .as_ref()
+                    .filter(|id| {
+                        self.space(id).is_some_and(|s| matches!(s.membership, Membership::Invited { .. }))
+                    })
+                    .cloned();
                 self.communities = v;
+                if let Some(id) = pending
+                    && self.space(&id).is_some_and(|c| c.membership == Membership::Joined)
+                {
+                    self.choose_space(id, w, cx)
+                }
                 if self.community.as_ref().is_some_and(|id| self.space(id).is_none()) {
                     self.home(w, cx);
                     return;
@@ -275,6 +292,7 @@ impl Salve {
             }
             Event::Members { room, members } => {
                 if self.desk.member_room.as_ref() == Some(&room) {
+                    self.desk.member_error = None;
                     self.members = Some(members)
                 }
             }
@@ -396,18 +414,47 @@ impl Salve {
                     .pending
                     .borrow_mut()
                     .retain(|_, op| !matches!(op,Pending::JoinCall(id) if id==&room));
+                if self.call.as_ref().is_some_and(|c| c.room == room) {
+                    self.call_changed(None, w, cx)
+                }
                 self.desk.failure = Some((room, failure.kind));
                 self.desk.leave_at = None;
                 self.disconnected_sound()
             }
-            Event::Call(call) => self.call_changed(call, w, cx),
+            Event::Call(call) => {
+                if self.desk.leaving.is_some() {
+                    if call.is_none() {
+                        self.desk.previous_voice = None;
+                    }
+                    self.desk.leaving = call;
+                } else if self.desk.previous_voice.is_some()
+                    && self.requests.pending.borrow().values().any(|op| matches!(op, Pending::JoinCall(_)))
+                    && call.as_ref().is_none_or(|v| {
+                        self.desk.previous_voice.as_ref().is_some_and(|old| old.room == v.room)
+                    })
+                {
+                    if call.is_some() {
+                        self.desk.previous_voice = call;
+                    }
+                } else {
+                    self.desk.previous_voice = None;
+                    self.call_changed(call, w, cx)
+                }
+            }
             Event::IncomingCall(v) => {
                 if let Some(call) = &v
                     && self.incoming.as_ref() != Some(call)
                     && self.notify
                     && !active(w)
                 {
-                    self.platform.notify(self.t.incoming, &call.from.name)
+                    self.platform.notify(
+                        if self.room(&call.room).is_some_and(|r| r.kind == RoomKind::Group) {
+                            self.name(&call.room)
+                        } else {
+                            self.t.incoming
+                        },
+                        &call.from.name,
+                    )
                 }
                 self.incoming = v;
                 if self.incoming.is_some() {
@@ -426,10 +473,47 @@ impl Salve {
                 self.devices = v
             }
             Event::Finished { request, result } => {
+                if let Some(image) = self.requests.previews.get_mut().remove(&request) {
+                    image.remove_asset(cx)
+                }
+                self.complete_job(request, result.is_ok());
                 let Some(pending) = self.requests.finish(request) else { return };
+                let form = self.form.pending.contains(&request);
+                if form && result.is_err() {
+                    self.form.failed = true;
+                    self.desk.saved_until = 0
+                }
+                self.form.pending.retain(|r| *r != request);
+                if form && !self.saving() && !self.form.failed && matches!(result, Ok(Outcome::Done)) {
+                    self.close(w, cx)
+                }
+                if form
+                    && let Pending::Navigate(Some(parent)) = &pending
+                    && matches!(self.dialog, Some(Dialog::Category(_)))
+                    && result.is_ok()
+                {
+                    let id = parent.clone();
+                    self.close(w, cx);
+                    self.choose_space(id, w, cx);
+                    return;
+                }
                 match result {
                     Ok(v) => self.outcome(pending, v, w, cx),
                     Err(f) => match pending {
+                        Pending::Page(room, forward) => {
+                            if let Some(t) = self.timeline.as_mut().filter(|t| t.room == room)
+                                && self
+                                    .desk
+                                    .paging
+                                    .as_ref()
+                                    .is_some_and(|(r, newer)| r == &room && *newer == forward)
+                            {
+                                self.desk.paging = None;
+                                let tl = Arc::make_mut(t);
+                                let status = if forward { &mut tl.newer } else { &mut tl.history };
+                                *status = History::Failed(f);
+                            }
+                        }
                         Pending::Media(id) => self.media.fail(id),
                         Pending::Results(room, n) => {
                             if self.desk.query_id == n && self.chat.as_ref() == Some(&room) {
@@ -437,10 +521,25 @@ impl Salve {
                                 self.desk.result_error = Some(f.kind)
                             }
                         }
+                        Pending::LeaveCall => {
+                            if let Some(previous) = self.desk.leaving.take() {
+                                self.desk.left_room = None;
+                                self.call_changed(Some(previous), w, cx)
+                            }
+                            self.error = Some(f.kind)
+                        }
                         Pending::JoinCall(room) => {
+                            if self.desk.leaving.is_some() {
+                                return;
+                            }
+
                             if self.desk.failure.is_none()
                                 && self.desk.last_call.borrow().as_ref().is_some_and(|v| v.0 == room)
                             {
+                                if self.call.as_ref().is_some_and(|c| c.room == room) {
+                                    let previous = self.desk.previous_voice.take();
+                                    self.call_changed(previous, w, cx)
+                                }
                                 self.desk.failure = Some((room, f.kind))
                             }
                         }
@@ -454,7 +553,7 @@ impl Salve {
                         }
                         Pending::Voice(room, rec, reply) => {
                             if self.chat.as_ref() == Some(&room) {
-                                self.desk.to_live = false
+                                self.desk.to_live = false;
                             }
                             self.desk.failed_voice.push((room, rec, reply));
                             self.error = Some(f.kind)
@@ -463,6 +562,11 @@ impl Salve {
                             if self.chat.as_ref() == Some(&room) {
                                 self.desk.to_live = false;
                                 self.error = Some(f.kind)
+                            }
+                        }
+                        Pending::Members(room) => {
+                            if self.desk.member_room.as_ref() == Some(&room) {
+                                self.desk.member_error = Some(f.kind)
                             }
                         }
                         Pending::Open(room) => {
@@ -487,6 +591,10 @@ impl Salve {
     fn reset(&mut self, w: &mut Window, cx: &mut Cx) {
         self.close(w, cx);
         self.requests.pending.borrow_mut().clear();
+        self.requests.jobs.get_mut().clear();
+        for (_, image) in self.requests.previews.get_mut().drain() {
+            image.remove_asset(cx)
+        }
         self.unanswered = None;
         self.stream_ended = false;
         self.chat = None;
@@ -518,7 +626,7 @@ impl Salve {
         }
     }
 
-    fn outcome(&mut self, op: Pending, v: Outcome, w: &mut Window, cx: &mut Cx) {
+    pub(super) fn outcome(&mut self, op: Pending, v: Outcome, w: &mut Window, cx: &mut Cx) {
         match v {
             Outcome::Messages(found) => {
                 if let Pending::Results(room, n) = op
@@ -546,6 +654,16 @@ impl Salve {
             }
             Outcome::Link(url) if matches!(op, Pending::CopyLink) => self.copy_text(url.to_string(), cx),
             Outcome::Done => match op {
+                // Uma página pode ter só eventos filtrados. O tamanho da lista não revela se terminou.
+                Pending::Page(room, forward)
+                    if self.desk.paging.as_ref().is_some_and(|(r, f)| r == &room && *f == forward) =>
+                {
+                    self.desk.paging = None
+                }
+                Pending::Forward => {
+                    self.desk.forwarded = true;
+                    self.desk.copied_until = self.platform.now_ms() + 2200;
+                }
                 Pending::Recovery if matches!(self.dialog, Some(Dialog::Recover)) => self.close(w, cx),
                 Pending::Pin(id) if self.chat.as_ref() == Some(&id) && self.desk.pane == Some(Pane::Pins) => {
                     self.load_pins(id)
@@ -569,8 +687,23 @@ impl Salve {
                     || matches!(self.dialog, Some(Dialog::Key(_))) => {}
             Outcome::Room(id) => {
                 self.close(w, cx);
+                if let Pending::Navigate(parent) = &op
+                    && self.room(&id).is_none()
+                    && self.space(&id).is_none()
+                {
+                    self.page(Page::Chat, w, cx);
+                    self.desk.pane = None;
+                    self.desk.arriving = Some((id, parent.clone()));
+                    return;
+                }
                 if self.space(&id).is_some() {
-                    self.choose_space(id, w, cx)
+                    if self.space(&id).is_some_and(|c| matches!(c.membership, Membership::Invited { .. })) {
+                        self.community = Some(id);
+                        self.select_chat(None, w, cx);
+                        self.page(Page::Chat, w, cx)
+                    } else {
+                        self.choose_space(id, w, cx)
+                    }
                 } else {
                     let (parent, event) = match op {
                         Pending::Navigate(p) => (p, None),

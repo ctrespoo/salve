@@ -106,7 +106,7 @@ fn messages_written_offline_are_sent_later() {
     });
     device.signed_in();
     device.online();
-    let room = device.room(Command::CreateGroup { name: "Fila".into(), invite: Vec::new() });
+    let room = device.room(Command::CreateGroup { name: "Fila".into(), avatar: None, invite: Vec::new() });
     device.wait("grupo", |state| state.room(&room).map(|_| ()));
     device.ok(Command::OpenTimeline(room.clone()));
     device.ok(Command::SendText {

@@ -58,12 +58,16 @@ impl Salve {
         };
         let mut d = col()
             .gap_1()
-            .child(self.hint(format!("{} · {quality}", t.quality)))
-            .child(self.hint(self.encryption(if c.encrypted {
-                Encryption::Encrypted
-            } else {
-                Encryption::NotEncrypted
-            })))
+            .when(c.phase == CallPhase::Connected, |d| {
+                d.child(self.hint(format!("{} · {quality}", t.quality))).child(self.hint(
+                    self.encryption(if c.encrypted {
+                        Encryption::Encrypted
+                    } else {
+                        Encryption::NotEncrypted
+                    }),
+                ))
+            })
+            .when(c.phase != CallPhase::Connected, |d| d.child(self.hint(t.voice_silent)))
             .child(self.menu("settings", t.devices, |s, w, cx| {
                 s.close(w, cx);
                 s.page(Page::Settings(Tab::Devices), w, cx)
@@ -72,12 +76,14 @@ impl Salve {
             d = d.child(
                 self.menu(
                     "volume-2",
-                    v.person.name.to_string(),
+                    self.participant_name(v, &v.person.name),
                     show(Dialog::Volume(v.person.id.clone(), v.device.clone())),
                 )
                 .id(("person", i)),
             );
-            if let Some(share) = &v.share {
+            if let Some(share) = &v.share
+                && c.watching.as_ref() != Some(&share.track)
+            {
                 d = d.child(self.menu(
                     "monitor-play",
                     format!("{} · {}", t.watch, v.person.name),
@@ -95,43 +101,84 @@ impl Salve {
         else {
             return self.hint(self.t.missing);
         };
-        let mut d = col()
-            .gap_3()
-            .child(self.menu("user", self.t.person_profile, show(Dialog::Person(v.person.clone()))))
-            .when_else(
-                self.account().is_some_and(|a| a.user_id == *user),
-                |d| {
-                    d.child(bold(self.t.other_device, 14., self.p.accent))
-                        .when(v.volume_percent == 0, |d| d.child(self.hint(self.t.echo_hint)))
-                },
-                |d| {
-                    d.child(self.menu(
-                        "message-circle",
-                        self.t.message,
-                        submit(Command::StartDirect(user.clone())),
-                    ))
-                },
-            );
-        let control = |name: &str, value: u16, track: Option<TrackId>| {
-            let cmd = |percent| {
-                if let Some(track) = &track {
-                    Command::SetShareVolume { track: track.clone(), percent }
-                } else {
-                    Command::SetParticipantVolume { user: v.person.id.clone(), percent }
+        let control = |name: &'static str, value: u16, track: Option<TrackId>| {
+            let proposed = self.requests.jobs.borrow().iter().rev().find_map(|j| match &j.cmd {
+                Command::SetParticipantVolume { user: who, percent } if track.is_none() && user == who => {
+                    Some(*percent)
                 }
+                Command::SetShareVolume { track: id, percent } if Some(id) == track.as_ref() => {
+                    Some(*percent)
+                }
+                _ => None,
+            });
+            let value = proposed.unwrap_or(value);
+            let weak = self.weak.clone();
+            let id = user.clone();
+            let bounds = Rc::new(Cell::new((0f32, 1f32)));
+            let area = bounds.clone();
+            let change = move |x: gpui_kit::Pixels, cx: &mut App| {
+                let (left, width) = bounds.get();
+                let percent = (((f32::from(x) - left) / width).clamp(0., 1.) * 200.).round() as u16;
+                let _ = weak.update(cx, |s, cx| {
+                    cx.notify();
+                    s.send(if let Some(t) = &track {
+                        Command::SetShareVolume { track: t.clone(), percent }
+                    } else {
+                        Command::SetParticipantVolume { user: id.clone(), percent }
+                    })
+                });
             };
-            row()
-                .gap_2()
-                .child(self.hint(name.to_string()).flex_1().min_w_0().truncate())
-                .child(self.tool("minus", name.to_string(), send(cmd(value.saturating_sub(10)))))
-                .child(format!("{value}%"))
-                .child(self.tool("plus", name.to_string(), send(cmd((value + 10).min(200)))))
+            let drag = change.clone();
+            let p = self.p;
+            let ratio = f32::from(value.min(200)) / 200.;
+            col()
+                .gap_1()
+                .child(row().child(bold(name, 14., p.fg).flex_1()).child(label(
+                    format!("{value}%"),
+                    14.,
+                    p.accent,
+                )))
+                .child(
+                    row()
+                        .id(format!("volume-{name}"))
+                        .when(proposed.is_some(), |d| d.opacity(0.68))
+                        .w_full()
+                        .h(px(26.))
+                        .cursor_pointer()
+                        .relative()
+                        .child(
+                            div().h(px(6.)).w_full().rounded_full().bg(rgb(p.line)).child(
+                                div().h_full().w(gpui_kit::relative(ratio)).rounded_full().bg(rgb(SUN)),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .size(px(14.))
+                                .absolute()
+                                .left(gpui_kit::relative(ratio))
+                                .ml(px(-7.))
+                                .top(px(6.))
+                                .rounded_full()
+                                .bg(rgb(p.fg)),
+                        )
+                        .child(
+                            canvas(
+                                move |b, _, _| area.set((b.left().into(), b.size.width.into())),
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .inset_0()
+                            .size_full(),
+                        )
+                        .on_mouse_down(gpui_kit::MouseButton::Left, move |e, _, cx| change(e.position.x, cx))
+                        .on_mouse_move(move |e, _, cx| {
+                            if e.pressed_button == Some(gpui_kit::MouseButton::Left) {
+                                drag(e.position.x, cx)
+                            }
+                        }),
+                )
         };
-        d = d.child(control(
-            if self.account().is_some_and(|a| a.user_id == *user) { self.t.mic } else { &v.person.name },
-            v.volume_percent,
-            None,
-        ));
+        let mut d = col().px_2().gap_2().child(control(self.t.volume, v.volume_percent, None));
         if self
             .call
             .as_ref()
@@ -144,7 +191,23 @@ impl Salve {
         {
             d = d.child(control(self.t.game, share.volume_percent, Some(share.track.clone())))
         }
-        d
+        let actions = col()
+            .gap_3()
+            .child(self.menu("user", self.t.person_profile, show(Dialog::Person(v.person.clone()))))
+            .when_else(
+                self.account().is_some_and(|a| a.user_id == *user),
+                |d| {
+                    d.child(bold(self.t.other_device, 14., self.p.accent))
+                        .when(v.volume_percent == 0, |d| d.child(self.hint(self.t.echo_hint)))
+                },
+                |d| {
+                    d.child(self.menu("message-circle", self.t.message, {
+                        let id = user.clone();
+                        move |s, w, cx| s.submit_form(Command::StartDirect(id.clone()), w, cx)
+                    }))
+                },
+            );
+        d.child(self.rule()).child(actions)
     }
     pub(super) fn choose_source(&mut self, id: Option<ShareSourceId>) {
         self.source = None;

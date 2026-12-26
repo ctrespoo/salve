@@ -69,10 +69,22 @@ pub(super) fn listen(w: &Window, cx: &mut Cx) {
             event.dyn_ref::<web_sys::DragEvent>().and_then(|e| e.data_transfer())
         };
         if !paste {
-            event.prevent_default()
-        }
-        if event.type_() == "dragover" {
-            return;
+            event.prevent_default();
+            let hovering = matches!(event.type_().as_str(), "dragover" | "dragenter");
+            app.update(|cx| {
+                let _ = view.update(cx, |s, cx| {
+                    if s.chat_visible() {
+                        let old = s.desk.drag_until;
+                        s.desk.drag_until = if hovering { s.platform.now_ms() + 450 } else { 0 };
+                        if (old == 0) == hovering {
+                            cx.notify()
+                        }
+                    }
+                });
+            });
+            if hovering || event.type_() == "dragleave" {
+                return;
+            }
         }
         if paste
             && let Some(text) = data.as_ref().and_then(|d| d.get_data("text/plain").ok())
@@ -145,7 +157,7 @@ pub(super) fn listen(w: &Window, cx: &mut Cx) {
             })
         });
     });
-    let events = ["paste", "dragover", "drop"];
+    let events = ["paste", "dragenter", "dragleave", "dragover", "drop"];
     for name in events {
         let _ = doc.add_event_listener_with_callback_and_bool(name, callback.as_ref().unchecked_ref(), true);
     }

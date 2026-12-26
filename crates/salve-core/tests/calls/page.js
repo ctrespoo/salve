@@ -11,7 +11,7 @@ window.start = (server) => {
 
 // Pixel central e quadros de um vídeo colocado pelo motor, lidos do próprio elemento.
 window.sample = async (track, milliseconds = 1000) => {
-  window.harness.place(track, 0);
+  window.harness.place(track, 0, new Float32Array());
   await new Promise((resolve) => setTimeout(resolve, 500));
   const video = document.querySelector(`video[data-salve="${track}"]`);
   if (!video || !video.videoWidth) return null;

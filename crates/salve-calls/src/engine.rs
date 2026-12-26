@@ -33,6 +33,11 @@ pub enum TrackSource {
     ScreenAudio,
 }
 
+/// Tópico do aviso entre aparelhos do Salve: um byte, 1 para quem deixou de ouvir. Um segundo byte pede
+/// a resposta de quem também deixou.
+#[cfg(windows)]
+pub(crate) const STATE_TOPIC: &str = "salve.state";
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineEvent {
     Connected(ConnectionId),
@@ -42,6 +47,8 @@ pub enum EngineEvent {
     Disconnected {
         connection: ConnectionId,
         failure: Option<Failure>,
+        /// O SFU derrubou esta conexão porque outra entrou com a mesma identidade.
+        duplicate: bool,
     },
     ParticipantJoined {
         connection: ConnectionId,
@@ -81,6 +88,11 @@ pub enum EngineEvent {
     MissingKey(ParticipantId),
     /// A chave que faltava chegou.
     KeyRecovered(ParticipantId),
+    /// Outro aparelho do Salve deixou de ouvir, ou voltou. Vai só pelo SFU.
+    Deafened {
+        participant: ParticipantId,
+        deafened: bool,
+    },
     /// Estado real do próprio microfone.
     Microphone(bool),
     /// A própria câmera: a faixa serve para mostrar a prévia.
@@ -110,7 +122,7 @@ pub trait CallEngine {
 
     fn set_microphone(&self, on: bool);
     fn set_camera(&self, on: bool);
-    /// Silencia tudo que se ouve dos outros. Não mexe no microfone.
+    /// Silencia tudo que se ouve dos outros e avisa os demais pelo SFU. Não mexe no microfone.
     fn set_deafened(&self, deafened: bool);
 
     /// Responde com [`EngineEvent::SharePicker`] (mais de uma vez: a lista e depois miniaturas).

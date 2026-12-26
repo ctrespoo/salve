@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/desktop", "apps/web", "services/site", "xtask"]
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -68,6 +69,10 @@ large_enum_variant = "warn"
 needless_collect = "warn"
 redundant_clone = "warn"
 undocumented_unsafe_blocks = "deny"
+
+# Cópia de gpui_platform_web 0.3.0 com o texto da Web completo; veja vendor/README.md.
+[patch.crates-io]
+gpui_platform_web = { path = "vendor/gpui_platform_web" }
 
 [profile.dev]
 debug = "line-tables-only"

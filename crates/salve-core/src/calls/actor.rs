@@ -43,6 +43,8 @@ use std::{
 const TICK: Duration = Duration::from_secs(1);
 /// Limite de SFUs de uma chamada: a lista vem de outros participantes.
 const MAX_LINKS: usize = 8;
+/// Quedas por identidade repetida antes de desistir: outra sessão insiste com este mesmo aparelho.
+const MAX_DUPLICATES: u32 = 3;
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEY_RETRY_MS: i64 = 3_000;
 const MAX_VOLUME: u16 = 200;
@@ -509,6 +511,10 @@ impl Actor {
             missing: HashMap::new(),
             focus: None,
             links: Default::default(),
+            sfus: HashMap::new(),
+            duplicates: 0,
+            present: HashSet::new(),
+            deaf_peers: HashSet::new(),
             connected_at_ms: None,
             members: Vec::new(),
             people: HashMap::from([(user, me)]),
@@ -593,6 +599,7 @@ impl Actor {
                 call.focus = Some(service.clone());
                 call.restart_at = now_ms() + membership::RESTART_EVERY_MS;
                 call.links.insert(service.clone(), (Link::Connecting, Retry::default()));
+                call.sfus.insert(service.clone(), transport::sfu_key(&token.url));
                 if let Some(reply) = call.join_reply.take() {
                     let _ = reply.send(Ok(Outcome::Done));
                 }
@@ -609,13 +616,37 @@ impl Actor {
             Done::Token { service, result, .. } => {
                 let publish = call.focus.as_ref() == Some(&service);
                 let encrypted = call.encrypted;
-                let Some((link, retry)) = call.links.get_mut(&service) else { return };
+                if !call.links.contains_key(&service) {
+                    return;
+                }
                 match result {
                     Ok(token) => {
-                        *link = Link::Connecting;
+                        let sfu = transport::sfu_key(&token.url);
+                        let same: Vec<String> = call
+                            .sfus
+                            .iter()
+                            .filter(|(other, known)| **other != service && **known == sfu)
+                            .map(|(other, _)| other.clone())
+                            .filter(|other| {
+                                call.links.get(other).is_some_and(|(link, _)| *link != Link::Alias)
+                            })
+                            .collect();
+                        call.sfus.insert(service.clone(), sfu);
+                        // Onde se publica fica; o outro endereço é que fecha.
+                        if !publish && !same.is_empty() {
+                            alias(call, &self.engine, &service);
+                            return;
+                        }
+                        for other in &same {
+                            alias(call, &self.engine, other);
+                        }
+                        if let Some((link, _)) = call.links.get_mut(&service) {
+                            *link = Link::Connecting;
+                        }
                         connect(&self.engine, service, token, publish, encrypted);
                     }
                     Err(failure) => {
+                        let Some((link, retry)) = call.links.get_mut(&service) else { return };
                         log::warn!("sem token para {service}: {failure}");
                         *link = Link::Waiting { at: now_ms() + retry.next_delay_ms() };
                         if publish {
@@ -810,8 +841,16 @@ impl Actor {
         }
         let gone: Vec<String> =
             call.links.keys().filter(|service| !wanted.contains(service)).cloned().collect();
+        // Sem o endereço que ficava, um apelido dele pode ser o que resta: confere de novo.
+        if !gone.is_empty() {
+            for (link, _) in call.links.values_mut().filter(|(link, _)| *link == Link::Alias) {
+                *link = Link::Waiting { at: 0 };
+            }
+        }
         for service in gone {
             call.links.remove(&service);
+            call.sfus.remove(&service);
+            forget_present(call, |connection, _| connection == service);
             call.tracks.retain(|_, track| track.connection != service);
             self.engine.disconnect(&ConnectionId(service.into()));
         }
@@ -940,6 +979,8 @@ impl Actor {
         match event {
             EngineEvent::Connected(connection) => {
                 let service = &*connection.0;
+                // Quem está lá chega em seguida.
+                call.present.retain(|(connection, _)| connection != service);
                 if let Some((link, retry)) = call.links.get_mut(service) {
                     *link = Link::Connected;
                     *retry = Retry::default();
@@ -969,17 +1010,37 @@ impl Actor {
                     *link = Link::Connected;
                 }
             }
-            EngineEvent::Disconnected { connection, failure } => {
+            EngineEvent::Disconnected { connection, failure, duplicate } => {
                 call.tracks.retain(|_, track| track.connection != *connection.0);
                 if call.watching.as_ref().is_some_and(|track| !call.tracks.contains_key(track)) {
                     call.watching = None;
                 }
                 // Sem falha foi pedido daqui.
                 let Some(failure) = failure else { return };
+                // Quem estava lá avisa de novo quando este aparelho voltar.
+                forget_present(call, |other, _| other == &*connection.0);
+                let publishing = call.focus.as_deref() == Some(&*connection.0);
                 if let Some((link, retry)) = call.links.get_mut(&*connection.0) {
                     *link = Link::Waiting { at: now_ms() + retry.next_delay_ms() };
                 }
-                if call.focus.as_deref() == Some(&*connection.0) {
+                // Endereços diferentes podem levar ao mesmo SFU sem que o token mostre. Quem não
+                // publica fecha; quem publica volta, o outro é derrubado e então fecha.
+                if duplicate && !publishing {
+                    alias(call, &self.engine, &connection.0);
+                } else if duplicate {
+                    call.duplicates += 1;
+                    let alone = !call.links.iter().any(|(service, (link, _))| {
+                        **service != *connection.0
+                            && matches!(link, Link::Connecting | Link::Connected | Link::Reconnecting)
+                    });
+                    if alone || call.duplicates >= MAX_DUPLICATES {
+                        return self.fail(Failure::new(
+                            FailureKind::ConnectionLost,
+                            "este aparelho entrou na chamada em outra janela",
+                        ));
+                    }
+                }
+                if publishing {
                     // O motor parou as capturas. Câmera e tela só voltam se a pessoa pedir.
                     log::warn!("a conexão da chamada caiu: {failure}");
                     call.camera_wanted = false;
@@ -1049,6 +1110,13 @@ impl Actor {
                     missing.since = None;
                 }
             }
+            EngineEvent::Deafened { participant, deafened } => {
+                if deafened {
+                    call.deaf_peers.insert(participant.0.to_string());
+                } else {
+                    call.deaf_peers.remove(&*participant.0);
+                }
+            }
             EngineEvent::Microphone(on) => call.microphone = on,
             EngineEvent::Camera(track) => call.camera = track,
             EngineEvent::Share(share) => call.share = share,
@@ -1064,10 +1132,16 @@ impl Actor {
                 }
                 call.problem = Some(failure);
             }
-            EngineEvent::ParticipantJoined { .. }
-            | EngineEvent::ParticipantLeft { .. }
-            | EngineEvent::SharePicker(_)
-            | EngineEvent::Devices(_) => {}
+            EngineEvent::ParticipantJoined { connection, participant } => {
+                // Aviso atrasado de uma conexão que já não faz parte da chamada.
+                if call.links.contains_key(&*connection.0) {
+                    call.present.insert((connection.0.to_string(), participant.0.to_string()));
+                }
+            }
+            EngineEvent::ParticipantLeft { connection, participant } => {
+                forget_present(call, |other, who| other == &*connection.0 && who == &*participant.0);
+            }
+            EngineEvent::SharePicker(_) | EngineEvent::Devices(_) => {}
         }
     }
 
@@ -1242,6 +1316,30 @@ impl Actor {
         self.hang_up();
         self.emit(Event::CallNotAnswered { room, reason });
     }
+}
+
+/// Tira da presença parte de quem estava nas salas e esquece o fone de quem não ficou em nenhuma.
+fn forget_present(call: &mut Active, gone: impl Fn(&str, &str) -> bool) {
+    let left: Vec<_> = call.present.extract_if(|(connection, who)| gone(connection, who)).collect();
+    for (_, who) in left {
+        if !call.present.iter().any(|(_, other)| *other == who) {
+            call.deaf_peers.remove(&who);
+        }
+    }
+}
+
+/// Fecha a conexão com um endereço que leva a um SFU já em uso.
+fn alias(call: &mut Active, engine: &CallEngineHandle, service: &str) {
+    if let Some((link, _)) = call.links.get_mut(service) {
+        log::info!("{service} é outro endereço de um SFU já em uso");
+        *link = Link::Alias;
+    }
+    call.tracks.retain(|_, track| track.connection != service);
+    call.present.retain(|(connection, _)| connection != service);
+    if call.watching.as_ref().is_some_and(|track| !call.tracks.contains_key(track)) {
+        call.watching = None;
+    }
+    engine.disconnect(&ConnectionId(service.into()));
 }
 
 /// Ligar o microfone volta a ouvir; desligá-lo vale mesmo depois de voltar a ouvir.

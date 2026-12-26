@@ -19,6 +19,10 @@ pub(super) struct Desk {
     pub width: f32,
     pub resizing: bool,
     pub maximized: bool,
+    pub text_menu: Option<Option<Field>>,
+    pub tip: Option<(SharedString, f32, f32, i64)>,
+    pub selector: [Rc<Cell<Option<Bounds<gpui_kit::Pixels>>>>; 2],
+    pub text_anchor: (f32, f32),
     pub anchor: (f32, f32),
     pub ignored: Arc<[Person]>,
     pub profile: Option<Profile>,
@@ -39,7 +43,8 @@ pub(super) struct Desk {
     pub preview_seq: u64,
     pub recording: Option<RoomId>,
     pub speed: usize,
-    pub levels: std::collections::VecDeque<f32>,
+    pub preparing: Option<RoomId>,
+    pub levels: Vec<f32>,
     pub tone: usize,
     pub recent: Vec<String>,
     pub group: usize,
@@ -51,12 +56,25 @@ pub(super) struct Desk {
     pub banned: bool,
     pub zoom: f32,
     pub copied_until: i64,
+    pub saved_until: i64,
+    pub forwarded: bool,
+    pub stream_end_until: i64,
+    pub paging: Option<(RoomId, bool)>,
+    pub center_event: Option<EventId>,
+    pub drag_until: i64,
     pub tone_open: bool,
     pub emoji_hover: Option<(&'static str, &'static str)>,
     pub destination: usize,
+    pub previous_voice: Option<Arc<Call>>,
+    pub arriving: Option<(RoomId, Option<RoomId>)>,
+    pub member_error: Option<FailureKind>,
+    pub leaving: Option<Arc<Call>>,
+    pub left_room: Option<RoomId>,
+    pub ready_until: i64,
+    pub voice_pending: bool,
     pub last_call: RefCell<Option<(RoomId, bool, bool, bool)>>,
     pub leave_at: Option<i64>,
-    pub last_drop: Option<i64>,
+    pub disconnected: bool,
     pub expanded: HashSet<MessageId>,
     pub last_channel: HashMap<RoomId, RoomId>,
     pub quiet_modes: HashMap<RoomId, NotifyMode>,
@@ -163,21 +181,42 @@ impl Salve {
             .on_mouse_down(MouseButton::Right, context_menu(self.weak.clone(), dialog))
     }
     pub(super) fn popup(&self, name: SharedString, body: Div, width: f32, height: f32) -> Div {
+        self.popup_at(name, body, width, height, false)
+    }
+    pub(super) fn popup_at(
+        &self,
+        name: SharedString,
+        body: Div,
+        width: f32,
+        height: f32,
+        editing: bool,
+    ) -> Div {
         let p = self.p;
         let width = width.min(self.width - 16.);
         let height = height.min(self.height - 56.);
-        let (mut x, mut y) = self.desk.anchor;
-        if matches!(self.dialog, Some(Dialog::Emoji)) {
+        let (mut x, mut y) = if editing { self.desk.text_anchor } else { self.desk.anchor };
+        let emoji = !editing && matches!(self.dialog, Some(Dialog::Emoji));
+        if emoji {
             x = self.width - width - 16.;
             y = self.height - if self.platform.kind() == PlatformKind::Windows { 133. } else { 99. };
         }
 
+        if matches!(self.dialog, Some(Dialog::Provider | Dialog::Language))
+            && self.account().is_none()
+            && !editing
+            && let Some(b) =
+                self.desk.selector[usize::from(matches!(self.dialog, Some(Dialog::Provider)))].get()
+        {
+            x = b.origin.x.into();
+            y = f32::from(if matches!(self.dialog, Some(Dialog::Language)) { b.top() } else { b.bottom() })
+                - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
+        }
         let left = x.min(self.width - width - 8.).max(8.);
         let available = self.height - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
-        let above =
-            matches!(self.dialog, Some(Dialog::Emoji)) || y > available * 0.5 && y + height > available - 10.;
+        let above = emoji || y > available * 0.5 && y + height > available - 10.;
         let height = height.min(if above { y - 11. } else { available - y - 11. }).max(144.);
-        let fixed = matches!(self.dialog, Some(Dialog::Forward(_) | Dialog::Person(_) | Dialog::React(_)));
+        let fixed = !editing
+            && matches!(self.dialog, Some(Dialog::Forward(_) | Dialog::Person(_) | Dialog::React(_)));
         let height = if fixed {
             (available - 16.).min(if matches!(self.dialog, Some(Dialog::Person(_))) { 570. } else { 544. })
         } else {
@@ -189,11 +228,14 @@ impl Salve {
         let cancel = move |_: &MouseDownEvent, w: &mut Window, cx: &mut App| {
             cx.stop_propagation();
             let _ = weak.update(cx, |s, cx| {
-                s.dismiss(w, cx);
+                if s.desk.text_menu.take().is_none() {
+                    s.dismiss(w, cx);
+                }
                 cx.notify()
             });
         };
         div()
+            .on_children_prepainted(self.video.cover())
             .absolute()
             .inset_0()
             .size_full()
@@ -208,13 +250,14 @@ impl Salve {
             )
             .child(
                 col()
-                    .id("popup")
+                    .id(if editing { "edit-popup" } else { "popup" })
                     .track_focus(&self.layer)
                     .tab_group()
                     .absolute()
                     .occlude()
                     .left(px(left))
-                    .when(above, |d| d.bottom(px(available - y + 3.)))
+                    .when(above && !fixed, |d| d.bottom(px(available - y + 3.)))
+                    .when(above && fixed, |d| d.top(px(y - height - 3.)))
                     .when(!above, |d| d.top(px(y + 3.)))
                     .w(px(width))
                     .max_h(px(height))
@@ -227,7 +270,12 @@ impl Salve {
                     .when(!name.is_empty(), |d| {
                         d.child(self.title(name, 16.).truncate().mx_3().my_2().flex_none())
                     })
-                    .child(col().id("popup-content").overflow_y_scroll().child(body.flex_none()))
+                    .child(
+                        col()
+                            .id(if editing { "edit-content" } else { "popup-content" })
+                            .overflow_y_scroll()
+                            .child(body.flex_none()),
+                    )
                     .when_some(self.error, |d, e| d.child(self.error_bar(e))),
             )
     }

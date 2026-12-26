@@ -38,6 +38,8 @@ fn call_json(call: &Call) -> Value {
                 "me": p.me,
                 "mic": p.microphone,
                 "speaking": p.speaking,
+                "deafened": p.deafened,
+                "connected": p.connected,
                 "camera": p.camera.as_ref().map(TrackId::as_str),
                 "undecryptable": p.undecryptable,
                 "volume": p.volume_percent,
@@ -97,6 +99,7 @@ impl Client {
             },
             ["group", name, invited @ ..] => Command::CreateGroup {
                 name: (*name).into(),
+                avatar: None,
                 invite: invited.iter().map(|user| UserId::new(*user)).collect(),
             },
             ["community", name] => {
