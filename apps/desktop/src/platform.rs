@@ -4,7 +4,6 @@ use crate::{
     audio::Audio, files, media::VideoCache, notify::Notifier, recorder::MicRecorder, settings::Settings,
     system,
 };
-use chrono::{Offset as _, TimeZone as _};
 use futures_channel::mpsc::UnboundedSender;
 use salve_api::{
     Failure, FileFilter, LocalFuture, Platform, PlatformKind, Player, PlayerStatus, Recorder, Sound, Updater,
@@ -122,10 +121,8 @@ impl Platform for Desktop {
     }
 
     fn utc_offset_minutes(&self, timestamp_ms: i64) -> i32 {
-        chrono::Local
-            .timestamp_millis_opt(timestamp_ms)
-            .earliest()
-            .map_or(0, |time| time.offset().fix().local_minus_utc() / 60)
+        jiff::Timestamp::from_millisecond(timestamp_ms)
+            .map_or(0, |time| jiff::tz::TimeZone::system().to_offset(time).seconds() / 60)
     }
 
     fn now_ms(&self) -> i64 {

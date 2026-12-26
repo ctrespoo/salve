@@ -20,7 +20,7 @@ salve-core.workspace = true
 salve-ui.workspace = true
 salve-update.workspace = true
 
-chrono.workspace = true
+jiff.workspace = true
 futures-channel.workspace = true
 futures-util.workspace = true
 gpui-kit.workspace = true
