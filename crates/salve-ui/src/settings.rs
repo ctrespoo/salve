@@ -23,7 +23,15 @@ impl Salve {
     pub(super) fn apply_theme(&mut self, cx: &mut Cx) {
         self.p = Palette::new(self.light());
         Theme::change(if self.light() { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
-        Theme::update(cx, |theme| theme.font_family = "Salve Text".into())
+        let p = self.p;
+        Theme::update(cx, |theme| {
+            theme.font_family = "Salve Text".into();
+            theme.table_head = rgb(p.soft).into();
+            theme.table_head_foreground = rgb(p.fg).into();
+            theme.table_hover = rgb(p.hover).into();
+            theme.background = rgb(p.bg).into();
+            theme.border = rgb(p.line).into();
+        })
     }
     pub(super) fn set_theme(&mut self, key: &str, cx: &mut Cx) {
         self.platform.write_setting("theme", key);

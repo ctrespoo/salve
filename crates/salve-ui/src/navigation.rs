@@ -17,6 +17,9 @@ impl Salve {
     }
     pub(super) fn page(&mut self, page: Page, w: &mut Window, cx: &mut Cx) {
         self.desk.arriving = None;
+        if let Some(partial) = &mut self.desk.partial {
+            partial.before = None;
+        }
         if !self.saving() {
             self.requests.clear_dialog();
         }
@@ -530,6 +533,7 @@ impl Salve {
         let pending = self.requests.pending.borrow();
         let posting = pending
             .iter()
+            .filter(|(id, _)| !self.requests.echoed.contains(id))
             .filter(|(_, op)| match op {
                 Pending::Post(target, _) | Pending::Voice(target, ..) => target == &room.id,
                 _ => false,
@@ -555,6 +559,19 @@ impl Salve {
             preview_row = preview_row.opacity(0.64).child(icon("clock", 14., p.accent))
         }
         drop(pending);
+        if txt.contains(['\n', '\r']) {
+            let mut one_line = String::with_capacity(txt.len());
+            for part in txt.lines().map(|line| line.trim().trim_start_matches(['#', '>']).trim_start()) {
+                if part.is_empty() || part.starts_with("```") || part.starts_with("~~~") {
+                    continue;
+                }
+                if !one_line.is_empty() {
+                    one_line.push_str(" · ")
+                }
+                one_line.push_str(part);
+            }
+            txt = one_line;
+        }
         if room.favourite {
             preview_row = preview_row.child(icon("heart", 14., p.accent))
         }
@@ -598,13 +615,18 @@ impl Salve {
                     row()
                         .gap_2()
                         .child(self.title(self.name(&room.id).to_string(), 16.).flex_1().truncate())
-                        .when_some(preview, |d, v| {
-                            d.child(label(
-                                self.when(v.timestamp_ms),
-                                12.,
-                                if room.unread > 0 || room.marked_unread { p.accent } else { p.sub },
-                            ))
-                        }),
+                        .when_some(
+                            preview
+                                .map(|v| v.timestamp_ms)
+                                .or_else(|| (room.active_ms > 0).then_some(room.active_ms)),
+                            |d, at| {
+                                d.child(label(
+                                    self.when(at),
+                                    12.,
+                                    if room.unread > 0 || room.marked_unread { p.accent } else { p.sub },
+                                ))
+                            },
+                        ),
                 )
                 .child(
                     preview_row

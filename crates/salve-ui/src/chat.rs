@@ -140,7 +140,9 @@ impl Salve {
     pub(super) fn preview_text(&self, v: &PreviewContent) -> String {
         let t = self.t;
         match v {
-            PreviewContent::Text(s) | PreviewContent::File(s) => s.to_string(),
+            PreviewContent::Text(s) | PreviewContent::File(s) => {
+                picker::display_faces(s, self.lang).into_owned()
+            }
             PreviewContent::Image => t.photo.into(),
             PreviewContent::Video => t.video.into(),
             PreviewContent::Voice { duration_ms } => format!("{} · {}", t.voice, duration(*duration_ms)),
@@ -152,9 +154,9 @@ impl Salve {
     }
     pub(super) fn summary(&self, m: &Message) -> String {
         match &m.body {
-            Body::Text(s) => s.to_string(),
+            Body::Text(s) => picker::display_faces(s, self.lang).into_owned(),
             Body::Image(v) | Body::Voice { media: v, .. } | Body::Video(v) | Body::File(v) => {
-                v.caption.as_ref().unwrap_or(&v.file_name).to_string()
+                picker::display_faces(v.caption.as_ref().unwrap_or(&v.file_name), self.lang).into_owned()
             }
             Body::Deleted => self.t.deleted.into(),
             Body::Undecryptable => self.t.decrypt.into(),
@@ -486,13 +488,20 @@ impl Salve {
         }
         let Some(r) = self.current() else {
             if let Some(space) = self.community.as_ref().and_then(|id| self.space(id)) {
+                let has_channels = space.categories.iter().any(|c| !c.channels.is_empty());
                 return center()
                     .flex_col()
                     .size_full()
                     .gap_3()
                     .child(self.community_avatar(space, 72.))
                     .child(self.title(self.name(&space.id).to_owned(), 22.))
-                    .child(self.hint(self.t.choose_channel));
+                    .when(!has_channels, |d| {
+                        let id = space.id.clone();
+                        d.child(self.hint(self.t.no_channels)).when(space.permissions.manage_channels, |d| {
+                            d.child(self.primary("plus", self.t.new_channel, show(Dialog::Channel(id))))
+                        })
+                    })
+                    .when(has_channels, |d| d.child(self.hint(self.t.choose_channel)));
             }
             return self.empty();
         };
@@ -783,6 +792,7 @@ impl Salve {
         let pending = self.requests.pending.borrow();
         let mut rows: Vec<_> = pending
             .iter()
+            .filter(|(id, _)| !self.requests.echoed.contains(id))
             .filter(|(_, op)| matches!(op,Pending::Post(r,_)|Pending::Voice(r,..) if r==room))
             .collect();
         if rows.is_empty() && self.desk.preparing.as_ref() != Some(room) {

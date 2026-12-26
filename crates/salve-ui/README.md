@@ -111,6 +111,10 @@ Passe os nomes ao exemplo depois de `--`. Combine com `claro` ou `en`.
 - `recibos fixadas marcada` mostra a leitura registrada mais adiante, as fixadas consultadas sob demanda e o Café das seis marcado como não lido sem contador.
 - `saida` inicia com o headset selecionado. O terminal registra a saída recebida pela plataforma.
 - `chamada outro reconectar` simula um segundo aparelho da mesma conta e uma interrupção temporária da conexão.
+- `assistir web cobertura` usa o modo de sobreposição da Web e imprime as áreas reservadas pela interface. Não há vídeo nesse modo de diagnóstico.
+- `formato` mostra títulos, citação, listas, tabela, bloco de código, prévia multilinha e emojis sem glifo.
+- `eco lento` separa a chegada da mensagem e a confirmação do pedido em 1,9 s. Também atrasa a confirmação de saída depois do desligamento da chamada.
+- `parcial` simula uma comunidade criada sem o primeiro canal padrão. `outra-janela` simula a chamada assumida em outra janela.
 - `queda` faz a primeira tentativa emitir tanto a falha da chamada quanto o erro do pedido.
 
 ## Verificação

@@ -34,6 +34,44 @@ pub(super) fn folded(c: char) -> impl Iterator<Item = char> {
 pub(super) fn fold(q: &str) -> String {
     q.chars().flat_map(folded).collect()
 }
+// Também na Web sobre Windows, onde não há consulta confiável à fonte de fallback.
+pub(super) fn missing_face(s: &str) -> bool {
+    s.contains(['🫩', '🫫'])
+}
+pub(super) fn display_faces(text: &str, lang: Language) -> std::borrow::Cow<'_, str> {
+    if !missing_face(text) {
+        return text.into();
+    }
+    let mut shown = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(ch, '🫩' | '🫫')
+            && let Some(e) = catalog().iter().find(|e| e.glyph.starts_with(ch))
+        {
+            shown.push('(');
+            shown.push_str(e.label(lang));
+            shown.push(')');
+        } else {
+            shown.push(ch)
+        }
+    }
+    shown.into()
+}
+fn emoji_hover(
+    weak: WeakEntity<Salve>,
+    value: &'static str,
+    title: &'static str,
+) -> impl Fn(&bool, &mut Window, &mut App) {
+    move |over, _, cx| {
+        let _ = weak.update(cx, |s, cx| {
+            if *over {
+                s.desk.emoji_hover = Some((value, title));
+            } else if s.desk.emoji_hover == Some((value, title)) {
+                s.desk.emoji_hover = None;
+            }
+            cx.notify()
+        });
+    }
+}
 fn catalog() -> &'static [Emoji] {
     static ALL: OnceLock<Vec<Emoji>> = OnceLock::new();
     ALL.get_or_init(|| {
@@ -150,6 +188,9 @@ impl Salve {
         }
     }
     fn supported(&self, key: &str, cx: &App) -> bool {
+        if missing_face(key) {
+            return false;
+        }
         if self.platform.kind() != PlatformKind::Windows {
             return true;
         }
@@ -159,8 +200,7 @@ impl Salve {
         key.chars().filter(|c| *c as u32 >= 0x1f000).all(|ch| {
             !matches!(
                 ch,
-                '🫫' | '🫪'
-                    | '🫯'
+                '🫪' | '🫯'
                     | '🫹'
                     | '🫺'
                     | '🫈'
@@ -174,7 +214,6 @@ impl Salve {
                     | '🪎'
                     | '🪌'
                     | '🪍'
-                    | '🫩'
                     | '🫟'
                     | '🫜'
                     | '🫆'
@@ -237,6 +276,7 @@ impl Salve {
             if active {
                 name = title
             }
+            let weak = self.weak.clone();
             tabs = tabs.child(
                 self.hit(format!("tab-{i}"), title, move |s, w, cx| {
                     s.desk.group = i;
@@ -248,7 +288,7 @@ impl Salve {
                 .text_size(px(19.))
                 .child(key)
                 .when(active, |d| d.bg(rgb(p.tint)))
-                .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(title).build(w, cx)),
+                .on_hover(emoji_hover(weak, key, title)),
             )
         }
         let entries = self.emoji_results(&q, cx);
@@ -266,16 +306,7 @@ impl Salve {
                 .justify_center()
                 .text_size(px(24.))
                 .child(value)
-                .on_hover(move |over, _, cx| {
-                    let _ = weak.update(cx, |s, cx| {
-                        if *over {
-                            s.desk.emoji_hover = Some((value, title));
-                        } else if s.desk.emoji_hover == Some((value, title)) {
-                            s.desk.emoji_hover = None;
-                        }
-                        cx.notify()
-                    });
-                })
+                .on_hover(emoji_hover(weak, value, title))
             })))
         }
         if entries.is_empty() {
@@ -464,6 +495,12 @@ impl Salve {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_faces_have_readable_names() {
+        assert_eq!(display_faces("🫩 🫫", Language::Portuguese), "(rosto com olheiras) (rosto rachando)");
+        assert_eq!(display_faces("🫫 😄", Language::English), "(cracking face) 😄");
+        assert!(!missing_face("🤗"));
+    }
     #[test]
     fn search_both_languages() {
         assert!(catalog().len() > 1800);

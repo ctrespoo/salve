@@ -1,6 +1,7 @@
 use super::*;
 impl Salve {
     pub(super) fn find_people(&mut self, cx: &App) {
+        self.form.search_after = None;
         let query = self.text(Field::Query, cx);
         if !query.is_empty() {
             self.send(Command::FindPeople { query })
@@ -24,26 +25,31 @@ impl Salve {
                 .child(self.field(Field::Name, "users", t.group_name))
                 .when(self.form.required, |d| d.child(label(t.required, 14., p.bad)))
         }
-        let busy = self.slow(|cmd| matches!(cmd, Command::FindPeople { .. }));
-        d = d.child(self.field(Field::Query, "search", t.find_people)).child(self.btn(
-            if busy { "clock" } else { "search" },
-            if busy { t.searching_now } else { t.search },
-            |s, _, cx| s.find_people(cx),
+        let busy =
+            self.form.search_after.is_none() && self.slow(|cmd| matches!(cmd, Command::FindPeople { .. }));
+        d = d.child(self.field(
+            Field::Query,
+            "search",
+            if !direct && room.is_none() { t.invite_people } else { t.people_label },
         ));
+        if busy {
+            d = d.child(row().gap_2().child(icon("clock", 16., p.sub)).child(self.hint(t.searching_now)))
+        }
         if !busy && self.form.searched && self.form.people.is_empty() {
             d = d.child(self.hint(t.none));
         }
         for person in self.form.people.iter() {
-            let target = person.clone();
-            if self.form.selected.contains(person) {
+            if self.form.selected.iter().any(|p| p.id == person.id) {
                 continue;
             }
+            let target = person.clone();
             d = d.child(
                 self.hit(format!("user{}", person.id), person.name.to_string(), move |s, w, cx| {
                     if direct {
                         s.submit_form(Command::StartDirect(target.id.clone()), w, cx)
                     } else {
                         s.form.selected.push(target.clone());
+                        s.set(Field::Query, "", w, cx);
                         s.fields[&Field::Query].update(cx, |i, cx| i.focus(w, cx))
                     }
                 })

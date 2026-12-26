@@ -115,6 +115,11 @@ catalog! {
     changed_avatar: "{} mudou a imagem da sala", "{} changed the room picture";
     changed_settings: "{} alterou os ajustes", "{} changed the settings";
     changed_pins: "{} atualizou as mensagens fixadas", "{} updated the pinned messages";
+    created_named: "{} criou a sala “{name}”", "{} created the room “{name}”";
+    changed_picture: "{} mudou a foto de perfil", "{} changed their profile picture";
+    partial_space: "A comunidade “{}” foi criada, mas faltou o canal “{channel}”. Confira os canais e crie os que faltam pelo menu da comunidade.", "“{}” was created, but the channel “{channel}” wasn’t. Check the channel list and add missing channels from the community menu.";
+    call_moved: "Chamada em outra janela", "Call in another window";
+    moved_detail: "Este aparelho entrou na chamada em outra janela. Continue por lá.", "This device joined the call in another window. Continue there.";
     activity_count: "{} atualizações", "{} updates";
     resume: "Continuar gravando", "Resume recording";
     recording: "Gravação de áudio", "Voice recording";
@@ -216,6 +221,7 @@ catalog! {
     missed: "Chamada perdida", "Missed call";
     invite_dm: "Aceite para começar a conversar em particular.", "Accept to start a private chat.";
     invite_group: "Aceite para entrar no grupo e participar da conversa.", "Accept to join the group and chat.";
+    no_channels: "Esta comunidade ainda não tem canais.", "This community has no channels yet.";
     choose_channel: "Escolha um canal para começar.", "Select a channel to get started.";
     cut: "Recortar", "Cut";
     paste: "Colar", "Paste";

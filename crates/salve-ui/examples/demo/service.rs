@@ -2,6 +2,7 @@ use super::*;
 
 enum Delayed {
     Request(RequestId, Command),
+    Confirm(RequestId),
     Microphone(RoomId),
     Delivery(RoomId, MessageId, u8),
 }
@@ -553,7 +554,17 @@ impl Demo {
                 c.avatar = avatar.map(|_| MediaId::new("game"));
                 c.id = RoomId::new(name);
                 let id = c.id.clone();
+                if flag("parcial") {
+                    c.categories = Arc::default();
+                }
                 self.spaces.borrow_mut().push(Arc::new(c));
+                if flag("parcial") {
+                    self.refresh_rooms();
+                    return Err(Failure::new(
+                        FailureKind::ConnectionLost,
+                        "comunidade criada, mas o canal geral não: demo",
+                    ));
+                }
                 self.refresh_rooms();
                 return Ok(Outcome::Room(id));
             }
@@ -742,6 +753,17 @@ impl Demo {
             }
             JoinCall { room, microphone, camera, .. } => {
                 self.emit(Event::IncomingCall(None));
+                if flag("outra-janela") {
+                    self.emit(Event::Call(None));
+                    self.emit(Event::CallFailed {
+                        room,
+                        failure: Failure::new(
+                            FailureKind::ConnectionLost,
+                            "este aparelho entrou na chamada em outra janela",
+                        ),
+                    });
+                    return Ok(Outcome::Done);
+                }
                 if flag("queda") && self.serial.replace(1) == 0 {
                     self.emit(Event::Call(None));
                     self.emit(Event::CallFailed {
@@ -954,6 +976,9 @@ impl Demo {
             let Some(i) = self.queue.borrow().iter().position(|(at, _)| now >= *at) else { break };
             let (_, task) = self.queue.borrow_mut().remove(i);
             match task {
+                Delayed::Confirm(request) => {
+                    self.emit(Event::Finished { request, result: Ok(Outcome::Done) })
+                }
                 Delayed::Request(id, cmd) => self.execute(id, cmd),
                 Delayed::Microphone(room) => {
                     if self.call.borrow().as_ref().is_some_and(|c| c.room == room) {
@@ -999,7 +1024,19 @@ impl Demo {
             return;
         }
         let channel = matches!(command, Command::CreateChannel { .. });
+        let late = flag("eco")
+            && matches!(
+                command,
+                Command::SendText { .. }
+                    | Command::SendFile { .. }
+                    | Command::SendVoice { .. }
+                    | Command::LeaveCall
+            );
         let result = self.handle(command);
+        if late && result.is_ok() {
+            self.delay(1900, Delayed::Confirm(request));
+            return;
+        }
         self.emit(Event::Finished { request, result });
         // A conclusão do comando pode chegar antes do próximo sync.
         if channel {

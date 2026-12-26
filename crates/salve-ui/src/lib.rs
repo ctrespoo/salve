@@ -184,6 +184,7 @@ struct Draft {
     extra: Vec<Upload>,
     tagged: Vec<Person>,
 }
+type Communities = Arc<[Arc<Community>]>;
 #[derive(Default)]
 struct Form {
     failed: bool,
@@ -196,6 +197,8 @@ struct Form {
     preview: Option<Arc<Image>>,
     destinations: Vec<RoomId>,
     searched: bool,
+    search_after: Option<i64>,
+    creating: Option<(Arc<str>, Communities)>,
     required: bool,
     original: Option<(Arc<str>, Arc<str>)>,
     people: Arc<[Person]>,
@@ -236,6 +239,7 @@ enum Pending {
 struct Requests {
     jobs: RefCell<Vec<feedback::Job>>,
     previews: RefCell<HashMap<RequestId, Arc<Image>>>,
+    echoed: HashSet<RequestId>,
     seq: Cell<u64>,
     pending: RefCell<HashMap<RequestId, Pending>>,
 }
@@ -325,7 +329,7 @@ struct Salve {
     security: Option<Security>,
     verification: Option<Verification>,
     rooms: Arc<[Arc<Room>]>,
-    communities: Arc<[Arc<Community>]>,
+    communities: Communities,
     members: Option<Arc<[Member]>>,
     role_filter: Option<Role>,
     page: Page,
@@ -414,6 +418,17 @@ impl Salve {
                     this.desk.results.clear();
                     this.desk.result_error = None;
                     this.desk.busy = false;
+                }
+                if field == Query
+                    && matches!(event, InputEvent::Change)
+                    && matches!(this.dialog, Some(Dialog::NewChat | Dialog::Group | Dialog::Invite(_)))
+                {
+                    // Invalide o pedido anterior antes da pausa na digitação.
+                    this.requests.pending.get_mut().retain(|_, op| !matches!(op, Pending::People));
+                    this.form.searched = false;
+                    this.form.people = Arc::default();
+                    this.form.search_after = Some(this.platform.now_ms() + 250);
+                    this.error = None;
                 }
                 if matches!(event, InputEvent::Change) && field == PaletteQuery {
                     this.desk.emoji_hover = None;
@@ -720,6 +735,10 @@ impl Salve {
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
         self.update_feedback(cx);
+        if !self.saving() && self.form.search_after.is_some_and(|at| self.platform.now_ms() >= at) {
+            self.find_people(cx);
+            cx.notify();
+        }
         if self.dialog.is_none() && self.incoming.is_some() {
             self.show(Dialog::Incoming, w, cx);
             cx.notify()
@@ -936,6 +955,27 @@ impl Render for Salve {
             {
                 root = root.child(self.error_bar(err))
             }
+            if let Some(partial) = &self.desk.partial {
+                let message = self.t.partial_space.replace("{channel}", &partial.channel).replacen(
+                    "{}",
+                    &partial.name,
+                    1,
+                );
+                root = root.child(
+                    row()
+                        .flex_none()
+                        .gap_2()
+                        .px_4()
+                        .py_2()
+                        .bg(rgb(p.tint))
+                        .child(icon("circle-alert", 18., p.accent))
+                        .child(label(message, 14., p.fg).flex_1().min_w_0())
+                        .child(
+                            self.tool("x", self.t.close, |s, _, _| s.desk.partial = None)
+                                .id("dismiss-partial"),
+                        ),
+                );
+            }
             if let Some((id, reason)) = &self.unanswered {
                 let message = match reason {
                     NotAnswered::Declined => self.t.declined_call,
@@ -957,7 +997,7 @@ impl Render for Salve {
                 );
             }
             if let Some((room, reason)) = &self.desk.failure {
-                root = root.child(self.call_failure(room, *reason))
+                root = root.child(self.call_failure(room, reason))
             }
             if let Some(room) = &self.desk.recording
                 && (!self.chat_visible() || self.chat.as_ref() != Some(room))
@@ -1030,21 +1070,23 @@ impl Render for Salve {
                 y - 69.
             };
             root = root.child(
-                row()
-                    .absolute()
-                    .top(px(top.max(4.)))
-                    .when(rail, |d| d.left(px(if self.small() { 65. } else { 81. })))
-                    .when(!rail && *x > self.width * 0.5, |d| d.right(px((self.width - x - 20.).max(6.))))
-                    .when(!rail && *x <= self.width * 0.5, |d| d.left(px(x - 12.)))
-                    .bg(rgb(p.panel))
-                    .rounded(px(9.))
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .shadow_lg()
-                    .py_1()
-                    .px_3()
-                    .max_w(px(275.))
-                    .child(bold(name.clone(), 13., p.fg)),
+                div().absolute().inset_0().on_children_prepainted(self.video.cover()).child(
+                    row()
+                        .absolute()
+                        .top(px(top.max(4.)))
+                        .when(rail, |d| d.left(px(if self.small() { 65. } else { 81. })))
+                        .when(!rail && *x > self.width * 0.5, |d| d.right(px((self.width - x - 20.).max(6.))))
+                        .when(!rail && *x <= self.width * 0.5, |d| d.left(px(x - 12.)))
+                        .bg(rgb(p.panel))
+                        .rounded(px(9.))
+                        .border_1()
+                        .border_color(rgb(p.line))
+                        .shadow_lg()
+                        .py_1()
+                        .px_3()
+                        .max_w(px(275.))
+                        .child(bold(name.clone(), 13., p.fg)),
+                ),
             )
         }
         self.video.end(w, cx);

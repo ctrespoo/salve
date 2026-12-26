@@ -1,5 +1,48 @@
 use super::*;
 
+// O núcleo só fornece o nome do canal em Failure.detail, sem ID da comunidade.
+fn missing_channel(detail: &str) -> Option<&str> {
+    detail
+        .strip_prefix("comunidade criada, mas o canal ")?
+        .split_once(" não:")
+        .map(|(name, _)| name)
+        .filter(|name| !name.is_empty())
+}
+#[test]
+fn only_partial_creation_identifies_a_missing_channel() {
+    assert_eq!(
+        missing_channel("comunidade criada, mas o canal Sala de voz não: timeout"),
+        Some("Sala de voz")
+    );
+    assert_eq!(missing_channel("não foi possível criar a comunidade"), None);
+}
+pub(super) struct PartialSpace {
+    pub name: Arc<str>,
+    pub channel: String,
+    pub before: Option<Communities>,
+}
+impl Salve {
+    fn reveal_partial(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let Some(partial) = &mut self.desk.partial else { return };
+        let Some(before) = &partial.before else { return };
+        let mut found = self.communities.iter().filter(|space| {
+            space.name == partial.name
+                && space.membership == Membership::Joined
+                && !before.iter().any(|s| s.id == space.id)
+        });
+        if let Some(space) = found.next()
+            && found.next().is_none()
+        {
+            let id = space.id.clone();
+            partial.before = None;
+            self.choose_space(id, w, cx);
+        }
+    }
+}
+
 pub(super) fn active(w: &Window) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
@@ -275,6 +318,7 @@ impl Salve {
                     })
                     .cloned();
                 self.communities = v;
+                self.reveal_partial(w, cx);
                 if let Some(id) = pending
                     && self.space(&id).is_some_and(|c| c.membership == Membership::Joined)
                 {
@@ -298,6 +342,7 @@ impl Salve {
             }
             Event::Timeline(t) => {
                 if self.chat.as_ref() == Some(&t.room) {
+                    self.requests.reconcile(self.raw_history.as_deref(), &t);
                     self.raw_history = Some(t.clone());
                     let t = messages::project(t);
                     self.open_error = None;
@@ -417,7 +462,7 @@ impl Salve {
                 if self.call.as_ref().is_some_and(|c| c.room == room) {
                     self.call_changed(None, w, cx)
                 }
-                self.desk.failure = Some((room, failure.kind));
+                self.desk.failure = Some((room, failure));
                 self.desk.leave_at = None;
                 self.disconnected_sound()
             }
@@ -476,9 +521,21 @@ impl Salve {
                 if let Some(image) = self.requests.previews.get_mut().remove(&request) {
                     image.remove_asset(cx)
                 }
+                self.requests.echoed.remove(&request);
                 self.complete_job(request, result.is_ok());
                 let Some(pending) = self.requests.finish(request) else { return };
                 let form = self.form.pending.contains(&request);
+                if form
+                    && let Err(f) = &result
+                    && let Some(channel) = missing_channel(&f.detail)
+                    && let Some((name, before)) = self.form.creating.take()
+                {
+                    self.close(w, cx);
+                    self.desk.partial =
+                        Some(PartialSpace { name, channel: channel.to_owned(), before: Some(before) });
+                    self.reveal_partial(w, cx);
+                    return;
+                }
                 if form && result.is_err() {
                     self.form.failed = true;
                     self.desk.saved_until = 0
@@ -540,7 +597,7 @@ impl Salve {
                                     let previous = self.desk.previous_voice.take();
                                     self.call_changed(previous, w, cx)
                                 }
-                                self.desk.failure = Some((room, f.kind))
+                                self.desk.failure = Some((room, f))
                             }
                         }
                         Pending::SeekEvent(room, event) => {
@@ -592,6 +649,7 @@ impl Salve {
         self.close(w, cx);
         self.requests.pending.borrow_mut().clear();
         self.requests.jobs.get_mut().clear();
+        self.requests.echoed.clear();
         for (_, image) in self.requests.previews.get_mut().drain() {
             image.remove_asset(cx)
         }

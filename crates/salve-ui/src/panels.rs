@@ -628,7 +628,9 @@ impl Salve {
             d = d.children(self.readers(m).map(|v| add(v, "")))
         } else {
             for reaction in m.reactions.iter() {
-                d = d.children(reaction.people.iter().map(|v| add(v, &reaction.key)))
+                d = d.children(
+                    reaction.people.iter().map(|v| add(v, &picker::display_faces(&reaction.key, self.lang))),
+                )
             }
         }
         d.when(if read { self.readers(m).next().is_none() } else { m.reactions.is_empty() }, |d| {

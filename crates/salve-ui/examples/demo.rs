@@ -26,7 +26,7 @@ fn main() {
         let (tx, events) = unbounded();
         let backend = Rc::new(Demo::new(tx));
         // "lento": latência de 3 s por comando, sem bloquear eventos ou comandos paralelos.
-        if flag("lento") {
+        if flag("lento") || flag("eco") {
             let demo = Rc::downgrade(&backend);
             cx.spawn(async move |cx| {
                 loop {
@@ -303,7 +303,7 @@ impl Frames {
 }
 impl VideoOutput for Frames {
     fn method(&self) -> VideoMethod {
-        VideoMethod::Frames
+        if flag("cobertura") { VideoMethod::Overlay } else { VideoMethod::Frames }
     }
     fn latest_frame(&self, t: &TrackId) -> Option<Frame> {
         if t.as_str() == "sem-imagem" {
@@ -318,5 +318,9 @@ impl VideoOutput for Frames {
     fn size(&self, t: &TrackId) -> Option<(u32, u32)> {
         self.latest_frame(t).map(|v| (v.width, v.height))
     }
-    fn place(&self, _: &TrackId, _: Option<Rect>, _: Rect, _: f32, _: &[Rect]) {}
+    fn place(&self, track: &TrackId, area: Option<Rect>, clip: Rect, _: f32, covers: &[Rect]) {
+        if area.is_some() && !covers.is_empty() {
+            println!("overlay {track} {clip:?} covers {covers:?}");
+        }
+    }
 }

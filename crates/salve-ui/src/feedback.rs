@@ -186,6 +186,11 @@ impl Salve {
             return;
         }
         self.error = None;
+        self.form.search_after = None;
+        self.requests.pending.get_mut().retain(|_, op| !matches!(op, Pending::People));
+        if let Command::CreateCommunity { name, .. } = &cmd {
+            self.form.creating = Some((name.clone(), self.communities.clone()));
+        }
         let before = self.requests.seq.get();
         self.send(cmd);
         self.wait_form(before, w, cx)
@@ -233,6 +238,7 @@ impl Salve {
         let jobs = self.requests.jobs.borrow();
         let job = jobs.iter().rev().find(|j| {
             j.visible
+                && (!matches!(j.cmd, Command::LeaveCall) || self.desk.leaving.is_some())
                 && (j.transferring || activity(&j.cmd, self.t).is_some())
                 && (!self.saving() || self.form.pending.contains(&j.id))
         });

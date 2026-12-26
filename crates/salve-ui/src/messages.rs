@@ -14,6 +14,24 @@ fn allowed(url: &str) -> bool {
 }
 fn markdown(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
+    let mut fence = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if let Some(mark) = fence {
+            result.push_str(line);
+            if trimmed.trim_end() == mark {
+                fence = None
+            }
+        } else if let Some(mark) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
+            fence = Some(mark);
+            result.push_str(line);
+        } else {
+            link_line(line, &mut result);
+        }
+    }
+    result
+}
+fn link_line(text: &str, result: &mut String) {
     for token in text.split_inclusive(char::is_whitespace) {
         let url = token.trim_end_matches(|c: char| c.is_whitespace() || ".,;!?".contains(c));
         if allowed(url) && !url.contains(['<', '>']) {
@@ -25,7 +43,6 @@ fn markdown(text: &str) -> String {
             result.push_str(token)
         }
     }
-    result
 }
 fn setup(item: &TimelineItem) -> bool {
     matches!(item, TimelineItem::Notice {notice,..} if !matches!(notice,Notice::Call(_)))
@@ -93,6 +110,65 @@ pub(super) fn readers<'a>(
         )
         .filter(move |v| v.id != target.sender.id && seen.insert(&v.id))
 }
+impl Pending {
+    fn outgoing(&self, room: &RoomId) -> bool {
+        match self {
+            Self::Voice(id, ..) => id == room,
+            Self::Post(id, d) => id == room && !matches!(d.mode, Compose::Edit(..)),
+            _ => false,
+        }
+    }
+    fn matches_echo(&self, m: &Message) -> bool {
+        match (self, &m.body) {
+            (Self::Voice(..), Body::Voice { .. }) => true,
+            (Self::Post(_, d), Body::Text(text)) => {
+                d.file.is_none() && (d.text.trim() == text.as_ref() || m.event.is_none())
+            }
+            (Self::Post(_, d), Body::File(v) | Body::Image(v) | Body::Video(v)) => {
+                d.file.as_ref().is_some_and(|file| file.file_name == v.file_name)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Requests {
+    // O eco local chega antes de Finished. Retire apenas a prévia, conservando
+    // o pedido e seus dados até a confirmação, inclusive para envios iguais em série.
+    pub(super) fn reconcile(&mut self, previous: Option<&Timeline>, next: &Timeline) {
+        let pending = self.pending.get_mut();
+        if next.focus.is_some() || !pending.values().any(|op| op.outgoing(&next.room)) {
+            return;
+        }
+        let last = previous.filter(|t| t.room == next.room && t.focus.is_none()).and_then(|t| {
+            t.items.iter().rev().find_map(|v| match v {
+                TimelineItem::Message(m) => Some(m),
+                _ => None,
+            })
+        });
+        let start = last
+            .and_then(|last| {
+                next.items.iter().rposition(|v| matches!(v,TimelineItem::Message(m) if same_message(last,m)))
+            })
+            .map(|i| i + 1);
+        for item in &next.items[start.unwrap_or(0)..] {
+            let TimelineItem::Message(m) = item else { continue };
+            if !m.mine || (start.is_none() && m.event.is_some() && previous.is_none_or(|t| t.focus.is_some()))
+            {
+                continue;
+            }
+            if let Some(id) = pending
+                .iter()
+                .filter(|(id, op)| !self.echoed.contains(id) && op.outgoing(&next.room) && op.matches_echo(m))
+                .map(|(&id, _)| id)
+                .min_by_key(|id| id.0)
+            {
+                self.echoed.insert(id);
+            }
+        }
+    }
+}
+
 fn consecutive(previous: &TimelineItem, current: &Message) -> bool {
     let TimelineItem::Message(before) = previous else {
         return false;
@@ -114,16 +190,25 @@ impl Salve {
         };
         let start = raw.items[..end].iter().rposition(|v| !setup(v)).map_or(0, |i| i + 1);
         let mut lines = Vec::new();
-        let mut names = Vec::new();
+        let mut created = None;
+        let mut renamed = None;
         let mut unique = Vec::new();
         let mut seen = HashSet::new();
         let mut joined = true;
+        let mut arrivals = Vec::new();
         let mut left = true;
         for v in &raw.items[start..=end] {
             let TimelineItem::Notice { who, notice, timestamp_ms, .. } = v else { continue };
             if seen.insert(&who.id) {
                 unique.push(who);
-                names.push(who.name.as_ref());
+                if matches!(notice, Notice::Joined) {
+                    arrivals.push(who)
+                }
+            }
+            match notice {
+                Notice::Created => created = Some(who),
+                Notice::RoomRenamed { new, .. } => renamed = Some((who, new)),
+                _ => {}
             }
             joined &= matches!(notice, Notice::Joined);
             left &= matches!(notice, Notice::Left);
@@ -141,7 +226,8 @@ impl Salve {
                 Notice::EncryptionEnabled => (t.secured, ""),
                 Notice::Call(_) => continue,
                 Notice::NameChanged { new, .. } => (t.rename_detail, new.as_deref().unwrap_or(t.unknown)),
-                Notice::AvatarChanged | Notice::RoomAvatarChanged => (t.changed_avatar, ""),
+                Notice::AvatarChanged => (t.changed_picture, ""),
+                Notice::RoomAvatarChanged => (t.changed_avatar, ""),
                 Notice::SettingsChanged => (t.changed_settings, ""),
                 Notice::PinsChanged => (t.changed_pins, ""),
             };
@@ -154,6 +240,7 @@ impl Salve {
         let detail = |i: usize, (who, time, text): (&Person, String, String)| {
             let start = text.find(who.name.as_ref());
             row()
+                .w_full()
                 .gap_3()
                 .py_1()
                 .px_3()
@@ -171,32 +258,59 @@ impl Salve {
         if lines.len() == 1 {
             return detail(0, lines.remove(0));
         }
-        let mut summary = names.iter().take(2).copied().collect::<Vec<_>>().join(", ");
-        if names.len() > 2 {
-            summary.push(' ');
-            summary.push_str(&t.more_people.replace("{}", &(names.len() - 2).to_string()))
-        }
-        if names.len() == 2 {
-            summary = names.join(t.and_names)
-        }
-        summary = if names.len() == 1 && (joined || left) {
-            (if joined { t.joined } else { t.left }).replace("{}", &summary)
-        } else if joined {
-            t.joined_many.replace("{}", &summary)
-        } else if left {
-            t.left_many.replace("{}", &summary)
+        let membership = |people: &[&Person], entering: bool| {
+            let mut names = people[0].name.to_string();
+            if let Some(other) = people.get(1) {
+                names.push_str(if people.len() == 2 { t.and_names } else { ", " });
+                names.push_str(&other.name);
+            }
+            if people.len() > 2 {
+                names.push(' ');
+                names.push_str(&t.more_people.replace("{}", &(people.len() - 2).to_string()));
+            }
+            match (entering, people.len() == 1) {
+                (true, true) => t.joined,
+                (false, true) => t.left,
+                (true, false) => t.joined_many,
+                (false, false) => t.left_many,
+            }
+            .replace("{}", &names)
+        };
+        let summary = if joined || left {
+            membership(&unique, joined)
+        } else if let Some(creator) = created {
+            let mut text = if let Some((who, name)) = renamed
+                && creator.id == who.id
+            {
+                t.created_named.replace("{name}", name).replacen("{}", &creator.name, 1)
+            } else {
+                t.created.replace("{}", &creator.name)
+            };
+            if !arrivals.is_empty() {
+                text.push_str(" · ");
+                text.push_str(&membership(&arrivals, true))
+            }
+            text
         } else {
-            format!("{} · {}", t.activity, t.activity_count.replace("{}", &lines.len().to_string()))
+            // Um evento concreto na prévia, sem repetir as entradas de configuração da sala.
+            let first = lines[0].2.trim_end();
+            let last = lines.last().map_or(first, |line| line.2.trim_end());
+            if first == last || first.chars().count() + last.chars().count() > 82 {
+                first.to_owned()
+            } else {
+                format!("{first} · {last}")
+            }
         };
         let open = self.desk.expanded.contains(id);
         let key = id.clone();
         col()
             .w_full()
-            .max_w(px(540.))
+            .max_w(px(580.))
+            .items_center()
             .rounded(px(14.))
             .when(open, |d| d.bg(rgb(p.panel)).pb_2())
             .child(
-                self.menu(if open { "chevron-up" } else { "chevron-down" }, summary, move |s, _, _| {
+                self.hit(format!("activity-{id}"), summary.clone(), move |s, _, _| {
                     if !s.desk.expanded.remove(&key) {
                         s.desk.expanded.insert(key.clone());
                     }
@@ -205,12 +319,18 @@ impl Salve {
                     s.history.reset(s.history.item_count());
                     if bottom { s.history.scroll_to_end() } else { s.history.scroll_to(offset) }
                 })
-                .id(format!("activity-{id}"))
-                .child(space())
-                .when(!open && !self.small(), |d| {
-                    d.children(unique.iter().take(3).map(|who| self.face(who, 22.).ml(px(-6.))))
-                })
-                .text_color(rgb(p.sub)),
+                .gap_2()
+                .px_3()
+                .py_2()
+                .max_w_full()
+                .child(
+                    row()
+                        .flex_none()
+                        .pl_1()
+                        .children(unique.iter().take(3).map(|who| self.face(who, 24.).ml(px(-5.)))),
+                )
+                .child(label(summary, 14., p.sub).min_w_0())
+                .child(icon(if open { "chevron-up" } else { "chevron-down" }, 16., p.sub)),
             )
             .when(open, |d| {
                 d.child(self.rule()).children(lines.into_iter().enumerate().map(|(i, line)| detail(i, line)))
@@ -411,7 +531,7 @@ impl Salve {
                         .child(
                             gpui_kit::component::text::TextView::markdown(
                                 format!("text-{}", m.event.as_ref().map_or(m.id.as_str(), EventId::as_str)),
-                                markdown(text),
+                                markdown(&picker::display_faces(text, self.lang)),
                             )
                             .selectable(true)
                             .scrollable(false)
@@ -525,7 +645,8 @@ impl Salve {
                         .when(!direct, |d| d.ml(px(avatar + 12.)).mt_2())
                         .children(m.reactions.iter().enumerate().map(|(i, r)| {
                             let heart = matches!(r.key.as_ref(), "❤" | "❤️");
-                            let text = format!("{}  {}", r.key, r.people.len());
+                            let text =
+                                format!("{}  {}", picker::display_faces(&r.key, self.lang), r.people.len());
                             self.hit(
                                 format!("reaction-{index}-{i}"),
                                 text.clone(),
@@ -579,12 +700,7 @@ impl Salve {
                         .when(direct, |d| d.child(time()))
                         .child(icon("check-check", 15., if overlay { SUN } else { p.accent }))
                         .when(self.dialog.is_none(), |d| {
-                            d.tooltip({
-                                let text = t.read.replace("{}", &by.to_string());
-                                move |w, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(w, cx)
-                                }
-                            })
+                            self.with_tip(d,t.read.replace("{}", &by.to_string()).into())
                         }),
                 ),
                 Delivery::Queued => {
@@ -772,7 +888,7 @@ Delivery::Failed(f) => status
         }
         view.when_some(v.caption.as_ref(), |d, c| {
             d.child(label(
-                c.to_string(),
+                picker::display_faces(c, self.lang).into_owned(),
                 (if small { 14. } else { 16. }) * f32::from(self.scale) / 100.,
                 p.fg,
             ))
@@ -825,7 +941,7 @@ Delivery::Failed(f) => status
             .size(px(32.))
             .justify_center()
             .child(icon(ic, 17., self.p.fg))
-            .tooltip(move |w, cx| gpui_kit::component::tooltip::Tooltip::new(name).build(w, cx))
+            .when(self.dialog.is_none(), |d| self.with_tip(d, name.into()))
     }
     fn shortcuts(&self, m: &Arc<Message>, index: usize, small: bool) -> Div {
         let p = self.p;
@@ -848,6 +964,7 @@ Delivery::Failed(f) => status
                     recent
                         .iter()
                         .map(String::as_str)
+                        .filter(|s| !picker::missing_face(s))
                         .chain(["👍", "❤️", "😂"].into_iter().filter(|v| !recent.iter().any(|s| s == v)))
                         .take(3)
                         .map(|key| {
@@ -1041,6 +1158,42 @@ Delivery::Failed(f) => status
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn code_fences_preserve_urls() {
+        let source = "~~~sh\ncurl https://matrix.org\n~~~\n```\nhttps://matrix.org\n```";
+        assert_eq!(markdown(source), source);
+    }
+    #[test]
+    fn each_new_echo_replaces_one_preview_before_finished() {
+        let room = RoomId::new("chat");
+        let mut requests = Requests::default();
+        let send = || Pending::Post(room.clone(), Draft { text: "a".into(), ..Default::default() });
+        let first = requests.start(send());
+        let second = requests.start(send());
+        let item = |id: &str, mine| {
+            TimelineItem::Message(Arc::new(Message { id: MessageId::new(id), mine, ..example() }))
+        };
+        let timeline = |items: Vec<TimelineItem>| Timeline {
+            room: room.clone(),
+            focus: None,
+            items: items.into(),
+            typing: Arc::default(),
+            history: History::Complete,
+            newer: History::Complete,
+        };
+        let old = timeline(vec![item("before", true)]);
+        let incoming = timeline(vec![item("older", true), item("before", true), item("other", false)]);
+        requests.reconcile(Some(&old), &incoming);
+        assert!(requests.echoed.is_empty());
+        let one = timeline(vec![item("other", false), item("1", true)]);
+        requests.reconcile(Some(&incoming), &one);
+        requests.reconcile(Some(&one), &one);
+        assert_eq!(requests.echoed, HashSet::from([first]));
+        let both = timeline(vec![item("1", true), item("2", true)]);
+        requests.reconcile(Some(&one), &both);
+        assert_eq!(requests.echoed, HashSet::from([first, second]));
+        assert!(requests.finish(first).is_some());
+    }
     #[test]
     fn links_are_limited_to_web_and_matrix() {
         for link in ["https://salve.test", "http://example.org", "matrix:u/ana:matrix.org"] {

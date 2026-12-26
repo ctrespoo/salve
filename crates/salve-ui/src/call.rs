@@ -552,9 +552,22 @@ impl Salve {
         .bg(rgb(if active { self.p.soft } else { self.p.risk }))
         .text_color(rgb(if active { self.p.fg } else { self.p.bad }))
     }
-    pub(super) fn call_failure(&self, room: &RoomId, reason: FailureKind) -> Div {
+    pub(super) fn call_failure(&self, room: &RoomId, reason: &Failure) -> Div {
         let p = self.p;
         let t = self.t;
+        if reason.kind == FailureKind::ConnectionLost
+            && reason.detail.as_ref() == "este aparelho entrou na chamada em outra janela"
+        {
+            return row()
+                .flex_none()
+                .gap_3()
+                .px_4()
+                .py_2()
+                .bg(rgb(p.tint))
+                .child(icon("phone", 18., p.accent))
+                .child(fill().child(bold(t.call_moved, 15., p.fg)).child(label(t.moved_detail, 14., p.fg)))
+                .child(self.tool("x", t.close, |s, _, _| s.desk.failure = None).id("close-call-moved"));
+        }
         let room = room.clone();
         let retry = self.btn("refresh-cw", t.retry, move |s, w, cx| {
             s.desk.failure = None;
@@ -573,13 +586,13 @@ impl Salve {
         if self.small() {
             banner = banner
                 .child(title.child(bold(t.call_failed, 15., p.fg).flex_1()).child(close))
-                .child(label(self.failure(reason), 14., p.fg))
+                .child(label(self.failure(reason.kind), 14., p.fg))
                 .child(row().justify_end().child(retry));
         } else {
             banner = banner.child(
                 title
                     .child(bold(t.call_failed, 14., p.fg))
-                    .child(label(self.failure(reason), 14., p.fg).min_w_0().flex_1())
+                    .child(label(self.failure(reason.kind), 14., p.fg).min_w_0().flex_1())
                     .child(retry)
                     .child(close),
             );
@@ -1290,7 +1303,7 @@ impl Salve {
                     .rounded(px(18.))
                     .when(sharing(c), |d| d.bg(rgb(p.risk)).text_color(rgb(p.bad)))
             })
-            .child(self.tool("ellipsis", t.more, show(Dialog::CallOptions)).bg(rgb(p.soft)));
+            .child(self.tool("ellipsis", t.more, show(Dialog::CallOptions)).id("call-more").bg(rgb(p.soft)));
         let end = if c.phase == CallPhase::Ringing { t.cancel } else { t.leave };
         d.child(if compact {
             self.tinted_tool("phone-off", end, WHITE, Self::leave_voice).bg(rgb(RED))

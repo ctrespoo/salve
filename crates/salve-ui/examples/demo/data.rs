@@ -173,6 +173,9 @@ pub fn rooms() -> Vec<Arc<Room>> {
             sender: Some(user(if who == "Caio Alves" { 4 } else { i })),
             mine: who == "Caio Alves",
             content: match who {
+                "Bia Santos" if flag("formato") => {
+                    PreviewContent::Text("## Corrida de sábado\n\n> A largada mudou para as 19h.".into())
+                }
                 "Bia Santos" if flag("aparelho") => PreviewContent::Undecryptable,
                 "Rafa Lima" => PreviewContent::Voice { duration_ms: 12000 },
                 "Yumi" => PreviewContent::Image,
@@ -180,6 +183,12 @@ pub fn rooms() -> Vec<Arc<Room>> {
             },
             timestamp_ms: NOW - 60_000 * (5 + rooms.len() as i64 * 11),
         });
+        if flag("formato") && who == "Café das seis" {
+            r.latest = None;
+            r.active_ms = NOW - 60_000 * 49;
+        } else if flag("formato") {
+            r.active_ms = r.latest.as_ref().map_or(0, |v| v.timestamp_ms);
+        }
         rooms.push(Arc::new(r))
     }
     for (name, kind) in [
@@ -338,6 +347,15 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
             let mut m = message(if i % 2 == 0 { 4 } else { 0 }, 16 - i, "");
             m.body = Body::Undecryptable;
             items.push(TimelineItem::Message(Arc::new(m)));
+        }
+        return items;
+    }
+    if flag("formato") {
+        for (i,text) in [
+            "## Corrida de sábado\n\n> A largada mudou para as 19h.\n\n- Entrar no **treino**\n- Conferir os pneus\n\n| Piloto | Volta |\n| --- | ---: |\n| Bia | 1:42 |\n| Caio | 1:45 |",
+            "### Configuração\n\n1. Abrir o console\n2. Colar o comando\n\n```rust\nlet pista = \"Interlagos\";\n```\n\nHoje eu durmo cedo 🫩 🫫",
+        ].into_iter().enumerate() {
+            items.push(TimelineItem::Message(Arc::new(message(i*4,6-i as i64,text))));
         }
         return items;
     }
