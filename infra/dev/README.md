@@ -47,3 +47,17 @@ matrix-sdk só confia no repositório de certificados do Windows.
 A entrada OAuth (`--test browser_login`) pede também `up.ps1 -Mas`, `SALVE_E2E_OAUTH=localhost:18009`
 e `SALVE_PUPPETEER` apontando para a pasta `node_modules/puppeteer-core` (`npm i puppeteer-core`
 em qualquer pasta temporária).
+
+## Aplicativo do Windows sem janela na tela
+
+`headless.ps1` abre o programa em uma área de trabalho separada, invisível, e liga o driver do GPUI
+na entrada padrão. Compile com `--features driver`.
+
+```powershell
+cargo build -p salve-desktop --features driver
+$env:SALVE_HOME = 'target\conta-de-teste'
+'screenshot foto.png', 'quit' | powershell -ExecutionPolicy Bypass -File infra\dev\headless.ps1 target\debug\salve.exe
+```
+
+Clique, teclado e captura funcionam. Arrastar a janela, encaixe e avisos do sistema precisam da
+área de trabalho normal.
