@@ -88,6 +88,7 @@ pub(super) struct Job {
     pub id: RequestId,
     pub cmd: Command,
     since: i64,
+    slow: bool,
     visible: bool,
     transferring: bool,
 }
@@ -131,6 +132,7 @@ impl Salve {
                 id,
                 cmd: cmd.clone(),
                 since: self.platform.now_ms(),
+                slow: false,
                 visible: false,
                 transferring,
             });
@@ -236,6 +238,10 @@ impl Salve {
         let jobs = self.requests.jobs.get_mut();
         jobs.retain(|job| live.contains_key(&job.id));
         for job in jobs {
+            if !job.slow && now.saturating_sub(job.since) >= 8000 {
+                job.slow = true;
+                cx.notify()
+            }
             if job.reveal(now) {
                 cx.notify()
             }
@@ -244,6 +250,51 @@ impl Salve {
             self.desk.saved_until = 0;
             cx.notify()
         }
+    }
+    pub(super) fn notice_container(&self) -> Div {
+        let sidebar = if self.narrow() || self.page != Page::Chat { 0. } else { self.desk.width + 80. };
+        let available = self.width - sidebar;
+        let width =
+            if available >= 810. { (available - 452.).min(520.) } else { (available - 24.).min(430.) };
+        div()
+            .absolute()
+            .top(px(8.))
+            .left(px(sidebar + (available - width) * 0.5))
+            .w(px(width))
+            .on_children_prepainted(self.video.rounded_cover(12))
+    }
+    pub(super) fn notice(&self, text: &str, rejected: bool) -> Div {
+        let p = self.p;
+        let tone = if rejected { p.bad } else { p.accent };
+        self.notice_container().child(
+            row()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded(px(12.))
+                .bg(rgb(p.panel))
+                .border_1()
+                .border_color(rgb(tone))
+                .shadow_md()
+                .child(icon(if rejected { "circle-alert" } else { "clock" }, 18., tone))
+                .child(label(text.trim().to_owned(), 14., p.fg).min_w_0().flex_1())
+                .when(rejected, |d| {
+                    d.child(
+                        self.tool("x", self.t.close, |s, _, _| s.desk.rejected = None).id("close-rejected"),
+                    )
+                }),
+        )
+    }
+    pub(super) fn waiting_on_mutation(&self) -> bool {
+        self.requests.jobs.borrow().iter().any(|j| j.slow &&
+            matches!(&j.cmd, Command::DeleteMessage{room,..} | Command::ToggleReaction{room,..} | Command::EditMessage{room,..} if Some(room)==self.chat.as_ref()))
+    }
+    pub(super) fn joining(&self) -> Option<RoomId> {
+        let pending = self.requests.pending.borrow();
+        self.requests.jobs.borrow().iter().find_map(|j| match &j.cmd {
+            Command::Join(room) if pending.contains_key(&j.id) => Some(room.clone()),
+            _ => None,
+        })
     }
     pub(super) fn feedback(&self) -> Option<Div> {
         let jobs = self.requests.jobs.borrow();
@@ -256,6 +307,7 @@ impl Salve {
                 && !matches!(
                     j.cmd,
                     Command::FindPeople { .. }
+                        | Command::Join(_)
                         | Command::RetrySend { .. }
                         | Command::EditMessage { .. }
                         | Command::DeleteMessage { .. }
@@ -293,7 +345,7 @@ impl Salve {
                 .px_3()
                 .bg(rgb(self.p.panel))
                 .child(icon(ic, 16., tone))
-                .child(bold(text, 13., self.p.fg).min_w_0()),
+                .child(bold(text, 13., self.p.fg).min_w_0().truncate()),
         )
     }
 }
@@ -307,6 +359,7 @@ mod tests {
             id: RequestId(1),
             cmd: Command::CreateGroup { name: "G".into(), avatar: None, invite: vec![] },
             since: 100,
+            slow: false,
             transferring: false,
             visible: false,
         };

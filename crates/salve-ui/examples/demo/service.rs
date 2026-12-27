@@ -4,6 +4,7 @@ enum Delayed {
     Commit(RequestId, Command, RoomId, Arc<Message>),
     Request(RequestId, Command),
     Confirm(RequestId),
+    Sync(RoomId),
     Microphone(RoomId),
     Delivery(RoomId, MessageId, u8),
 }
@@ -81,6 +82,21 @@ impl Demo {
         }
     }
     pub fn animate(&self, n: usize) {
+        if n == 6 && (flag("publicar") || flag("retomar") || flag("perder")) {
+            self.change_call(|c| {
+                c.phase = CallPhase::Connected;
+                if flag("perder") {
+                    c.share = ShareState::Off;
+                    c.problem = Some(Failure::new(FailureKind::ShareLost, "demo"));
+                } else {
+                    c.share = ShareState::On {
+                        title: Some("Curva do Sol".into()),
+                        preview: Some(TrackId::new("race")),
+                        audio: ShareAudio::None,
+                    };
+                }
+            });
+        }
         if flag("voltar-rede") && n == 5 {
             self.emit(Event::Connection(Connection::Online))
         }
@@ -91,7 +107,7 @@ impl Demo {
                     5 => CallPhase::Connecting,
                     _ => CallPhase::Reconnecting,
                 };
-                Arc::make_mut(&mut c.participants)[0].microphone = n == 7;
+                Arc::make_mut(&mut c.participants)[0].microphone = Some(n == 7);
             })
         }
         if flag("miniaturas") && self.call.borrow().is_some() {
@@ -353,7 +369,7 @@ impl Demo {
                     c.microphone = true
                 }
                 c.deafened = b;
-                Arc::make_mut(&mut c.participants)[0].microphone = c.microphone;
+                Arc::make_mut(&mut c.participants)[0].microphone = Some(c.microphone);
             }),
             LoadProfile(id) => {
                 if let Some(m) = self.members.borrow().iter().find(|m| m.person.id == id) {
@@ -798,13 +814,14 @@ impl Demo {
                 if flag("conectando") {
                     c.phase = CallPhase::Connecting;
                     for v in Arc::make_mut(&mut c.participants) {
-                        v.connected = false
+                        v.connected = false;
+                        v.microphone = None
                     }
                 }
                 if flag("fone") {
                     let v = &mut Arc::make_mut(&mut c.participants)[1];
                     v.deafened = true;
-                    v.microphone = false;
+                    v.microphone = Some(false);
                 }
                 if flag("servidor") {
                     c.phase = CallPhase::Reconnecting;
@@ -816,7 +833,7 @@ impl Demo {
                     p.volume_percent = 0;
                 }
                 let me = &mut Arc::make_mut(&mut c.participants)[0];
-                me.microphone = microphone && !flag("lento") && !flag("microfone");
+                me.microphone = Some(microphone && !flag("lento") && !flag("microfone"));
                 if flag("lento") && microphone && !flag("microfone") {
                     self.delay(1800, Delayed::Microphone(c.room.clone()));
                 }
@@ -852,6 +869,22 @@ impl Demo {
                         audio: ShareAudio::None,
                     }
                 }
+                if flag("iniciando") || flag("publicar") {
+                    c.share = ShareState::Starting;
+                }
+                if flag("interrompida") || flag("retomar") || flag("perder") {
+                    c.phase = CallPhase::Reconnecting;
+                    c.share = ShareState::Interrupted;
+                }
+                if flag("sem-transmissao") {
+                    c.problem = Some(Failure::new(FailureKind::ShareLost, "demo"));
+                }
+                if flag("mic-incerto") || c.phase == CallPhase::Reconnecting {
+                    for v in Arc::make_mut(&mut c.participants).iter_mut().skip(1) {
+                        v.microphone = None;
+                        v.speaking = false;
+                    }
+                }
                 if flag("assistir") {
                     c.watching = Some(TrackId::new("race"))
                 }
@@ -869,7 +902,7 @@ impl Demo {
                 }
                 self.muted_by_deafen.set(false);
                 c.microphone = on;
-                Arc::make_mut(&mut c.participants)[0].microphone = on
+                Arc::make_mut(&mut c.participants)[0].microphone = Some(on)
             }),
             SetCamera(on) => self.change_call(|c| {
                 Arc::make_mut(&mut c.participants)[0].camera = on.then(|| TrackId::new("cam"))
@@ -988,7 +1021,14 @@ impl Backend for Demo {
         self.media.clone()
     }
     fn send(&self, request: RequestId, command: Command) {
-        if flag("lento") || flag("recusar") {
+        if flag("sync-tardio")
+            && let Command::Join(id) = &command
+        {
+            self.emit(Event::Finished { request, result: Ok(Outcome::Room(id.clone())) });
+            self.delay(3200, Delayed::Sync(id.clone()));
+            return;
+        }
+        if flag("lento") || flag("recusar") || flag("fila-lenta") {
             match &command {
                 Command::ToggleReaction { room, message, .. }
                 | Command::DeleteMessage { room, message, .. }
@@ -1029,7 +1069,10 @@ impl Backend for Demo {
                     });
                     if let Some(old) = old {
                         let room = room.clone();
-                        self.delay(3000, Delayed::Commit(request, command, room, old));
+                        self.delay(
+                            if flag("fila-lenta") { 11500 } else { 3000 },
+                            Delayed::Commit(request, command, room, old),
+                        );
                         return;
                     }
                 }
@@ -1056,10 +1099,13 @@ impl Demo {
                 Delayed::Confirm(request) => {
                     self.emit(Event::Finished { request, result: Ok(Outcome::Done) })
                 }
+                Delayed::Sync(id) => {
+                    let _ = self.handle(Command::Join(id));
+                }
                 Delayed::Request(id, cmd) => self.execute(id, cmd),
                 Delayed::Commit(id, cmd, room, old) => {
                     self.edit(room, old.id.clone(), |m| *m = old.as_ref().clone());
-                    if flag("recusar") {
+                    if flag("recusar") && !(flag("apagar") && matches!(cmd, Command::DeleteMessage { .. })) {
                         self.emit(Event::Finished {
                             request: id,
                             result: Err(Failure::new(FailureKind::PermissionDenied, "demo")),
@@ -1070,7 +1116,9 @@ impl Demo {
                 }
                 Delayed::Microphone(room) => {
                     if self.call.borrow().as_ref().is_some_and(|c| c.room == room) {
-                        self.change_call(|c| Arc::make_mut(&mut c.participants)[0].microphone = c.microphone)
+                        self.change_call(|c| {
+                            Arc::make_mut(&mut c.participants)[0].microphone = Some(c.microphone)
+                        })
                     }
                 }
                 Delayed::Delivery(room, id, n) => {

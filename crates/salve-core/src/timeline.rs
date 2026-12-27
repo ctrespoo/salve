@@ -433,6 +433,8 @@ struct Cached {
     pinned: bool,
     /// Há uma mensagem recusada antes: esta não sai da fila sozinha.
     blocked: bool,
+    /// A fila da sala está parada: nada está sendo reenviado agora.
+    stopped: bool,
     /// Chaves das reações que esta conta está retirando deste evento.
     leaving: Vec<String>,
     item: TimelineItem,
@@ -549,6 +551,7 @@ async fn snapshot(
         None => Vec::new(),
     };
     let mut blocked = false;
+    let stopped = session.stopped.borrow().contains(room.room_id());
     // Quando o primeiro toque em curso vence.
     let mut expires = None;
     for (index, item) in items.iter().enumerate() {
@@ -594,6 +597,7 @@ async fn snapshot(
         let cached = previous.filter(|cached| {
             ringing.is_none()
                 && cached.blocked == blocked
+                && cached.stopped == stopped
                 && cached.leaving == leaving
                 && Arc::ptr_eq(&cached.source, item)
                 && cached.online == online
@@ -612,6 +616,7 @@ async fn snapshot(
                     online,
                     can_redact,
                     blocked,
+                    stopped,
                     leaving: &leaving,
                 };
                 let Some(translation) = context.item(item, &key, readers[index], is_pinned, before).await
@@ -625,6 +630,7 @@ async fn snapshot(
                     can_redact,
                     pinned: is_pinned,
                     blocked,
+                    stopped,
                     leaving,
                     item: translation,
                 }
@@ -678,6 +684,7 @@ struct Context<'a> {
     online: bool,
     can_redact: bool,
     blocked: bool,
+    stopped: bool,
     leaving: &'a [String],
 }
 
@@ -919,11 +926,14 @@ impl Context<'_> {
             },
             Some(EventSendState::NotSentYet { .. }) => Delivery::Queued,
             // Só a rede fica na fila calada: o provedor com problema é dito como é, e o envio continua
-            // sendo tentado.
+            // sendo tentado. Durante o reenvio o que se diz é "enviando".
             Some(EventSendState::SendingFailed { error, is_recoverable: true })
                 if error::kind(error) != FailureKind::ServerUnavailable =>
             {
                 Delivery::Queued
+            }
+            Some(EventSendState::SendingFailed { is_recoverable: true, .. }) if !self.stopped => {
+                Delivery::Sending { progress_percent: None }
             }
             Some(EventSendState::SendingFailed { error, .. }) => failed(error),
         }

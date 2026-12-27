@@ -173,7 +173,9 @@ impl Salve {
         }
         if let Some(m) = self.timeline.as_ref().and_then(|t| {
             t.items.iter().rev().find_map(|i| match i {
-                TimelineItem::Message(m) if m.mine && m.can_edit && matches!(m.body, Body::Text(_)) => {
+                TimelineItem::Message(m)
+                    if m.mine && m.change.is_none() && m.can_edit && matches!(m.body, Body::Text(_)) =>
+                {
                     Some(m)
                 }
                 _ => None,
@@ -492,8 +494,8 @@ impl Salve {
                 d.child(icon("clock", 15., p.sub))
             };
         }
-        d.when(v.speaking && v.microphone, |d| d.child(icon("audio-lines", 16., p.ok)))
-            .when(!v.microphone, |d| d.child(icon("mic-off", 16., p.sub)))
+        d.when(v.speaking && v.microphone == Some(true), |d| d.child(icon("audio-lines", 16., p.ok)))
+            .when(v.microphone == Some(false), |d| d.child(icon("mic-off", 16., p.sub)))
             .when(v.deafened, |d| d.child(icon("volume-x", 16., p.sub)))
     }
     pub(super) fn list_chat(&self, r: &Room) -> bool {
@@ -534,11 +536,8 @@ impl Salve {
             let tone = if room.unread > 0 || room.marked_unread { p.fg } else { p.sub };
             if v.mine && !matches!(v.content, PreviewContent::Call(_)) {
                 // Preview não carrega recibos. Só confirme leitura quando a linha do tempo corresponde.
-                let delivery = self
-                    .receipts
-                    .get(&room.id)
-                    .filter(|(stamp, _)| *stamp == v.timestamp_ms)
-                    .map(|(_, delivery)| delivery);
+                let delivery =
+                    self.receipts.get(&room.id).filter(|last| last.matches(v)).map(|last| &last.delivery);
                 let (ic, color) = match delivery {
                     _ if v.pending && !matches!(delivery, Some(Delivery::Failed(_))) => ("clock", tone),
                     Some(Delivery::Read { .. }) => ("check-check", p.accent),
@@ -968,7 +967,7 @@ impl Salve {
                             d.child(pill(r.unread.to_string(), INK, SUN))
                         }),
                     );
-                    let local = self.call.as_ref().filter(|ca| ca.room == channel.id);
+                    let local = self.call.as_deref().filter(|ca| ca.room == channel.id);
                     if voice
                         && let Some(c) = local
                         && let Some(me) = c.participants.first().filter(|v| v.me)
@@ -994,7 +993,7 @@ impl Salve {
                                     d.child(live(t.live))
                                 })
                                 .when(me.deafened, |d| d.child(icon("volume-x", 16., p.sub)))
-                                .when(!ready || !me.microphone, |d| d.child(icon("mic-off", 16., p.bad)))
+                                .when(me.microphone == Some(false), |d| d.child(icon("mic-off", 16., p.bad)))
                                 .when(ready && me.speaking, |d| d.child(icon("audio-lines", 16., p.ok))),
                         );
                     }
@@ -1023,7 +1022,9 @@ impl Salve {
                                 .gap_2()
                                 .child(self.face(&v.person, 28.))
                                 .child(label(name, 14., p.fg).flex_1().truncate())
-                                .when(v.connected && v.share.is_some(), |d| d.child(live(t.live)))
+                                .when(call::transport_ready(c) && v.connected && v.share.is_some(), |d| {
+                                    d.child(live(t.live))
+                                })
                                 .map(|d| self.voice_icons(d, v, call::transport_ready(c))),
                             );
                         }
@@ -1064,19 +1065,20 @@ impl Salve {
                                 .child(self.face(&m.person, 28.))
                                 .child(label(m.person.name.to_string(), 14., p.fg).flex_1().truncate())
                                 .when(
-                                    participant.map_or(m.sharing == Some(true), |v| {
-                                        if v.me {
-                                            self.call
-                                                .as_ref()
-                                                .is_some_and(|c| matches!(c.share, ShareState::On { .. }))
-                                        } else {
-                                            v.share.is_some()
-                                        }
-                                    }),
+                                    local.is_none_or(call::transport_ready)
+                                        && participant.map_or(m.sharing == Some(true), |v| {
+                                            if v.me {
+                                                self.call
+                                                    .as_ref()
+                                                    .is_some_and(|c| matches!(c.share, ShareState::On { .. }))
+                                            } else {
+                                                v.share.is_some()
+                                            }
+                                        }),
                                     |d| d.child(live(t.live)),
                                 )
                                 .when_some(participant, |d, v| {
-                                    self.voice_icons(d, v, local.is_some_and(|c| call::transport_ready(c)))
+                                    self.voice_icons(d, v, local.is_some_and(call::transport_ready))
                                 }),
                             );
                         }

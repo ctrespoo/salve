@@ -49,6 +49,8 @@ pub enum FailureKind {
     DeviceNotFound,
     /// A janela transmitida foi fechada.
     ShareSourceClosed,
+    /// A conexão caiu e a transmissão não pôde voltar.
+    ShareLost,
     ConnectionLost,
     /// O provedor respondeu com erro. A internet está bem.
     ServerUnavailable,

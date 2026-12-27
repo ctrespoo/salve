@@ -281,6 +281,7 @@ impl Salve {
                 }
                 if self.chat.is_none()
                     && self.form.previous_rooms.is_none()
+                    && self.joining().is_none()
                     && self.desk.arriving.is_none()
                     && self.community.is_none()
                     && !self.narrow()
@@ -395,14 +396,35 @@ impl Salve {
                         self.history.reset(t.items.len() + 1)
                     }
 
-                    if let Some(m) = t.items.iter().rev().find_map(|i| match i {
-                        TimelineItem::Message(m) => Some(m),
-                        _ => None,
-                    }) && m.mine
-                    {
-                        self.receipts.insert(t.room.clone(), (m.timestamp_ms, m.delivery.clone()));
-                    } else {
-                        self.receipts.remove(&t.room);
+                    if t.focus.is_none() {
+                        if let Some(m) = t.items.iter().rev().find_map(|i| match i {
+                            TimelineItem::Message(m) => Some(m),
+                            _ => None,
+                        }) && m.mine
+                        {
+                            let voice_ms = match &m.body {
+                                Body::Voice { media, .. } => media.duration_ms,
+                                _ => None,
+                            };
+                            self.receipts.insert(
+                                t.room.clone(),
+                                LastDelivery { at: m.timestamp_ms, delivery: m.delivery.clone(), voice_ms },
+                            );
+                        } else {
+                            self.receipts.remove(&t.room);
+                        }
+                    }
+                    let deleted = |target: &Message| {
+                        t.items.iter().any(|item| matches!(item,TimelineItem::Message(m) if m.body == Body::Deleted && messages::same_message(target,m)))
+                    };
+                    if matches!(&self.compose, Compose::Edit(m, _) if deleted(m)) {
+                        self.cancel_compose(w, cx);
+                        if matches!(self.desk.rejected, Some((Mutation::Edit, ..))) {
+                            self.desk.rejected = None;
+                        }
+                    }
+                    if let Some(queue) = self.failed_posts.get_mut(&t.room) {
+                        queue.retain(|draft| !matches!(&draft.mode,Compose::Edit(m,_) if deleted(m)));
                     }
                     if let Some(Dialog::Message(m) | Dialog::Info(m, _)) = &mut self.dialog
                         && let Some(updated) = t.items.iter().find_map(|item| match item {
@@ -410,7 +432,11 @@ impl Salve {
                             _ => None,
                         })
                     {
-                        *m = updated.clone();
+                        if updated.body == Body::Deleted {
+                            self.close(w, cx)
+                        } else {
+                            *m = updated.clone();
+                        }
                     }
                     self.last_locked = t.items.iter().rposition(messages::locked);
                     self.timeline = Some(t);
@@ -512,7 +538,7 @@ impl Salve {
                 }
                 self.requests.echoed.remove(&request);
                 if result.is_ok()
-                    && let Some((kind, _)) = self.desk.rejected
+                    && let Some((kind, _, _)) = self.desk.rejected
                     && self.requests.jobs.get_mut().iter().any(|j| {
                         j.id == request
                             && matches!(
@@ -551,8 +577,13 @@ impl Salve {
                 match result {
                     Ok(v) => self.outcome(pending, v, w, cx),
                     Err(f) => match pending {
-                        Pending::Change(change) => self.desk.rejected = Some((change, f.kind)),
-                        Pending::Forward => self.desk.rejected = Some((Mutation::Forward, f.kind)),
+                        Pending::Change(change) => {
+                            self.desk.rejected = Some((change, f.kind, self.platform.now_ms() + 6500))
+                        }
+                        Pending::Forward => {
+                            self.desk.rejected =
+                                Some((Mutation::Forward, f.kind, self.platform.now_ms() + 6500))
+                        }
                         Pending::Page(room, forward) => {
                             if let Some(t) = self.timeline.as_mut().filter(|t| t.room == room)
                                 && self
@@ -631,8 +662,13 @@ impl Salve {
                             if self.chat.as_ref() == Some(&room) {
                                 self.desk.to_live = false
                             }
-                            if matches!(draft.mode, Compose::Edit(..)) {
-                                self.desk.rejected = Some((Mutation::Edit, f.kind))
+                            if let Compose::Edit(target, _) = &draft.mode {
+                                if self.timeline.as_ref().is_some_and(|tl| tl.room == room && tl.items.iter().any(|item|
+                                    matches!(item, TimelineItem::Message(m) if m.body == Body::Deleted && messages::same_message(target, m)))) {
+                                    return;
+                                }
+                                self.desk.rejected =
+                                    Some((Mutation::Edit, f.kind, self.platform.now_ms() + 6500))
                             } else {
                                 self.error = Some(f.kind)
                             }
@@ -693,7 +729,8 @@ impl Salve {
                 .space(parent)
                 .is_some_and(|s| s.categories.iter().any(|cat| cat.channels.iter().any(|c| c.id == *id)));
         }
-        self.room(id).is_some() || self.space(id).is_some()
+        self.room(id).is_some_and(|r| r.membership == Membership::Joined)
+            || self.space(id).is_some_and(|s| s.membership == Membership::Joined)
     }
     pub(super) fn outcome(&mut self, op: Pending, v: Outcome, w: &mut Window, cx: &mut Cx) {
         match v {
@@ -894,6 +931,7 @@ impl Salve {
             CaptureDenied => t.no_capture,
             DeviceNotFound => t.no_device,
             ShareSourceClosed => t.source_closed,
+            ShareLost => t.share_lost,
             ConnectionLost => t.lost,
             OpenedElsewhere => t.moved_detail,
             ServerUnavailable => t.server_down,

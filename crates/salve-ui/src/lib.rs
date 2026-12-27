@@ -312,6 +312,26 @@ struct MediaCache {
     bytes: usize,
     generation: u64,
 }
+struct LastDelivery {
+    at: i64,
+    delivery: Delivery,
+    voice_ms: Option<u64>,
+}
+impl LastDelivery {
+    fn matches(&self, preview: &Preview) -> bool {
+        if self.at == preview.timestamp_ms {
+            return true;
+        }
+        // O áudio pode receber outro horário ao terminar o upload. Use só o
+        // último áudio confirmado, com a mesma duração exata, no trecho ao vivo.
+        !preview.pending
+            && preview.mine
+            && self.at.abs_diff(preview.timestamp_ms) < 60_000
+            && matches!(self.delivery, Delivery::Read { .. })
+            && matches!(preview.content, PreviewContent::Voice { duration_ms } if duration_ms != 0 && self.voice_ms == Some(duration_ms))
+    }
+}
+
 struct Salve {
     read_marker: Option<(RoomId, u32, i64)>,
     stream_ended: bool,
@@ -358,7 +378,7 @@ struct Salve {
     chat: Option<RoomId>,
     timeline: Option<Arc<Timeline>>,
     history: ListState,
-    receipts: HashMap<RoomId, (i64, Delivery)>,
+    receipts: HashMap<RoomId, LastDelivery>,
     drafts: HashMap<RoomId, Draft>,
     compose: Compose,
     attachment: Option<Upload>,
@@ -634,7 +654,9 @@ impl Salve {
             }
             let _ = this.update(cx, |s, cx| {
                 s.connection = Connection::Offline;
-                s.error = Some(FailureKind::ConnectionLost);
+                if s.account().is_none() {
+                    s.error = Some(FailureKind::ConnectionLost);
+                }
                 cx.notify()
             });
         })
@@ -756,6 +778,10 @@ impl Salve {
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
         self.update_feedback(cx);
+        if self.desk.rejected.is_some_and(|(_, _, until)| self.platform.now_ms() >= until) {
+            self.desk.rejected = None;
+            cx.notify()
+        }
         if self.unanswered.as_ref().is_some_and(|(_, _, until)| self.platform.now_ms() >= *until) {
             self.unanswered = None;
             cx.notify()
@@ -965,12 +991,13 @@ impl Render for Salve {
                 }),
             )
             .capture_key_down(cx.listener(|s, e: &gpui_kit::KeyDownEvent, w, cx| s.keyboard(e, w, cx)));
+        let mut status = None;
         if !signed {
             root = root.child(self.entry(cx))
         } else {
             if self.connection == Connection::Offline {
-                root = root.child(
-                    row()
+                status = Some(
+                    center()
                         .flex_none()
                         .py_2()
                         .px_4()
@@ -978,32 +1005,17 @@ impl Render for Salve {
                         .bg(rgb(p.tint))
                         .child(icon("wifi-off", 18., p.accent))
                         .child(bold(self.t.offline, 14., p.accent))
-                        .when(!self.small(), |d| d.child(self.t.offline_hint)),
+                        .when(self.width >= 870., |d| {
+                            d.child(label(self.t.offline_hint, 13., p.fg).truncate())
+                        }),
                 )
             }
             if self.dialog.is_none()
                 && let Some(err) = self.error
+                && !(self.connection == Connection::Offline
+                    && matches!(err, FailureKind::Offline | FailureKind::ConnectionLost))
             {
                 root = root.child(self.error_bar(err))
-            }
-            if let Some((action, reason)) = self.desk.rejected {
-                root = root.child(
-                    row()
-                        .flex_none()
-                        .gap_2()
-                        .px_4()
-                        .bg(rgb(p.risk))
-                        .child(icon("circle-alert", 18., p.bad))
-                        .child(
-                            label(format!("{} {}", action.failed(self.t), self.failure(reason)), 14., p.bad)
-                                .flex_1()
-                                .min_w_0(),
-                        )
-                        .child(
-                            self.tool("x", self.t.close, |s, _, _| s.desk.rejected = None)
-                                .id("close-rejected"),
-                        ),
-                );
             }
             if let Some(partial) = &self.desk.partial {
                 let message = self.t.partial_space.replace("{channel}", &partial.missing).replacen(
@@ -1031,8 +1043,8 @@ impl Render for Salve {
                     NotAnswered::Declined => self.t.declined_call,
                     NotAnswered::TimedOut => self.t.unanswered_call,
                 };
-                root = root.child(
-                    row()
+                status = Some(
+                    center()
                         .flex_none()
                         .bg(rgb(p.tint))
                         .px_4()
@@ -1064,10 +1076,21 @@ impl Render for Salve {
                 )
             }
             root = root.child(self.workspace(cx));
+            if let Some((action, reason, _)) = self.desk.rejected {
+                let detail = match reason {
+                    FailureKind::PermissionDenied => self.t.request_refused.to_owned(),
+                    FailureKind::Unexpected => self.t.no_confirmation.to_owned(),
+                    other => self.failure(other),
+                };
+                let text = format!("{} {detail}", action.failed(self.t));
+                root = root.child(self.notice(&text, true))
+            } else if self.connection == Connection::Online && self.waiting_on_mutation() {
+                root = root.child(self.notice(self.t.still_waiting, false))
+            }
         }
         if self.desk.copied_until > 0 {
-            root = root.child(center().flex_none().bg(rgb(p.panel)).child(
-                row().px_4().py_2().gap_2().child(icon("circle-check", 18., p.ok)).child(bold(
+            status = Some(center().flex_none().bg(rgb(p.panel)).child(
+                row().px_4().py_1().gap_2().child(icon("circle-check", 18., p.ok)).child(bold(
                     if self.desk.forwarded { self.t.forwarded } else { self.t.copied },
                     14.,
                     p.fg,
@@ -1090,8 +1113,15 @@ impl Render for Salve {
         if self.saving() {
             root = root.child(div().absolute().inset_0().size_full().occlude().cursor_default())
         }
-        if let Some(feedback) = self.feedback() {
-            root = root.child(feedback)
+        if status.is_none() {
+            status = self.feedback()
+        }
+        if self.platform.kind() != PlatformKind::Windows
+            && self.desk.rejected.is_none()
+            && !self.waiting_on_mutation()
+            && let Some(bar) = status.take()
+        {
+            root = root.child(self.notice_container().child(bar.rounded(px(12.)).shadow_md()));
         }
         if let Some(key) = self.desk.text_menu {
             root = root.child(self.edit_menu(key))
@@ -1110,7 +1140,7 @@ impl Render for Salve {
                 y - 69.
             };
             root = root.child(
-                div().absolute().inset_0().on_children_prepainted(self.video.cover()).child(
+                div().absolute().inset_0().on_children_prepainted(self.video.rounded_cover(9)).child(
                     row()
                         .absolute()
                         .top(px(top.max(4.)))
@@ -1133,7 +1163,7 @@ impl Render for Salve {
         if self.platform.kind() == PlatformKind::Windows {
             col()
                 .size_full()
-                .child(surface::caption(p, self.t, Some(self.desk.maximized)))
+                .child(surface::caption(p, self.t, Some(self.desk.maximized), status))
                 .child(root.flex_1().min_h_0())
         } else {
             root
@@ -1145,6 +1175,28 @@ impl Render for Salve {
 mod tests {
     use super::*;
 
+    #[test]
+    fn voice_receipt_survives_server_timestamp_but_not_a_different_preview() {
+        let last = LastDelivery { at: 20_000, delivery: Delivery::Read { by: 1 }, voice_ms: Some(3021) };
+        let mut v = Preview {
+            timestamp_ms: 22000,
+            pending: false,
+            mine: true,
+            sender: None,
+            content: PreviewContent::Voice { duration_ms: 3021 },
+        };
+        assert!(last.matches(&v));
+        v.pending = true;
+        assert!(!last.matches(&v));
+        v.pending = false;
+        v.timestamp_ms = 120000;
+        assert!(!last.matches(&v));
+        v.timestamp_ms = 22000;
+        v.content = PreviewContent::Voice { duration_ms: 3020 };
+        assert!(!last.matches(&v));
+        v.content = PreviewContent::Image;
+        assert!(!last.matches(&v));
+    }
     #[test]
     fn technical_room_ids_are_not_titles() {
         for name in ["", "  ", "!chat:matrix.org", "!opaque"] {

@@ -188,7 +188,7 @@ const sfu = process.env.SALVE_SFU && {
 
 let browser;
 const openWindow = () => {
-  const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('window.ps1')]);
+  const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('window.ps1')], { windowsHide: true });
   children.push(child);
   return child;
 };
@@ -197,7 +197,7 @@ try {
   await sfu?.start();
   browser = await chromium.launch({
     channel: 'msedge',
-    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-audio-capture=${microphone}`, '--autoplay-policy=no-user-gesture-required'],
+    args: ['--use-fake-device-for-media-stream', '--use-fake-ui-for-media-stream', `--use-file-for-fake-audio-capture=${microphone}`, '--autoplay-policy=no-user-gesture-required', '--mute-audio'],
   });
   const alice = new Native('alice');
   const bob = new Native('bob');
@@ -214,7 +214,8 @@ try {
   }
 
   // Quem roda o teste não precisa ouvir o tom da Web alto.
-  for (const client of [alice, bob, carol]) await client.run(`volume ${wendy.id} 10`);
+  const volume = Number(process.env.SALVE_VOLUME ?? 10);
+  for (const client of [alice, bob, carol]) await client.run(`volume ${wendy.id} ${volume}`);
 
   console.log('--- grupo cifrado');
   const { room } = await alice.run(`group turma ${bob.id} ${carol.id} ${wendy.id}`);
@@ -388,9 +389,7 @@ try {
     check('a chamada volta sozinha', back, alice.call);
     await sleep(5000);
     check('mídia cifrada volta', !!(await frames(alice, wendy, 'camera', 60000)), person(alice, wendy));
-    const resumed = alice.call.share;
-    // Uma reconexão rápida mantém a transmissão; uma nova conexão nunca a recomeça.
-    check('a tela não é capturada de novo', resumed === 'off' || !alice.events.slice(mark).some((e) => e.e === 'call' && e.share === 'off'), resumed);
+    check('a mesma captura volta a ser transmitida', (await alice.until(() => alice.call?.share === 'on', 60000)) && !alice.events.slice(mark).some((e) => e.e === 'call' && e.share === 'off'), alice.call.share);
     await wendy.run('leave');
     await alice.run('leave');
   }
@@ -467,7 +466,7 @@ try {
   await second.wait((e) => e.e === 'session', 60000);
   await second.wait((e) => e.e === 'connection' && e.state === 'Online', 60000);
   await second.until(() => second.last('rooms')?.rooms.some((r) => r.id === room), 60000);
-  await second.run(`volume ${wendy.id} 10`);
+  await second.run(`volume ${wendy.id} ${volume}`);
   await second.run(`call ${room} off off off`);
   const twin = (client) => client.call?.participants?.find((p) => p.name === alice.user && !p.me);
   check('o outro aparelho começa sem volume', await alice.until(() => twin(alice)?.volume === 0) && (await second.until(() => twin(second)?.volume === 0)), [twin(alice), twin(second)]);
@@ -484,12 +483,20 @@ try {
 
   if (proxy) {
     console.log('--- o SFU some durante a chamada e volta');
+    const kept = await findWindow();
+    await alice.run(`share ${kept}`);
+    await alice.until(() => alice.call?.share === 'on');
     let mark = alice.mark();
     proxy.setSfu(false);
     check('queda percebida', !!(await alice.wait((e) => e.e === 'call' && e.phase === 'Reconnecting', 60000, mark)), alice.call);
+    check('a transmissão fica interrompida', await alice.until(() => alice.call?.share === 'interrupted'), alice.call.share);
     await sleep(15000);
     proxy.setSfu(true);
     check('volta sozinha', await alice.until(() => alice.call?.phase === 'Connected', 90000), alice.call);
+    check('e a transmissão volta', await alice.until(() => alice.call?.share === 'on', 60000), alice.call);
+    check('quem assiste a vê de novo', await wendy.until(() => wendy.call?.phase === 'Connected' && !!person(wendy, alice)?.share, 60000), person(wendy, alice));
+    await wendy.run(`watch ${alice.user}`);
+    check('com a tela', magenta((await frames(wendy, alice, 'screen'))?.rgb), {});
     await alice.run('leave');
     await wendy.run('leave');
 

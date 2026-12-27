@@ -9,17 +9,20 @@ use crate::{
     spaces::{SpaceTree, is_call_type},
     timeline,
 };
-use futures_channel::mpsc::UnboundedReceiver;
-use futures_util::{FutureExt, StreamExt, future::OptionFuture, select, stream::FuturesUnordered};
+use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use futures_util::{FutureExt, StreamExt, future::OptionFuture, select};
 use matrix_sdk::{
     Room as SdkRoom, RoomDisplayName, RoomState,
     notification_settings::{IsEncrypted, IsOneToOne, NotificationSettings, RoomNotificationMode},
     ruma::{
-        MilliSecondsSinceUnixEpoch, OwnedRoomId, UserId,
+        MilliSecondsSinceUnixEpoch, OwnedRoomId, OwnedUserId, UserId,
         events::{
-            AnyMessageLikeEventContent, MessageLikeEventType, StateEventType,
+            AnyMessageLikeEventContent, AnySyncMessageLikeEvent, AnySyncTimelineEvent, MessageLikeEventType,
+            StateEventType, SyncMessageLikeEvent,
             room::{
-                history_visibility::HistoryVisibility, join_rules::JoinRule, message::MessageType,
+                history_visibility::HistoryVisibility,
+                join_rules::JoinRule,
+                message::{MessageType, Relation},
                 power_levels::RoomPowerLevels,
             },
         },
@@ -29,8 +32,9 @@ use matrix_sdk::{
 };
 use matrix_sdk_ui::timeline::{LatestEventValue, RoomExt, TimelineItemContent};
 use salve_api::{
-    Access, Encryption, Event, EventId, HistoryAccess, Membership, NotifyMode, Permissions, Person, Presence,
-    Preview, PreviewContent, Room, RoomCall, RoomCallMember, RoomId, RoomKind, UserId as PersonId,
+    Access, CallOutcome, Community, Encryption, Event, EventId, HistoryAccess, Membership, NotifyMode,
+    Permissions, Person, Presence, Preview, PreviewContent, Room, RoomCall, RoomCallMember, RoomId, RoomKind,
+    UserId as PersonId,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -55,7 +59,10 @@ pub(crate) fn watch(ctx: &Ctx, session: &Rc<Session>, changes: UnboundedReceiver
     let info = session.client.room_info_notable_update_receiver();
     let updates = session.client.subscribe_to_all_room_updates();
     let sharing = Rc::clone(&ctx.calls.sharing);
-    session.spawn(ctx, run(Rc::clone(session), sharing, changes, info, updates));
+    // Em tarefa própria: a paginação trava o cache de eventos, que a lista lê para montar as prévias.
+    let (backfills, rooms) = mpsc::unbounded();
+    session.spawn(ctx, backfill(rooms, session.rooms_dirty.clone()));
+    session.spawn(ctx, run(Rc::clone(session), sharing, changes, info, updates, backfills));
 }
 
 #[derive(Default)]
@@ -70,6 +77,7 @@ async fn run(
     mut changes: UnboundedReceiver<Option<OwnedRoomId>>,
     mut info: tokio::sync::broadcast::Receiver<matrix_sdk_base::RoomInfoNotableUpdate>,
     mut updates: tokio::sync::broadcast::Receiver<matrix_sdk::sync::RoomUpdates>,
+    backfills: UnboundedSender<SdkRoom>,
 ) {
     let mut cache = HashMap::<OwnedRoomId, Arc<Room>>::new();
     let mut tree = SpaceTree::default();
@@ -79,8 +87,6 @@ async fn run(
     // Salas com chamada e quando o retrato de cada uma vence.
     let mut expiring = HashMap::<OwnedRoomId, i64>::new();
     let mut dirty = Dirty { all: true, ..Dirty::default() };
-    let mut backfills = FuturesUnordered::new();
-    let permits = Rc::new(Semaphore::new(BACKFILLS));
     // Um só para todos os retratos; também avisa silenciar feito em outro aparelho.
     let settings = session.client.notification_settings().await;
     let mut rules = settings.subscribe_to_changes();
@@ -92,7 +98,6 @@ async fn run(
             });
             let mut expiry: OptionFuture<_> = expiry.into();
             select! {
-                () = backfills.select_next_some() => continue,
                 _ = expiry => {
                     let now = now_ms();
                     expiring.retain(|room, at| {
@@ -160,7 +165,10 @@ async fn run(
         let mut rooms = Vec::with_capacity(sdk_rooms.len());
         let mut alive = HashSet::with_capacity(sdk_rooms.len());
         for room in &sdk_rooms {
-            if !matches!(room.state(), RoomState::Joined | RoomState::Invited) || room.is_space() {
+            if !matches!(room.state(), RoomState::Joined | RoomState::Invited)
+                || room.is_space()
+                || session.joining.borrow().contains_key(room.room_id())
+            {
                 continue;
             }
             let id = room.room_id();
@@ -168,7 +176,8 @@ async fn run(
             if room.state() == RoomState::Joined && !listening.contains(id) {
                 listen_latest(&session, room).await;
                 listening.insert(id.to_owned());
-                backfills.push(backfill_latest(room.clone(), Rc::clone(&permits)));
+                // A tarefa só acaba com a sessão.
+                let _ = backfills.unbounded_send(room.clone());
             }
             if room.state() == RoomState::Joined && held_back(&session, &tree, id, cache.contains_key(id)) {
                 continue;
@@ -217,7 +226,8 @@ async fn run(
             b.active_ms.cmp(&a.active_ms).then_with(|| a.name.cmp(&b.name)).then_with(|| a.id.cmp(&b.id))
         });
 
-        if published_communities.as_ref() != Some(&communities) {
+        let new_communities = published_communities.as_ref() != Some(&communities);
+        if new_communities {
             published_communities = Some(Arc::clone(&communities));
             session.emit(Event::Communities(communities));
         }
@@ -229,7 +239,18 @@ async fn run(
             published_rooms = Some(Arc::clone(&rooms));
             session.emit(Event::Rooms(rooms));
         }
+        if new_communities || !unchanged {
+            publish_listed(&session, published_rooms.as_deref(), published_communities.as_deref());
+        }
     }
+}
+
+/// Avisa quem espera uma entrada aparecer. Depois dos eventos, para o pedido terminar atrás deles.
+fn publish_listed(session: &Session, rooms: Option<&[Arc<Room>]>, communities: Option<&[Arc<Community>]>) {
+    let rooms = rooms.into_iter().flatten().map(|room| (&room.id, &room.membership));
+    let communities = communities.into_iter().flatten().map(|space| (&space.id, &space.membership));
+    let joined = rooms.chain(communities).filter(|(_, membership)| **membership == Membership::Joined);
+    session.listed.send_replace(joined.map(|(id, _)| id.clone()).collect());
 }
 
 /// Quando esta conta entrou. O convite chega sem hora: vale o momento em que apareceu.
@@ -250,14 +271,21 @@ async fn listen_latest(session: &Session, room: &SdkRoom) {
     }
 }
 
+async fn backfill(rooms: UnboundedReceiver<SdkRoom>, dirty: UnboundedSender<Option<OwnedRoomId>>) {
+    let permits = Semaphore::new(BACKFILLS);
+    rooms.for_each_concurrent(None, |room| backfill_latest(room, &permits, dirty.clone())).await;
+}
+
 /// O SDK só procura a última mensagem no que já carregou: se os últimos eventos da sala não são
 /// mensagens, busca um pouco do histórico para a lista não ficar sem prévia.
-async fn backfill_latest(room: SdkRoom, permits: Rc<Semaphore>) {
+async fn backfill_latest(room: SdkRoom, permits: &Semaphore, dirty: UnboundedSender<Option<OwnedRoomId>>) {
     for _ in 0..3 {
         // Tempo para a prévia do que já está no aparelho ser calculada.
         sleep(LATEST_WAIT).await;
         let Ok(_permit) = permits.acquire().await else { return };
-        if !matches!(RoomExt::latest_event(&room).await, LatestEventValue::None) {
+        // A própria entrada ou o convite ocupam a última posição do SDK sem serem mensagem.
+        if last_message(&room).await.is_some() {
+            let _ = dirty.unbounded_send(Some(room.room_id().to_owned()));
             return;
         }
         let client = room.client();
@@ -265,7 +293,10 @@ async fn backfill_latest(room: SdkRoom, permits: Rc<Semaphore>) {
         let Ok((events, _handles)) = cache.room(room.room_id()).await else { return };
         match events.pagination().run_backwards_once(50).await {
             Ok(outcome) if !outcome.reached_start => {}
-            Ok(_) => return,
+            Ok(_) => {
+                let _ = dirty.unbounded_send(Some(room.room_id().to_owned()));
+                return;
+            }
             Err(error) => {
                 log::debug!("histórico de {} indisponível: {error}", room.room_id());
                 return;
@@ -516,9 +547,9 @@ pub(crate) async fn preview_of(
     timeline::preview_content(content, &names)
 }
 
-/// A última mensagem na fila de envio. Vale sobre o que o SDK guarda, que ao reabrir o aplicativo
-/// esquece o que ainda não saiu.
-async fn unsent(session: &Session, room: &SdkRoom, me: &UserId) -> Option<Preview> {
+/// A última mensagem na fila de envio e se ela está parada atrás de uma recusa. Vale sobre o que o
+/// SDK guarda, que ao reabrir o aplicativo esquece o que ainda não saiu.
+async fn unsent(session: &Session, room: &SdkRoom, me: &UserId) -> Option<(Preview, bool)> {
     let echoes = queue::pending(room).await;
     let echo = echoes.iter().rev().find(|echo| queue::is_message(echo))?;
     let LocalEchoContent::Event { serialized_event, .. } = &echo.content else { return None };
@@ -530,29 +561,102 @@ async fn unsent(session: &Session, room: &SdkRoom, me: &UserId) -> Option<Previe
         AnyMessageLikeEventContent::Sticker(_) => PreviewContent::Image,
         _ => return None,
     };
-    Some(Preview {
+    let preview = Preview {
         mine: true,
         sender: Some(person(session, room, me).await),
         content,
         timestamp_ms: i64::from(queue::send_handle(echo).created_at.0),
         pending: true,
+    };
+    Some((preview, echoes.iter().any(queue::refused)))
+}
+
+/// A mensagem mais nova entre os eventos carregados, com a última edição dela.
+async fn last_message(room: &SdkRoom) -> Option<(OwnedUserId, MilliSecondsSinceUnixEpoch, Last)> {
+    use AnySyncMessageLikeEvent as Like;
+    let (cache, _handles) = queue::event_cache(room).await.ok()?;
+    let mut edits = HashMap::new();
+    for event in cache.events().await.ok()?.iter().rev() {
+        let Ok(AnySyncTimelineEvent::MessageLike(like)) = event.raw().deserialize() else { continue };
+        let last = match &like {
+            Like::RoomMessage(SyncMessageLikeEvent::Original(message)) => {
+                if let Some(Relation::Replacement(edit)) = &message.content.relates_to {
+                    let key = (edit.event_id.clone(), message.sender.clone());
+                    edits.entry(key).or_insert_with(|| edit.new_content.msgtype.clone());
+                    continue;
+                }
+                let key = (message.event_id.clone(), message.sender.clone());
+                Last::Message(edits.remove(&key).unwrap_or_else(|| message.content.msgtype.clone()))
+            }
+            Like::RoomMessage(SyncMessageLikeEvent::Redacted(_)) => Last::Other(PreviewContent::Deleted),
+            Like::RoomEncrypted(SyncMessageLikeEvent::Original(_)) => {
+                Last::Other(PreviewContent::Undecryptable)
+            }
+            Like::Sticker(SyncMessageLikeEvent::Original(_)) => Last::Other(PreviewContent::Image),
+            Like::CallInvite(_) | Like::RtcNotification(_) => {
+                Last::Other(PreviewContent::Call(CallOutcome::Started))
+            }
+            _ => continue,
+        };
+        return Some((like.sender().to_owned(), like.origin_server_ts(), last));
+    }
+    None
+}
+
+enum Last {
+    Message(MessageType),
+    Other(PreviewContent),
+}
+
+/// A prévia tirada dos eventos carregados, para quando o que o SDK guarda não serve.
+async fn loaded(session: &Session, room: &SdkRoom, me: &UserId) -> Option<Preview> {
+    let (sender, timestamp, last) = last_message(room).await?;
+    let content = match last {
+        Last::Message(kind) => {
+            let names = link_names(session, room, &kind).await;
+            timeline::message_preview(&kind, &names)
+        }
+        Last::Other(content) => content,
+    };
+    Some(Preview {
+        mine: sender == me,
+        sender: Some(person(session, room, &sender).await),
+        content,
+        timestamp_ms: i64::from(timestamp.0),
+        pending: false,
     })
 }
 
 async fn preview(session: &Session, room: &SdkRoom) -> Option<Preview> {
     let me = session.client.user_id()?;
-    if let Some(preview) = unsent(session, room, me).await {
-        return Some(preview);
+    if let Some((mine, stuck)) = unsent(session, room, me).await {
+        // Uma recusada fica na fila até a pessoa decidir: o que chegou depois dela vale mais.
+        let newer = if stuck { loaded(session, room, me).await } else { None };
+        return Some(newer.filter(|newer| newer.timestamp_ms > mine.timestamp_ms).unwrap_or(mine));
     }
-    let (sender, content, timestamp) = match RoomExt::latest_event(room).await {
-        LatestEventValue::Remote { sender, content, timestamp, .. } => (sender, content, timestamp),
-        LatestEventValue::Local { sender, content, timestamp, .. } => (sender, content, timestamp),
-        LatestEventValue::RemoteInvite { .. } | LatestEventValue::None => return None,
+    let (sender, content, timestamp, local) = match RoomExt::latest_event(room).await {
+        LatestEventValue::Remote { sender, content, timestamp, .. } => (sender, content, timestamp, false),
+        LatestEventValue::Local { sender, content, timestamp, .. } => (sender, content, timestamp, true),
+        LatestEventValue::RemoteInvite { .. } | LatestEventValue::None => {
+            return loaded(session, room, me).await;
+        }
     };
+    // Entrada na sala e outros eventos de estado: vale a mensagem anterior.
+    let Some(content) = preview_of(session, room, &content).await else {
+        return loaded(session, room, me).await;
+    };
+    // O enviado há pouco ainda leva a hora deste aparelho; o que voltou do provedor, a dele.
+    if local
+        && let Some(echoed) = loaded(session, room, me).await
+        && echoed.mine
+        && echoed.content == content
+    {
+        return Some(echoed);
+    }
     Some(Preview {
         mine: sender == me,
         sender: Some(person(session, room, &sender).await),
-        content: preview_of(session, room, &content).await?,
+        content,
         timestamp_ms: i64::from(timestamp.0),
         pending: false,
     })

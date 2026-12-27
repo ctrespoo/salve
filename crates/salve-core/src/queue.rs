@@ -24,6 +24,9 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 
 /// Pausa antes de religar a fila de uma sala depois de um erro passageiro.
 const RESUME: Duration = Duration::from_secs(5);
+/// Erros do provedor seguidos até desistir do que não é mensagem: sem isso, uma reação travada
+/// seguraria para sempre tudo que está atrás dela.
+const ATTEMPTS: u8 = 3;
 
 /// Pedidos da interface que esperam o provedor responder.
 #[derive(Default)]
@@ -137,6 +140,19 @@ async fn clear_refused(session: &Session, room: &SdkRoom, failure: &Failure) {
     }
 }
 
+/// Desfaz um pedido que o provedor não consegue atender. Mensagem fica: a pessoa decide.
+async fn give_up(session: &Session, room: &SdkRoom, id: &TransactionId, failure: Failure) {
+    let echoes = pending(room).await;
+    let Some(echo) = echoes.iter().find(|echo| echo.transaction_id == id && !is_message(echo)) else {
+        return;
+    };
+    match send_handle(echo).abort().await {
+        Ok(true) => session.waiters.finish(id, Err(failure)),
+        Ok(false) => {}
+        Err(error) => log::warn!("pedido sem resposta continua na fila de {}: {error}", room.room_id()),
+    }
+}
+
 /// Confere a fila inteira, na abertura e depois de perder avisos: desfaz as recusas guardadas e
 /// responde os pedidos cujo envio já saiu dela.
 async fn reconcile(session: &Session) {
@@ -161,12 +177,16 @@ pub(crate) async fn watch(session: Rc<Session>, mut updates: Receiver<SendQueueU
     reconcile(&session).await;
     // Salas com a fila desligada por um erro passageiro, à espera de religar.
     let mut paused = FuturesUnordered::new();
+    let mut failures = HashMap::<OwnedTransactionId, u8>::new();
     loop {
         let update = select! {
             update = updates.recv().fuse() => update,
             room = paused.select_next_some() => {
                 let room: SdkRoom = room;
                 room.send_queue().set_enabled(true);
+                // Em reenvio: o que mostrava a falha volta a "enviando".
+                session.stopped.borrow_mut().remove(room.room_id());
+                session.timelines.refresh();
                 continue;
             }
         };
@@ -181,12 +201,22 @@ pub(crate) async fn watch(session: Rc<Session>, mut updates: Receiver<SendQueueU
         match update {
             RoomSendQueueUpdate::SentEvent { transaction_id, .. }
             | RoomSendQueueUpdate::CancelledLocalEvent { transaction_id } => {
+                failures.remove(&transaction_id);
                 session.waiters.finish(&transaction_id, Ok(()));
             }
             RoomSendQueueUpdate::SendError { transaction_id, error, is_recoverable } => {
                 log::warn!("envio pendente em {room_id}: {error}");
                 let Some(room) = session.client.get_room(&room_id) else { continue };
                 if is_recoverable {
+                    session.stopped.borrow_mut().insert(room_id.clone());
+                    if error::kind(&error) == FailureKind::ServerUnavailable {
+                        let failed = failures.entry(transaction_id.clone()).or_default();
+                        *failed = failed.saturating_add(1);
+                        if *failed >= ATTEMPTS {
+                            let failure = Failure::new(FailureKind::ServerUnavailable, error.to_string());
+                            give_up(&session, &room, &transaction_id, failure).await;
+                        }
+                    }
                     paused.push(async move {
                         sleep(RESUME).await;
                         room

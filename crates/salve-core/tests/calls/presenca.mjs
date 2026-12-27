@@ -4,7 +4,7 @@
 //   powershell -File infra/dev/up.ps1
 //   cargo build -p salve-core --example call_client
 //   cargo build -p salve-core --example call_web --target wasm32-unknown-unknown
-//   node crates/salve-core/tests/calls/presenca.mjs lenta semadiada queda parada erros sfu volta entrando midia toque tela outra
+//   node crates/salve-core/tests/calls/presenca.mjs lenta semadiada queda parada erros sfu volta entrando midia toque tela transmissao outra
 //
 // Deixe `outra` por último: ela copia o aparelho de quem os demais cenários usam. PERFIS=n limita os
 // perfis de atraso de `lenta`. Variáveis de `run.mjs`: CARGO_TARGET_DIR, SALVE_PLAYWRIGHT, VERBOSE.
@@ -242,6 +242,34 @@ async function stay(label, ana, bia, eye, room, ms = 60000) {
   await sleep(2000);
 }
 
+// Repassa o SFU por uma porta própria, para derrubá-lo sem tocar no contêiner compartilhado.
+function sfuPipe() {
+  let down = false;
+  const open = new Set();
+  const cut = () => {
+    down = true;
+    for (const socket of open) socket.destroy();
+  };
+  const server = createTcpServer((client) => {
+    if (down) return client.destroy();
+    const up = connect(17980, '127.0.0.1');
+    for (const [a, b] of [[client, up], [up, client]]) {
+      open.add(a);
+      a.on('error', () => {}).on('close', () => { open.delete(a); b.destroy(); });
+      a.pipe(b);
+    }
+  }).listen(18764);
+  rules.sfu = 'ws://localhost:18764';
+  return { cut, restore: () => { down = false; }, close: () => { server.close(); cut(); } };
+}
+
+// Uma janela para transmitir, que fica fora da tela.
+function shareWindow() {
+  const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('window.ps1')], { stdio: 'ignore', windowsHide: true });
+  children.push(child);
+  return child;
+}
+
 const scenarios = {
   async lenta({ ana, bia, eye, room }) {
     for (const [label, up, down] of [
@@ -364,17 +392,7 @@ const scenarios = {
     await sleep(3000);
   },
   async sfu({ ana, bia, eye, room }) {
-    let down = false;
-    const open = new Set();
-    const pipe = createTcpServer((client) => {
-      if (down) return client.destroy();
-      const up = connect(17980, '127.0.0.1');
-      for (const [a, b] of [[client, up], [up, client]]) {
-        open.add(a);
-        a.on('error', () => {}).on('close', () => { open.delete(a); b.destroy(); });
-        a.pipe(b);
-      }
-    }).listen(18764);
+    const pipe = sfuPipe();
     rules.sfu = 'ws://localhost:18764';
     await bia.run('call ' + room + ' off off off');
     await ana.run('call ' + room + ' off off off');
@@ -382,11 +400,10 @@ const scenarios = {
     await sleep(3000);
     for (const seconds of [3, 45]) {
       const from = ana.mark(), seen = eye.changes.length, biaSeen = () => person(ana, bia)?.connected;
-      down = true;
-      for (const socket of open) socket.destroy();
+      pipe.cut();
       const lost = await ana.wait((e) => e.e === 'call' && e.phase === 'Reconnecting', 30000, from);
       await sleep(seconds * 1000);
-      down = false;
+      pipe.restore();
       const back = await ana.until(() => ana.call?.phase === 'Connected', 90000);
       await sleep(5000);
       check('SFU fora por ' + seconds + ' s: reconecta', !!lost && back, phases(ana, from));
@@ -398,7 +415,6 @@ const scenarios = {
     await bia.run('leave');
     check('quem sai depois da queda some', await ana.until(() => !person(ana, bia), 20000), ana.call?.participants?.length);
     pipe.close();
-    for (const socket of open) socket.destroy();
     clear();
   },
   async volta({ ana, bia, eye, room }) {
@@ -511,6 +527,100 @@ const scenarios = {
       await sleep(3000);
     }
     console.log('mensagens da conversa:', JSON.stringify([ana, web].map((c) => c.events.filter((e) => e.e === 'failed' || e.e === 'message'))));
+    eye.close();
+  },
+  async transmissao({ ana, bia }) {
+    const web = await new Web('wanda').start();
+    for (const c of [ana, bia]) await c.run('volume ' + web.id + ' 0');
+    const eye = await watcher();
+    const room = await roomWith(ana, [web], eye);
+    const pipe = sfuPipe();
+    const window_ = shareWindow();
+
+    // O microfone falso da Web fica ligado: quem chega não pode vê-la muda nem por um instante.
+    await web.run('call ' + room + ' off on off');
+    slow(fixed(0), fixed(4000));
+    let from = ana.mark();
+    await ana.fire('call ' + room + ' off off off');
+    await ana.until(() => person(ana, web)?.mic === true, 90000);
+    // Só o atraso: `clear` também desfaria o desvio para o repassador do SFU.
+    slow(fixed(0), fixed(0));
+    const mics = (who) => ana.events.slice(from).filter((e) => e.e === 'call').map((e) => e.participants?.find(who)?.mic).filter((v) => v !== undefined);
+    check('o outro nunca aparece mudo enquanto eu entro', person(ana, web)?.mic === true && !mics((p) => p.name === web.user).includes(false), mics((p) => p.name === web.user));
+    await ana.until(() => me(ana)?.mic === false, 60000);
+    check('o meu microfone só é dito depois de conectar', mics((p) => p.me)[0] === null && me(ana)?.mic === false, mics((p) => p.me));
+
+    await web.page.evaluate(() => {
+      document.body.style.background = 'rgb(255,0,255)';
+      const ask = navigator.mediaDevices.getDisplayMedia.bind(navigator.mediaDevices);
+      window.asked = 0;
+      navigator.mediaDevices.getDisplayMedia = (options) => { window.asked += 1; return ask(options); };
+    });
+    let source;
+    for (let attempt = 0; attempt < 20 && !source; attempt++) {
+      await sleep(1000);
+      await ana.run('sources');
+      await sleep(1000);
+      source = ana.last('sources')?.sources.find((s) => s.title === 'salve-rtc-window')?.id;
+    }
+    from = ana.mark();
+    let webFrom = web.mark();
+    await ana.run('share ' + source);
+    await web.page.click('#go');
+    await web.run('share -');
+    check('os dois transmitem', (await ana.until(() => ana.call?.share === 'on')) && (await web.until(() => web.call?.share === 'on')), { ana: ana.call?.share, web: web.call?.share, problema: [ana.call?.problem, web.call?.problem] });
+    const states = (client, since) => client.events.slice(since).filter((e) => e.e === 'call' && e.share).map((e) => e.share).filter((s, i, a) => s !== a[i - 1]);
+    const trail = (client, since) => client.events.slice(since).filter((e) => e.e === 'call').map((e) => e.phase + '/' + e.share).filter((s, i, a) => s !== a[i - 1]);
+    check('antes de publicar é Starting', [states(ana, from), states(web, webFrom)].every((s) => s.join().endsWith('starting,on')), [trail(ana, from), trail(web, webFrom)]);
+
+    const watchBoth = async (label) => {
+      await ana.until(() => person(ana, web)?.share, 30000);
+      await web.until(() => person(web, ana)?.share, 30000);
+      const mark = ana.mark();
+      await ana.run('watch ' + web.user);
+      await web.run('watch ' + ana.user);
+      const seen = await ana.wait((e) => e.e === 'frame' && e.who === web.user && e.kind === 'screen', 30000, mark);
+      let sample;
+      for (let attempt = 0; attempt < 30 && !(sample?.frames > 0); attempt++) {
+        const track = person(web, ana)?.share;
+        sample = track && (await web.sample(track));
+        await sleep(500);
+      }
+      check(label + ': o Windows vê a tela da Web', !!seen && !person(ana, web).undecryptable, seen);
+      check(label + ': a Web vê a janela do Windows', sample?.frames > 0 && sample.rgb[0] > 200 && sample.rgb[1] < 80, sample);
+    };
+    await watchBoth('antes');
+
+    for (const seconds of [3, 45]) {
+      const label = 'SFU fora por ' + seconds + ' s';
+      from = ana.mark();
+      webFrom = web.mark();
+      pipe.cut();
+      const cutAt = [ana.mark(), web.mark()];
+      const lost = await ana.wait((e) => e.e === 'call' && e.phase === 'Reconnecting', 30000, from);
+      await web.wait((e) => e.e === 'call' && e.phase === 'Reconnecting', 30000, webFrom);
+      await sleep(seconds * 1000);
+      const down = [ana, web].map((c) => ({ phase: c.call?.phase, share: c.call?.share, watching: c.call?.watching, others: c.call?.participants.filter((p) => !p.me).map((p) => [p.share, p.mic]) }));
+      check(label + ': interrompida, sem prometer a de ninguém', !!lost && down.every((s) => s.share === 'interrupted' && !s.watching && s.others.every(([share, mic]) => !share && mic !== false)), [down, trail(ana, cutAt[0]), trail(web, cutAt[1])]);
+      pipe.restore();
+      const back = (await ana.until(() => ana.call?.phase === 'Connected' && ana.call.share === 'on', 120000)) && (await web.until(() => web.call?.phase === 'Connected' && web.call.share === 'on', 120000));
+      check(label + ': a mesma captura volta', back && !states(ana, from).includes('off') && !states(web, webFrom).includes('off'), [states(ana, from), states(web, webFrom), ana.call?.problem, web.call?.problem]);
+      await watchBoth(label);
+    }
+    check('a Web não pede a tela outra vez', (await web.page.evaluate(() => window.asked)) === 1, await web.page.evaluate(() => window.asked));
+
+    // Sem a janela não há o que republicar.
+    from = ana.mark();
+    pipe.cut();
+    await ana.until(() => ana.call?.share === 'interrupted');
+    window_.kill();
+    await sleep(3000);
+    pipe.restore();
+    await ana.until(() => ana.call?.phase === 'Connected' && ana.call.share === 'off', 120000);
+    check('captura perdida durante a queda: Off com o motivo', ana.call?.share === 'off' && !!ana.call.problem, [states(ana, from), ana.call?.problem]);
+    for (const c of [web, ana]) await c.run('leave');
+    pipe.close();
+    clear();
     eye.close();
   },
   async tela({ ana, bia }) {

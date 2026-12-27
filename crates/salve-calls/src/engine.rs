@@ -98,6 +98,8 @@ pub enum EngineEvent {
     Microphone(bool),
     /// A própria câmera: a faixa serve para mostrar a prévia.
     Camera(Option<TrackId>),
+    /// Uma queda deixa [`ShareState::Interrupted`] sem encerrar a captura, que é publicada de novo
+    /// quando a conexão volta. [`CallEngine::leave`] encerra.
     Share(ShareState),
     SharePicker(SharePicker),
     Devices(MediaDevices),

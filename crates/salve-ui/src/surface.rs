@@ -40,7 +40,7 @@ pub(super) struct Desk {
     pub result_error: Option<FailureKind>,
     pub collapsed: HashSet<(RoomId, Option<RoomId>, String)>,
     pub failure: Option<(RoomId, Failure)>,
-    pub rejected: Option<(Mutation, FailureKind)>,
+    pub rejected: Option<(Mutation, FailureKind, i64)>,
     pub partial: Option<events::PartialSpace>,
     pub failed_voice: Vec<(RoomId, Recording, Option<MessageId>)>,
     pub preview_seq: u64,
@@ -104,7 +104,7 @@ impl Desk {
         }
     }
 }
-pub(super) fn caption(p: Palette, t: &'static Texts, max: Option<bool>) -> Div {
+pub(super) fn caption(p: Palette, t: &'static Texts, max: Option<bool>, status: Option<Div>) -> Div {
     use WindowControlArea::*;
     row()
         .w_full()
@@ -112,7 +112,15 @@ pub(super) fn caption(p: Palette, t: &'static Texts, max: Option<bool>) -> Div {
         .h(px(34.))
         .bg(rgb(p.side))
         .child(
-            row().window_control_area(Drag).h_full().flex_1().pl_4().gap_2().child(bold("Salve", 14., p.fg)),
+            row()
+                .window_control_area(Drag)
+                .h_full()
+                .flex_1()
+                .pl_4()
+                .gap_2()
+                .min_w_0()
+                .child(bold("Salve", 14., p.fg))
+                .children(status.map(|bar| bar.min_w_0().flex_1().overflow_hidden())),
         )
         .children(
             [
@@ -217,16 +225,16 @@ impl Salve {
         let left = x.min(self.width - width - 8.).max(8.);
         let available = self.height - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
         let above = emoji || y > available * 0.5 && y + height > available - 10.;
-        let height = height.min(if above { y - 11. } else { available - y - 11. }).max(144.);
         let fixed = !editing
             && matches!(self.dialog, Some(Dialog::Forward(_) | Dialog::Person(_) | Dialog::React(_)));
-        let height = if fixed {
+        let height = if emoji {
+            height.min((y - 11.).max(144.))
+        } else if fixed {
             (available - 16.).min(if matches!(self.dialog, Some(Dialog::Person(_))) { 570. } else { 544. })
         } else {
             height
         };
-        let y =
-            if fixed { if above { y.max(height + 11.) } else { y.min(available - height - 11.) } } else { y };
+        let y = if above { y.max(height + 11.) } else { y.min(available - height - 11.) };
         let weak = self.weak.clone();
         let cancel = move |_: &MouseDownEvent, w: &mut Window, cx: &mut App| {
             cx.stop_propagation();
@@ -238,7 +246,7 @@ impl Salve {
             });
         };
         div()
-            .on_children_prepainted(self.video.cover())
+            .on_children_prepainted(self.video.rounded_cover(15))
             .absolute()
             .inset_0()
             .size_full()
@@ -268,9 +276,7 @@ impl Salve {
                     .shadow_xl()
                     .border_1()
                     .border_color(rgb(p.line))
-                    .when(self.platform.kind() != PlatformKind::Web || self.call.is_none(), |d| {
-                        d.rounded(px(15.))
-                    })
+                    .rounded(px(15.))
                     .p_2()
                     .when(!name.is_empty(), |d| {
                         d.child(self.title(name, 16.).truncate().mx_3().my_2().flex_none())

@@ -15,7 +15,7 @@ use libwebrtc::{
     video_source::{RtcVideoSource, native::NativeVideoSource},
 };
 use livekit::{
-    DataPacket, DisconnectReason, Room, RoomError, RoomEvent, RoomOptions,
+    ConnectionState, DataPacket, DisconnectReason, Room, RoomError, RoomEvent, RoomOptions,
     e2ee::{
         E2eeOptions, EncryptionType,
         key_provider::{KeyDerivationAlgorithm, KeyProvider, KeyProviderOptions},
@@ -75,6 +75,7 @@ pub(super) enum Msg {
     CameraOpened(u64, Box<camera::Opened>),
     CameraLost(u64, Failure),
     ShareFrame(u64, NativeVideoSource, Arc<str>),
+    ResumeShare,
     ShareEnded(u64, Failure),
     AudioLost(Direction, Failure),
 }
@@ -143,6 +144,11 @@ struct Share {
     title: Arc<str>,
     target: Option<super::loopback::Target>,
     audio: ShareAudio,
+    /// As fontes sobrevivem a uma queda: é delas que saem as faixas novas.
+    source: Option<NativeVideoSource>,
+    sound_source: Option<NativeAudioSource>,
+    /// Já caiu uma vez: se não voltar, a transmissão foi perdida.
+    interrupted: bool,
     video: Option<TrackSid>,
     sound: Option<TrackSid>,
 }
@@ -381,8 +387,15 @@ impl Actor {
                 }
             }
             Msg::ShareFrame(generation, source, title) => {
-                self.publish_share(generation, source, title).await;
+                if let Some(share) = &mut self.share
+                    && share.generation == generation
+                {
+                    share.source = Some(source);
+                    share.title = title;
+                    self.publish_share().await;
+                }
             }
+            Msg::ResumeShare => self.publish_share().await,
             Msg::ShareEnded(generation, failure) => {
                 if self.share.as_ref().is_some_and(|share| share.generation == generation) {
                     self.stop_share().await;
@@ -489,6 +502,7 @@ impl Actor {
             if self.camera_wanted && self.camera.is_none() {
                 self.start_camera();
             }
+            self.publish_share().await;
         }
     }
 
@@ -515,6 +529,12 @@ impl Actor {
         }
         if link.publish {
             self.stop_local();
+            // Uma queda não encerra a transmissão; sair ou trocar de conexão, sim.
+            if failure.is_some() {
+                self.interrupt_share();
+            } else {
+                self.discard_share();
+            }
         }
         if let Some(room) = link.room {
             self.close(room);
@@ -524,7 +544,7 @@ impl Actor {
         self.emit(EngineEvent::Disconnected { connection: connection.clone(), failure, duplicate });
     }
 
-    /// Para microfone, câmera e tela. Nada recomeça sem um novo pedido.
+    /// Para microfone e câmera. Nada recomeça sem um novo pedido.
     fn stop_local(&mut self) {
         self.microphone_wanted = false;
         self.camera_wanted = false;
@@ -537,16 +557,32 @@ impl Actor {
             }
             self.emit(EngineEvent::Camera(None));
         }
-        if let Some(share) = self.share.take() {
-            if let Some(sid) = share.video {
-                self.frames.remove(&track_id(&sid));
-            }
-            self.emit(EngineEvent::Share(ShareState::Off));
+    }
+
+    /// Esquece a transmissão sem retirar as faixas: a conexão já não existe.
+    fn discard_share(&mut self) {
+        let Some(share) = self.share.take() else { return };
+        if let Some(sid) = share.video {
+            self.frames.remove(&track_id(&sid));
         }
+        self.emit(EngineEvent::Share(ShareState::Off));
+    }
+
+    /// A captura continua e as faixas voltam a ser publicadas quando houver onde.
+    fn interrupt_share(&mut self) {
+        let Some(share) = &mut self.share else { return };
+        share.interrupted = true;
+        share.sound = None;
+        *share.preview.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        if let Some(sid) = share.video.take() {
+            self.frames.remove(&track_id(&sid));
+        }
+        self.emit(EngineEvent::Share(ShareState::Interrupted));
     }
 
     fn leave(&mut self) {
         self.stop_local();
+        self.discard_share();
         self.deafened = false;
         let connections: Vec<_> = self.links.keys().cloned().collect();
         for connection in connections {
@@ -732,6 +768,10 @@ impl Actor {
             RoomEvent::Reconnected => {
                 self.apply_sender_key();
                 self.emit(EngineEvent::Reconnected(connection));
+                // Uma transmissão que não pôde ser publicada durante a reconexão.
+                if publishing {
+                    let _ = self.inbox.send(Msg::ResumeShare);
+                }
             }
             RoomEvent::DataReceived { payload, topic, participant: Some(participant), .. }
                 if topic.as_deref() == Some(STATE_TOPIC) =>
@@ -1158,6 +1198,9 @@ impl Actor {
                     title: Arc::from(""),
                     target,
                     audio,
+                    source: None,
+                    sound_source: None,
+                    interrupted: false,
                     video: None,
                     sound: None,
                 });
@@ -1169,10 +1212,16 @@ impl Actor {
         }
     }
 
-    async fn publish_share(&mut self, generation: u64, source: NativeVideoSource, title: Arc<str>) {
-        match &mut self.share {
-            Some(share) if share.generation == generation => share.title = title,
-            _ => return,
+    /// Publica o que está capturado e ainda não tem faixa, na chegada do primeiro quadro e na volta
+    /// de uma queda.
+    async fn publish_share(&mut self) {
+        let Some(source) =
+            self.share.as_ref().filter(|share| share.video.is_none()).and_then(|share| share.source.clone())
+        else {
+            return;
+        };
+        if self.publishing().is_none() {
+            return;
         }
         let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
         let options = TrackPublishOptions {
@@ -1189,35 +1238,56 @@ impl Actor {
         };
         let sid = match self.publish(LocalTrack::Video(track), options).await {
             Ok(sid) => sid,
+            // Caiu no meio da publicação: fica para a volta.
+            Err(_)
+                if self
+                    .publishing()
+                    .is_none_or(|room| room.connection_state() != ConnectionState::Connected) =>
+            {
+                return self.interrupt_share();
+            }
             Err(failure) => {
+                let lost = self.share.as_ref().is_some_and(|share| share.interrupted);
                 self.stop_share().await;
-                return self.problem(failure);
+                return self.problem(if lost {
+                    Failure::new(FailureKind::ShareLost, failure.detail)
+                } else {
+                    failure
+                });
             }
         };
         let Some(share) = &mut self.share else { return };
         self.frames.open(track_id(&sid));
         *share.preview.lock().unwrap_or_else(PoisonError::into_inner) = Some(track_id(&sid));
         share.video = Some(sid);
-        let (target, wanted) = (share.target, share.audio);
-        match target {
-            Some(target) => self.publish_share_audio(target).await,
-            None => {
-                share.audio = ShareAudio::None;
-                if wanted != ShareAudio::None {
+        self.publish_share_audio().await;
+        self.emit_share();
+    }
+
+    async fn publish_share_audio(&mut self) {
+        let Some(share) = &mut self.share else { return };
+        let source = match (&share.sound_source, share.target) {
+            (Some(source), _) => Ok(source.clone()),
+            (None, Some(target)) => {
+                let source = NativeAudioSource::new(AudioSourceOptions::default(), audio::RATE, 2, 100);
+                audio::share_audio(target, source.clone(), tokio::runtime::Handle::current()).map(|capture| {
+                    share.audio_capture = Some(capture);
+                    share.sound_source = Some(source.clone());
+                    source
+                })
+            }
+            (None, None) => {
+                if std::mem::replace(&mut share.audio, ShareAudio::None) != ShareAudio::None {
                     self.problem(Failure::new(
                         FailureKind::CaptureDenied,
                         "não há como capturar o som desta fonte",
                     ));
                 }
+                return;
             }
-        }
-        self.emit_share();
-    }
-
-    async fn publish_share_audio(&mut self, target: super::loopback::Target) {
-        let source = NativeAudioSource::new(AudioSourceOptions::default(), audio::RATE, 2, 100);
-        let published = match audio::share_audio(target, source.clone(), tokio::runtime::Handle::current()) {
-            Ok(capture) => {
+        };
+        let published = match source {
+            Ok(source) => {
                 let track =
                     LocalAudioTrack::create_audio_track("screen-audio", RtcAudioSource::Native(source));
                 let options = TrackPublishOptions {
@@ -1226,19 +1296,18 @@ impl Actor {
                     red: false,
                     ..Default::default()
                 };
-                self.publish(LocalTrack::Audio(track), options).await.map(|sid| (capture, sid))
+                self.publish(LocalTrack::Audio(track), options).await
             }
             Err(failure) => Err(failure),
         };
         let Some(share) = &mut self.share else { return };
         match published {
-            Ok((capture, sid)) => {
-                share.audio_capture = Some(capture);
-                share.sound = Some(sid);
-            }
+            Ok(sid) => share.sound = Some(sid),
             // A tela segue sem som; o motivo é informado.
             Err(failure) => {
                 share.audio = ShareAudio::None;
+                share.audio_capture = None;
+                share.sound_source = None;
                 self.problem(failure);
             }
         }

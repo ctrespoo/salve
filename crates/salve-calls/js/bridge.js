@@ -55,8 +55,6 @@ export class Bridge {
     this.videos = new Map();
     this.selected = { audioinput: null, audiooutput: null, videoinput: null };
     this.senderIndex = 0;
-    // Não volta a zero em leave(): uma captura antiga ainda pendente não pode valer de novo.
-    this.shareGeneration = 0;
     this.#reset();
   }
 
@@ -151,6 +149,7 @@ export class Bridge {
       await this.#applySenderKey();
       if (this.microphoneWanted) this.setMicrophone(true);
       if (this.cameraWanted) this.setCamera(true);
+      this.#resumeShare(link);
     }
   }
 
@@ -225,7 +224,11 @@ export class Bridge {
     const reconnecting = () => this.emit({ type: 'reconnecting', connection: link.id });
     on(RoomEvent.SignalReconnecting, reconnecting);
     on(RoomEvent.Reconnecting, reconnecting);
-    on(RoomEvent.Reconnected, () => this.emit({ type: 'reconnected', connection: link.id }));
+    on(RoomEvent.Reconnected, () => {
+      this.emit({ type: 'reconnected', connection: link.id });
+      // Uma transmissão que não pôde ser publicada durante a reconexão.
+      if (link.publish) this.#resumeShare(link);
+    });
     on(RoomEvent.DataReceived, (payload, participant, _, topic) => {
       if (topic !== STATE_TOPIC || !participant || !payload.length) return;
       this.emit({ type: 'deafened', participant: participant.identity, deafened: payload[0] !== 0 });
@@ -285,27 +288,41 @@ export class Bridge {
         this.#removeVideo(publication.trackSid);
       }
     }
-    if (link.publish) this.#stopLocal(link);
+    if (link.publish) {
+      this.#stopLocal(link);
+      // Uma queda não encerra a transmissão; sair ou trocar de conexão, sim.
+      if (failure === null) this.stopShare();
+      else this.#interruptShare();
+    }
     link.room.disconnect().finally(() => link.worker?.terminate());
     this.emit({ type: 'speaking', connection: id, participants: [] });
     this.emit({ type: 'disconnected', connection: id, failure, duplicate, refused });
   }
 
   #stopLocal(link) {
-    this.shareGeneration += 1;
     for (const publication of link.room.localParticipant.trackPublications.values()) {
       publication.track?.stop();
       this.#removeVideo(publication.trackSid);
     }
     if (this.microphoneWanted) this.emit({ type: 'microphone', on: false });
     if (this.cameraWanted) this.emit({ type: 'camera', track: null });
-    if (this.share) this.emit({ type: 'shareOff' });
     this.microphoneWanted = false;
     this.cameraWanted = false;
-    this.share = null;
+  }
+
+  // A captura continua; só as cópias publicadas foram embora com a conexão.
+  #interruptShare() {
+    const share = this.share;
+    if (!share) return;
+    share.interrupted = true;
+    share.published = [];
+    if (share.track) this.#removeVideo(share.track);
+    share.track = null;
+    this.emit({ type: 'shareInterrupted' });
   }
 
   leave() {
+    this.stopShare();
     for (const id of [...this.links.keys()]) this.#drop(id, null);
     for (const track of [...this.videos.keys()]) this.#removeVideo(track);
     this.#reset();
@@ -432,10 +449,8 @@ export class Bridge {
   }
 
   startShare(audio) {
-    const link = this.publishing;
-    if (!link) return this.problem('connectionLost', 'entre na chamada antes de transmitir');
+    if (!this.publishing) return this.problem('connectionLost', 'entre na chamada antes de transmitir');
     this.stopShare();
-    const generation = ++this.shareGeneration;
     // Precisa ser chamado ainda dentro do gesto da pessoa.
     const capture = createLocalScreenTracks({
       audio: audio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false,
@@ -446,38 +461,46 @@ export class Bridge {
       systemAudio: audio ? 'include' : 'exclude',
       suppressLocalAudioPlayback: false,
     });
-    this.share = { generation, audio: 'none', track: null };
+    // `media` é a captura; publicam-se cópias, porque a queda da conexão encerra o que foi publicado.
+    const share = { audio: 'none', media: [], published: [], track: null, interrupted: false };
+    this.share = share;
     this.emit({ type: 'shareStarting' });
-    this.#publishShare(link, generation, capture, audio).catch((error) => {
-      if (generation !== this.shareGeneration) return;
+    this.#captured(share, capture, audio).catch((error) => {
+      if (this.share !== share) return;
       this.stopShare();
       this.problem(failureKind(error, 'captureDenied'), error);
     });
   }
 
-  async #publishShare(link, generation, capture, wantedAudio) {
-    const tracks = await capture;
-    if (generation !== this.shareGeneration) {
-      for (const track of tracks) track.stop();
+  async #captured(share, capture, wantedAudio) {
+    const media = (await capture).map((track) => track.mediaStreamTrack);
+    if (this.share !== share) {
+      for (const track of media) track.stop();
       return;
     }
-    const video = tracks.find((track) => track.kind === Track.Kind.Video);
-    const sound = tracks.find((track) => track.kind === Track.Kind.Audio);
-    if (sound) {
+    const video = media.find((track) => track.kind === 'video');
+    if (media.some((track) => track.kind === 'audio')) {
       // Som de uma aba é só daquele programa; de uma tela inteira é o do sistema.
-      const surface = video?.mediaStreamTrack.getSettings().displaySurface;
-      this.share.audio = surface === 'screen' ? 'system' : 'application';
+      share.audio = video.getSettings().displaySurface === 'monitor' ? 'system' : 'application';
     } else if (wantedAudio) {
       this.problem('captureDenied', 'o navegador não entregou o som desta fonte');
     }
-    this.share.tracks = tracks;
+    share.media = media;
     // Botão "parar de compartilhar" do próprio navegador.
-    video.mediaStreamTrack.addEventListener('ended', () => {
-      if (generation === this.shareGeneration) this.stopShare();
+    video.addEventListener('ended', () => {
+      if (this.share === share) this.stopShare();
     });
-    for (const track of tracks) {
-      if (generation !== this.shareGeneration) return;
-      await link.room.localParticipant.publishTrack(track, {
+    const link = this.publishing;
+    if (link) await this.#publishShare(link, share);
+  }
+
+  async #publishShare(link, share) {
+    const current = () => this.share === share && this.links.get(link.id) === link;
+    for (const media of share.media) {
+      const copy = media.clone();
+      share.published.push(copy);
+      const publication = await link.room.localParticipant.publishTrack(copy, {
+        source: copy.kind === 'video' ? Track.Source.ScreenShare : Track.Source.ScreenShareAudio,
         simulcast: false,
         videoCodec: 'vp8',
         screenShareEncoding: { maxBitrate: 8_000_000, maxFramerate: 60 },
@@ -486,21 +509,34 @@ export class Bridge {
         red: false,
       });
       // Encerrada durante a publicação: a faixa não pode ficar anunciada.
-      if (generation !== this.shareGeneration) await link.room.localParticipant.unpublishTrack(track, true);
+      if (!current()) return void (await link.room.localParticipant.unpublishTrack(publication.track, true));
     }
   }
 
+  #resumeShare(link) {
+    const share = this.share;
+    if (!share?.media.length || share.published.length) return;
+    this.#publishShare(link, share).catch((error) => {
+      if (this.share !== share) return;
+      // Caiu de novo no meio: fica para a volta.
+      if (this.links.get(link.id) !== link) return;
+      this.stopShare();
+      this.problem('shareLost', error);
+    });
+  }
+
   stopShare() {
-    if (!this.share) return;
-    const { tracks = [], track } = this.share;
+    const share = this.share;
+    if (!share) return;
     this.share = null;
-    this.shareGeneration += 1;
-    if (track) this.#removeVideo(track);
+    if (share.track) this.#removeVideo(share.track);
     const local = this.publishing?.room.localParticipant;
-    for (const one of tracks) {
-      one.stop();
-      local?.unpublishTrack(one, true).catch((error) => this.problem('unexpected', error));
+    for (const publication of local?.trackPublications.values() ?? []) {
+      if (share.published.includes(publication.track?.mediaStreamTrack)) {
+        local.unpublishTrack(publication.track, true).catch((error) => this.problem('unexpected', error));
+      }
     }
+    for (const track of [...share.media, ...share.published]) track.stop();
     this.emit({ type: 'shareOff' });
   }
 
@@ -508,7 +544,10 @@ export class Bridge {
     if (publication.source === Track.Source.Camera) {
       this.#addVideo(publication.trackSid, publication.track);
       this.emit({ type: 'camera', track: publication.trackSid });
-    } else if (publication.source === Track.Source.ScreenShare && this.share?.tracks?.includes(publication.track)) {
+    } else if (
+      publication.source === Track.Source.ScreenShare &&
+      this.share?.published.includes(publication.track?.mediaStreamTrack)
+    ) {
       this.share.track = publication.trackSid;
       this.#addVideo(publication.trackSid, publication.track);
       this.emit({ type: 'shareOn', track: publication.trackSid, audio: this.share.audio });

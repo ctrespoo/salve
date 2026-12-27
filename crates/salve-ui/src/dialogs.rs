@@ -56,7 +56,8 @@ impl Salve {
             }
             Dialog::Community | Dialog::Channel(_) | Dialog::Category(_) | Dialog::Rename(_) => {
                 self.set(Field::Name, "", w, cx);
-                self.set(Field::Topic, "", w, cx)
+                self.set(Field::Topic, "", w, cx);
+                self.fields[&Field::Name].update(cx, |input, cx| input.focus(w, cx));
             }
             Dialog::Confirm { .. } => self.set(Field::Reason, "", w, cx),
             Dialog::Image(_) | Dialog::AttachmentPreview => self.desk.zoom = 1.,
@@ -295,7 +296,7 @@ impl Salve {
                             if let Some(status) = self.footer_progress() {
                                 self.primary("clock", status, submit).opacity(0.72)
                             } else if secure {
-                                self.primary("lock", t.confirm, submit)
+                                self.primary("lock-keyhole", t.confirm, submit)
                             } else {
                                 self.danger("check", t.confirm, submit)
                             }

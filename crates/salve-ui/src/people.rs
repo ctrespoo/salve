@@ -315,6 +315,9 @@ impl Salve {
                     let target = id.clone();
                     move |s, w, cx| {
                         s.close(w, cx);
+                        s.page(Page::Chat, w, cx);
+                        s.drawer = false;
+                        s.desk.pane = None;
                         s.send(Command::Join(target.clone()))
                     }
                 }))

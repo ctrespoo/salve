@@ -11,7 +11,7 @@ mod support;
 use proxy::Proxy;
 use salve_api::*;
 use std::time::Duration;
-use support::{Device, PASSWORD, Raw, data_dir, say, server, step};
+use support::{Device, PASSWORD, Raw, data_dir, register, say, server, step};
 
 const SLOW: Duration = Duration::from_secs(3);
 
@@ -434,4 +434,73 @@ fn a_failing_destination_does_not_leave_the_others_behind() {
     device.wait("nada no destino", |state| (state.messages(&target).count() == 0).then_some(()));
     proxy.clear();
     device.assert_one_reply_each();
+}
+
+#[test]
+#[ignore = "precisa do ambiente de infra/dev"]
+fn a_provider_error_never_leaves_the_queue_stuck_in_silence() {
+    let Account { proxy, mut device, .. } = account("erro500");
+    let room = group(&mut device, Vec::new());
+    let message = say_sent(&mut device, &room, "alvo");
+    let unavailable = |m: &Message| matches!(&m.delivery, Delivery::Failed(failure) if failure.kind == FailureKind::ServerUnavailable);
+
+    step("mensagem com 500: falha, e cada reenvio volta a dizer enviando");
+    proxy.fail_after("/send/", 500, SLOW);
+    device.ok(send(&room, "insiste"));
+    let failed = device.wait("falha", |state| state.text(&room, "insiste").filter(unavailable));
+    let sending = |m: &Message| matches!(m.delivery, Delivery::Sending { .. });
+    when(&mut device, &room, &failed.id, "reenviando", sending);
+    when(&mut device, &room, &failed.id, "falha outra vez", unavailable);
+    proxy.clear();
+    sent(&mut device, &room, "insiste");
+
+    for (label, path, command) in [
+        ("reação", "/send/m.reaction", react(&room, &message, "👍")),
+        ("edição", "/send/m.room.encrypted", edit(&room, &message, "mudou")),
+        ("exclusão", "/redact/", delete(&room, &message)),
+    ] {
+        step(&format!("{label} com 500: desiste, diz por quê e a fila anda"));
+        proxy.fail(path, 500);
+        let request = device.send(command);
+        std::thread::sleep(Duration::from_millis(300));
+        let behind = format!("atrás da {label}");
+        // Na sala cifrada a edição e o texto vão pelo mesmo caminho: o de trás só sai depois de liberar.
+        device.ok(send(&room, &behind));
+        let failure = device.result(request).expect_err("500");
+        assert_eq!(failure.kind, FailureKind::ServerUnavailable, "{failure}");
+        if label == "edição" {
+            proxy.clear();
+        }
+        sent(&mut device, &room, &behind);
+        proxy.clear();
+    }
+    let unchanged = when(&mut device, &room, &message.id, "desfeito", |m| m.change.is_none());
+    assert_eq!(body(&unchanged), "alvo");
+    assert!(unchanged.reactions.is_empty(), "{unchanged:?}");
+    device.assert_one_reply_each();
+}
+
+#[test]
+#[ignore = "precisa do ambiente de infra/dev"]
+fn a_refused_message_does_not_hide_newer_ones() {
+    let Account { proxy, mut device, .. } = account("previa");
+    let (mut other, other_account) = register("bia", &format!("bia{}", unique_stamp()));
+    let room = group(&mut device, vec![other_account.user_id]);
+    other.wait("convite", |state| state.room(&room).map(|_| ()));
+    other.ok(Command::Join(room.clone()));
+    other.ok(Command::OpenTimeline(room.clone()));
+
+    proxy.fail("/send/", 403);
+    device.ok(send(&room, "recusada"));
+    device.wait("prévia da recusada", |state| state.room(&room)?.latest.as_ref()?.pending.then_some(()));
+    std::thread::sleep(Duration::from_secs(1));
+    say(&mut other, &room, "mais nova");
+    let preview = device.wait("prévia da outra pessoa", |state| {
+        state.room(&room)?.latest.clone().filter(|latest| !latest.mine)
+    });
+    assert_eq!(preview.content, PreviewContent::Text("mais nova".into()));
+}
+
+fn unique_stamp() -> u128 {
+    std::time::UNIX_EPOCH.elapsed().expect("relógio").as_millis()
 }

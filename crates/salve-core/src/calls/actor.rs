@@ -7,7 +7,7 @@ use super::{
     keys::{self, MediaKey},
     membership::{self, Announcement, Member, Own, Restart, now_ms},
     ring::{self, Ring},
-    state::{Active, Link, Reply, Retry, Track, default_volume},
+    state::{ARRIVAL_MS, Active, Link, Reply, Retry, Track, default_volume},
     transport::{self, Cache, Token},
 };
 use crate::{
@@ -51,9 +51,6 @@ const MAX_DUPLICATES: u32 = 3;
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEY_RETRY_MS: i64 = 3_000;
 const WRITE_RETRY_MS: i64 = 4_000;
-/// Quanto a mídia pode faltar sem que a pessoa apareça caída: quem chega publica a participação antes
-/// de conectar, e uma reconexão tira e devolve quem estava lá.
-const ARRIVAL_MS: i64 = 5_000;
 const MAX_VOLUME: u16 = 200;
 /// Quanto esperar pela chave antes de cada nova tentativa de troca.
 const MISSING_RETRY_MS: [i64; 2] = [5_000, 20_000];
@@ -546,7 +543,7 @@ impl Actor {
             links: Default::default(),
             sfus: HashMap::new(),
             duplicates: 0,
-            present: HashSet::new(),
+            present: HashMap::new(),
             arriving: HashMap::new(),
             deaf_peers: HashSet::new(),
             connected_at_ms: None,
@@ -558,7 +555,7 @@ impl Actor {
             delivered: HashMap::new(),
             sending_keys: false,
             keys_retry_at: 0,
-            microphone: false,
+            microphone: None,
             microphone_wanted: microphone,
             deafened: false,
             muted_by_deafen: false,
@@ -1110,9 +1107,10 @@ impl Actor {
                     }
                 }
                 if publishing {
-                    // O motor parou as capturas. Câmera e tela só voltam se a pessoa pedir.
+                    // O motor parou o microfone e a câmera; a tela ele publica de novo sozinho.
                     log::warn!("a conexão da chamada caiu: {failure}");
                     call.camera_wanted = false;
+                    call.microphone = None;
                     call.link_failure = Some(failure.clone());
                     call.problem = Some(failure);
                 }
@@ -1186,7 +1184,7 @@ impl Actor {
                     call.deaf_peers.remove(&*participant.0);
                 }
             }
-            EngineEvent::Microphone(on) => call.microphone = on,
+            EngineEvent::Microphone(on) => call.microphone = Some(on),
             EngineEvent::Camera(track) => call.camera = track,
             EngineEvent::Share(share) => call.share = share,
             EngineEvent::Problem(failure) => {
@@ -1204,7 +1202,8 @@ impl Actor {
             EngineEvent::ParticipantJoined { connection, participant } => {
                 // Aviso atrasado de uma conexão que já não faz parte da chamada.
                 if call.links.contains_key(&*connection.0) {
-                    call.present.insert((connection.0.to_string(), participant.0.to_string()));
+                    let who = (connection.0.to_string(), participant.0.to_string());
+                    call.present.entry(who).or_insert_with(now_ms);
                 }
             }
             EngineEvent::ParticipantLeft { connection, participant } => {
@@ -1390,9 +1389,9 @@ impl Actor {
 
 /// Tira da presença parte de quem estava nas salas e esquece o fone de quem não ficou em nenhuma.
 fn forget_present(call: &mut Active, gone: impl Fn(&str, &str) -> bool) {
-    let left: Vec<_> = call.present.extract_if(|(connection, who)| gone(connection, who)).collect();
-    for (_, who) in left {
-        if !call.present.iter().any(|(_, other)| *other == who) {
+    let left: Vec<_> = call.present.extract_if(|(connection, who), _| gone(connection, who)).collect();
+    for ((_, who), _) in left {
+        if !call.present.keys().any(|(_, other)| *other == who) {
             call.deaf_peers.remove(&who);
         }
     }
@@ -1405,14 +1404,16 @@ fn alias(call: &mut Active, engine: &CallEngineHandle, service: &str) {
         *link = Link::Alias;
     }
     call.tracks.retain(|_, track| track.connection != service);
-    call.present.retain(|(connection, _)| connection != service);
+    call.present.retain(|(connection, _), _| connection != service);
     if call.watching.as_ref().is_some_and(|track| !call.tracks.contains_key(track)) {
         call.watching = None;
     }
     engine.disconnect(&ConnectionId(service.into()));
 }
 
-fn open_captures(call: &Active, engine: &CallEngineHandle) {
+fn open_captures(call: &mut Active, engine: &CallEngineHandle) {
+    // Pedido ao motor, o microfone só é conhecido na resposta dele.
+    call.microphone = (!call.microphone_wanted).then_some(false);
     if call.microphone_wanted {
         engine.set_microphone(true);
     }

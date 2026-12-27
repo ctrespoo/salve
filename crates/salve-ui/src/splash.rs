@@ -164,7 +164,7 @@ impl Render for Splash {
             .font_family("Salve Text")
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
-            .when(self.windows, |d| d.child(surface::caption(p, t, None)))
+            .when(self.windows, |d| d.child(surface::caption(p, t, None, None)))
             .child(
                 fill()
                     .items_center()

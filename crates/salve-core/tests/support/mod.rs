@@ -23,6 +23,7 @@ pub struct State {
     /// Todos os retratos de salas, para conferir o que apareceu no caminho.
     pub room_history: Vec<Arc<[Arc<Room>]>>,
     pub communities: Vec<Arc<Community>>,
+    pub community_history: Vec<Arc<[Arc<Community>]>>,
     pub timelines: HashMap<RoomId, Arc<Timeline>>,
     pub members: HashMap<RoomId, Arc<[Member]>>,
     pub security: Option<Security>,
@@ -110,7 +111,10 @@ impl Device {
                     state.rooms = rooms.to_vec();
                     state.room_history.push(rooms);
                 }
-                Event::Communities(communities) => state.communities = communities.to_vec(),
+                Event::Communities(communities) => {
+                    state.communities = communities.to_vec();
+                    state.community_history.push(communities);
+                }
                 Event::Members { room, members } => {
                     state.members.insert(room, members);
                 }
@@ -146,6 +150,7 @@ impl Device {
                 self.state.rooms.iter().map(|r| (&r.name, &r.kind)).collect::<Vec<_>>(),
                 self.state.communities,
             );
+
             std::thread::sleep(Duration::from_millis(30));
         }
     }

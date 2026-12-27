@@ -92,6 +92,7 @@ impl Salve {
 impl Salve {
     pub(super) fn chat_visible(&self) -> bool {
         self.desk.arriving.is_none()
+            && self.joining().is_none()
             && !self.drawer
             && !(self.small() && self.desk.pane.is_some() && self.page == Page::Chat)
             && self.dialog.is_none()
@@ -483,6 +484,29 @@ impl Salve {
             .child(body)
     }
     pub(super) fn conversation(&self, side: bool, cx: &App) -> Div {
+        if !side
+            && let Some(id) = self.joining().or_else(|| {
+                self.desk.arriving.as_ref().and_then(|(id, _)| {
+                    (self.room(id).is_some_and(|r| matches!(r.membership, Membership::Invited { .. }))
+                        || self.space(id).is_some_and(|s| matches!(s.membership, Membership::Invited { .. })))
+                    .then(|| id.clone())
+                })
+            })
+        {
+            let mut view = center().flex_col().gap_3().flex_1().px_4();
+            if let Some(space) = self.space(&id) {
+                view = view.child(self.community_avatar(space, 76.));
+            } else if let Some(room) = self.room(&id) {
+                view = view.child(self.room_avatar(room, 76.));
+            }
+            return view.child(self.title(self.name(&id).to_owned(), 22.).truncate()).child(
+                row().gap_2().child(icon("clock", 17., self.p.accent)).child(bold(
+                    self.t.joining_room,
+                    15.,
+                    self.p.accent,
+                )),
+            );
+        }
         if !side && self.desk.arriving.is_some() {
             return center()
                 .flex_col()

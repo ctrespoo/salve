@@ -117,6 +117,7 @@ enum Kind {
     DeviceNotFound,
     PermissionDenied,
     ConnectionLost,
+    ShareLost,
     Unexpected,
 }
 
@@ -129,6 +130,7 @@ impl From<Kind> for FailureKind {
             Kind::DeviceNotFound => Self::DeviceNotFound,
             Kind::PermissionDenied => Self::PermissionDenied,
             Kind::ConnectionLost => Self::ConnectionLost,
+            Kind::ShareLost => Self::ShareLost,
             Kind::Unexpected => Self::Unexpected,
         }
     }
@@ -228,6 +230,7 @@ enum Wire {
         track: Option<String>,
     },
     ShareStarting,
+    ShareInterrupted,
     ShareOn {
         track: String,
         audio: Audio,
@@ -343,6 +346,7 @@ fn translate(wire: Wire, speaking: &mut Speaking) -> Option<EngineEvent> {
         Wire::Microphone { on } => EngineEvent::Microphone(on),
         Wire::Camera { track } => EngineEvent::Camera(track.map(TrackId::new)),
         Wire::ShareStarting => EngineEvent::Share(ShareState::Starting),
+        Wire::ShareInterrupted => EngineEvent::Share(ShareState::Interrupted),
         Wire::ShareOn { track, audio } => EngineEvent::Share(ShareState::On {
             title: None,
             preview: Some(TrackId::new(track)),

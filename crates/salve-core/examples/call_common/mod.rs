@@ -52,6 +52,7 @@ fn call_json(call: &Call) -> Value {
     let share = match &call.share {
         ShareState::Off => "off",
         ShareState::Starting => "starting",
+        ShareState::Interrupted => "interrupted",
         ShareState::On { .. } => "on",
     };
     json!({
@@ -160,7 +161,9 @@ impl Client {
         while let Ok(event) = self.connected.events.try_recv() {
             match event {
                 Event::Finished { request, result } => out.push(match result {
-                    Ok(Outcome::Room(room)) => json!({"e":"done","id":request.0,"room":room.as_str()}),
+                    Ok(Outcome::Room(room) | Outcome::Community { id: room, .. }) => {
+                        json!({"e":"done","id":request.0,"room":room.as_str()})
+                    }
                     Ok(_) => json!({"e":"done","id":request.0}),
                     Err(failure) => json!({"e":"done","id":request.0,"error":failure.to_string()}),
                 }),

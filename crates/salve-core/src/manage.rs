@@ -38,10 +38,10 @@ use matrix_sdk::{
 };
 use salve_api::{
     Access, ChannelKind, Event, EventId, Failure, FailureKind, HistoryAccess, Member, MemberState,
-    NotifyMode, Outcome, Role, RoomId, Upload, UserId,
+    Membership, NotifyMode, Outcome, Role, RoomId, Upload, UserId,
 };
 use serde_json::json;
-use std::{rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc, time::Duration};
 use tokio::sync::broadcast::error::RecvError;
 
 const ADMIN: i64 = 100;
@@ -112,9 +112,9 @@ impl Session {
     }
 
     /// Espera a sala chegar pela sincronização.
-    async fn await_sync(&self, room: &SdkRoomId) {
+    pub(crate) async fn await_sync(&self, room: &SdkRoomId) {
         let echo = self.client.await_room_remote_echo(room);
-        if matrix_sdk::timeout::timeout(echo, std::time::Duration::from_secs(10)).await.is_err() {
+        if matrix_sdk::timeout::timeout(echo, Duration::from_secs(10)).await.is_err() {
             log::debug!("{room} ainda não sincronizada");
         }
     }
@@ -340,6 +340,13 @@ impl Session {
             Some(room) => room.is_direct().await.unwrap_or_default(),
             None => false,
         };
+        // A comunidade só deixa os convites quando já houver o que mostrar.
+        let joining = match &invited {
+            Some(room) if room.is_space() => {
+                Some(self.joining(room.room_id(), rooms::membership(self, room).await))
+            }
+            _ => None,
+        };
         // Sabido antes de entrar: senão a conversa passa um instante com cara de grupo.
         if direct
             && let Some(room) = &invited
@@ -374,14 +381,33 @@ impl Session {
         }
         // Para saber o tipo dela.
         self.await_sync(room.room_id()).await;
-        if room.is_space() {
-            // A entrada na comunidade já aconteceu; os canais podem ser abertos um a um depois.
+        if joining.is_some() || room.is_space() {
+            // A entrada na comunidade já aconteceu; um canal que falhe pode ser aberto depois.
             if let Err(failure) = spaces::join_open_rooms(self, room.room_id()).await {
                 log::warn!("canais de {} não abertos: {failure}", room.room_id());
             }
         }
+        drop(joining);
+        let id = RoomId::new(room.room_id().as_str());
+        self.await_listed(&id).await;
+        Ok(Outcome::Room(id))
+    }
+
+    /// Mantém o convite no que a interface recebe, e os canais fora da lista de conversas, enquanto
+    /// se entra em uma comunidade.
+    fn joining<'a>(&'a self, space: &'a SdkRoomId, invite: Membership) -> Joining<'a> {
+        self.joining.borrow_mut().insert(space.to_owned(), invite);
+        Joining { space, _creating: self.creating() }
+    }
+
+    /// O pedido de entrada só termina quando a sala já deixou de ser convite no que a interface vê.
+    async fn await_listed(&self, id: &RoomId) {
+        let mut listed = self.listed.subscribe();
         let _ = self.rooms_dirty.unbounded_send(None);
-        Ok(Outcome::Room(RoomId::new(room.room_id().as_str())))
+        let published = listed.wait_for(|listed| listed.contains(id));
+        if matrix_sdk::timeout::timeout(published, Duration::from_secs(10)).await.is_err() {
+            log::warn!("a entrada em {id:?} ainda não apareceu nas listas");
+        }
     }
 
     pub(crate) async fn join_address(&self, address: &str) -> Result<Outcome> {
@@ -733,6 +759,19 @@ impl Drop for Creating<'_> {
     fn drop(&mut self) {
         self.0.creating.set(self.0.creating.get() - 1);
         let _ = self.0.rooms_dirty.unbounded_send(None);
+    }
+}
+
+/// Uma comunidade em que se está entrando.
+struct Joining<'a> {
+    space: &'a SdkRoomId,
+    _creating: Creating<'a>,
+}
+
+impl Drop for Joining<'_> {
+    fn drop(&mut self) {
+        // Antes de `_creating`, que refaz a lista.
+        self._creating.0.joining.borrow_mut().remove(self.space);
     }
 }
 

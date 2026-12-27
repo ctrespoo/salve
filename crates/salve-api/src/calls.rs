@@ -45,7 +45,8 @@ pub struct Participant {
     pub device: crate::DeviceId,
     pub me: bool,
     pub speaking: bool,
-    pub microphone: bool,
+    /// `None` enquanto não se sabe, como quando este aparelho ainda conecta.
+    pub microphone: Option<bool>,
     pub camera: Option<TrackId>,
     pub share: Option<RemoteShare>,
     /// Não está ouvindo a chamada. Só se sabe de quem usa o Salve.
@@ -70,7 +71,13 @@ pub struct RemoteShare {
 pub enum ShareState {
     Off,
     Starting,
-    On { title: Option<Arc<str>>, preview: Option<TrackId>, audio: ShareAudio },
+    /// A conexão caiu e ninguém vê a transmissão. Ela volta junto com a conexão.
+    Interrupted,
+    On {
+        title: Option<Arc<str>>,
+        preview: Option<TrackId>,
+        audio: ShareAudio,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -507,6 +507,17 @@ catalog! {
     on: "Ligado", "On";
     off: "Desligado", "Off";
     share: "Transmitir", "Share screen";
+    share_starting: "Iniciando transmissão…", "Starting screen share…";
+    share_wait: "Ninguém vê sua tela ainda.", "No one can see your screen yet.";
+    share_paused: "Transmissão interrompida", "Screen share interrupted";
+    share_hidden: "Ninguém vê sua tela. A transmissão volta com a conexão.", "No one can see your screen. Sharing will resume when you reconnect.";
+    share_ended: "Fim da transmissão", "Sharing stopped";
+    share_lost: "Sua transmissão foi encerrada após a queda da conexão. Transmita de novo para compartilhar a tela.", "Your screen share ended when the connection dropped. Share again to restart it.";
+    share_loading: "Carregando transmissão…", "Loading stream…";
+    share_slow: "Ainda aguardando a imagem…", "Still waiting for video…";
+    no_confirmation: "O servidor não confirmou a alteração.", "The server didn’t confirm the change.";
+    request_refused: "O servidor recusou o pedido.", "The server declined the request.";
+    still_waiting: "O servidor ainda não confirmou. Aguardando resposta…", "Still waiting for confirmation from the server…";
     sharing: "Transmitindo", "Sharing";
     stream: "Transmissão", "Screen share";
     live: "AO VIVO", "LIVE";

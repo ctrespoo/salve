@@ -72,6 +72,9 @@ const CONNECT_LIMIT_MS: i64 = 30_000;
 const CONNECT_ATTEMPTS: u32 = 3;
 /// Uma chamada que já conectou insiste por mais tempo.
 const RECONNECT_LIMIT_MS: i64 = 2 * 60_000;
+/// Quanto a mídia pode faltar sem que a pessoa apareça caída: quem chega publica a participação antes
+/// de conectar, e uma reconexão tira e devolve quem estava lá.
+pub(super) const ARRIVAL_MS: i64 = 5_000;
 /// A falta de chave logo depois de uma entrada é normal: só é mostrada se durar.
 const MISSING_AFTER_MS: i64 = 2_000;
 
@@ -118,8 +121,8 @@ pub(super) struct Active {
     pub(super) sfus: HashMap<String, String>,
     /// Vezes que o SFU derrubou uma conexão por identidade repetida.
     pub(super) duplicates: u32,
-    /// Conexão e identidade de quem o SFU diz estar lá.
-    pub(super) present: HashSet<(String, String)>,
+    /// Conexão e identidade de quem o SFU diz estar lá, e desde quando.
+    pub(super) present: HashMap<(String, String), i64>,
     /// Quem falta no SFU por um motivo passageiro (acabou de chegar ou de sumir de lá), e até
     /// quando isso é normal.
     pub(super) arriving: HashMap<String, i64>,
@@ -139,8 +142,9 @@ pub(super) struct Active {
     pub(super) sending_keys: bool,
     pub(super) keys_retry_at: i64,
 
-    /// Estado real do microfone; o desejo fica em `microphone_wanted`.
-    pub(super) microphone: bool,
+    /// Estado real do microfone, ou `None` enquanto o motor não responde; o desejo fica em
+    /// `microphone_wanted`.
+    pub(super) microphone: Option<bool>,
     pub(super) microphone_wanted: bool,
     pub(super) deafened: bool,
     /// O microfone foi desligado por deixar de ouvir, e volta junto.
@@ -207,6 +211,25 @@ impl Active {
         now - *self.lost_since.get_or_insert(now) >= RECONNECT_LIMIT_MS
     }
 
+    /// Se a mídia desta conexão está chegando.
+    fn flows(&self, connection: &str) -> bool {
+        self.linked() && self.links.get(connection).is_some_and(|(link, _)| *link == Link::Connected)
+    }
+
+    /// `None` enquanto não se sabe. Sem faixa só se diz mudo quem está no SFU há algum tempo: quem
+    /// acabou de chegar ainda não publicou.
+    fn remote_microphone(&self, identity: &str, now: i64) -> Option<bool> {
+        match self.track_of(identity, TrackSource::Microphone) {
+            Some((_, track)) => self.flows(&track.connection).then_some(!track.muted),
+            None => {
+                let settled = self.present.iter().any(|((connection, who), since)| {
+                    who == identity && now - since >= ARRIVAL_MS && self.flows(connection)
+                });
+                settled.then_some(false)
+            }
+        }
+    }
+
     fn undecryptable(&self, identity: &str, now: i64) -> bool {
         let since = self.missing.get(identity).and_then(|missing| missing.since);
         let missing = since.is_some_and(|since| now - since >= MISSING_AFTER_MS);
@@ -244,9 +267,9 @@ impl Active {
     ) -> Participant {
         let me = identity == self.identity;
         let microphone = if me {
-            self.microphone
+            self.microphone.filter(|_| self.connected(now_ms()))
         } else {
-            self.track_of(identity, TrackSource::Microphone).is_some_and(|(_, track)| !track.muted)
+            self.remote_microphone(identity, now_ms())
         };
         let camera = if me {
             self.camera.clone()
@@ -256,13 +279,16 @@ impl Active {
                 .map(|(id, _)| id.clone())
         };
         let default = default_volume(user, own_user);
-        let share = (!me).then(|| self.track_of(identity, TrackSource::Screen)).flatten().map(|(id, _)| {
-            RemoteShare {
+        // A de outra pessoa só vale enquanto chega.
+        let share = (!me)
+            .then(|| self.track_of(identity, TrackSource::Screen))
+            .flatten()
+            .filter(|(_, track)| self.flows(&track.connection))
+            .map(|(id, _)| RemoteShare {
                 track: id.clone(),
                 has_audio: self.track_of(identity, TrackSource::ScreenAudio).is_some(),
                 volume_percent: self.share_volumes.get(identity).copied().unwrap_or(default),
-            }
-        });
+            });
         Participant {
             person,
             device: DeviceId::new(device),
@@ -276,7 +302,7 @@ impl Active {
                 self.connected(now_ms())
             } else {
                 !known
-                    || self.present.iter().any(|(_, who)| who == identity)
+                    || self.present.keys().any(|(_, who)| who == identity)
                     || self.arriving.get(identity).is_some_and(|until| now_ms() < *until)
             },
             undecryptable: !me && self.undecryptable(identity, now_ms()),
@@ -309,8 +335,15 @@ impl Active {
             encrypted: self.encrypted,
             microphone: self.microphone_wanted,
             deafened: self.deafened,
-            share: self.share.clone(),
-            watching: self.watching.clone(),
+            share: match &self.share {
+                // Sem conexão ninguém vê.
+                ShareState::On { .. } if !self.connected(now_ms()) => ShareState::Interrupted,
+                share => share.clone(),
+            },
+            watching: self
+                .watching
+                .clone()
+                .filter(|id| self.tracks.get(id).is_some_and(|track| self.flows(&track.connection))),
             problem: self.problem.clone(),
         }
     }

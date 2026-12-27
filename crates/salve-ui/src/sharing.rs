@@ -82,6 +82,8 @@ impl Salve {
                 .id(("person", i)),
             );
             if let Some(share) = &v.share
+                && call::transport_ready(c)
+                && v.connected
                 && c.watching.as_ref() != Some(&share.track)
             {
                 d = d.child(self.menu(
@@ -318,7 +320,7 @@ impl Salve {
                     audio = audio.child(self.hint(format!(
                         "{} · {}",
                         t.game_none,
-                        if c.participants.first().is_some_and(|v| v.microphone) {
+                        if c.participants.first().is_some_and(|v| v.microphone == Some(true)) {
                             t.mic_on
                         } else {
                             t.mic_off

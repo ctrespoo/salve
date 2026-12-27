@@ -120,6 +120,10 @@ Passe os nomes ao exemplo depois de `--`. Combine com `claro` ou `en`.
 - `perdida` inclui uma chamada perdida de Rafa na lista. `registro` mostra os três resultados de chamada na conversa com Bia.
 - `parcial` simula uma comunidade criada sem dois dos canais iniciais. `outra-janela` simula a chamada assumida em outra janela.
 - `queda` faz a primeira tentativa emitir tanto a falha da chamada quanto o erro do pedido.
+- `chamada publicar`, `chamada retomar` e `chamada perder` mudam o estado da transmissão após seis segundos. `chamada mic-incerto` simula participantes sem informação do microfone.
+- `assistir primeiro-quadro` atrasa a chegada da imagem em seis segundos.
+- `dmconvite sync-tardio` confirma a entrada antes de atualizar a conversa. `audio-lido` mostra um áudio com diferença de dois segundos entre prévia e mensagem.
+- `recusar apagar` recusa uma edição e permite apagar a mensagem depois. `fila-lenta` aguarda mais de dez segundos para confirmar alterações.
 
 ## Verificação
 

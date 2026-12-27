@@ -184,6 +184,15 @@ pub fn rooms() -> Vec<Arc<Room>> {
             },
             timestamp_ms: NOW - 60_000 * (5 + rooms.len() as i64 * 11),
         });
+        if flag("audio-lido") && who == "Bia Santos" {
+            r.latest = Some(Preview {
+                pending: false,
+                mine: true,
+                sender: Some(user(4)),
+                content: PreviewContent::Voice { duration_ms: 12000 },
+                timestamp_ms: NOW - 2000,
+            });
+        }
         if flag("mudancas") && who == "Bia Santos" {
             r.latest = Some(Preview {
                 sender: Some(user(4)),
@@ -512,7 +521,7 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
             }
             _ => {}
         }
-        if matches!(min, 15 | 45 | 1) {
+        if matches!(min, 15 | 45 | 1) || flag("menu") && min == 12 {
             m.reactions = Arc::from([Reaction {
                 pending: false,
                 key: if min == 1 { "🔥" } else { "❤️" }.into(),
@@ -521,6 +530,15 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
             }])
         }
         items.push(TimelineItem::Message(Arc::new(m)))
+    }
+    if flag("audio-lido") && id.as_str() == "Bia Santos" {
+        let mut m = message(4, 0, "");
+        m.body = Body::Voice {
+            media: media("audio", "voz.wav", "audio/wav"),
+            waveform: (0..56).map(|i| ((i * 71 + 13) % 244) as u8).collect(),
+        };
+        m.delivery = Delivery::Read { by: 1 };
+        items.push(TimelineItem::Message(Arc::new(m)));
     }
     items
 }
@@ -541,7 +559,7 @@ pub fn call(room: RoomId) -> Call {
                 device: DeviceId::new(i.to_string()),
                 me: i == 4,
                 speaking: i == 3,
-                microphone: i != 2,
+                microphone: Some(i != 2),
                 camera: (i == 2).then(|| TrackId::new("cam")),
                 share: (i == 0).then(|| RemoteShare {
                     track: TrackId::new("race"),

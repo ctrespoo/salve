@@ -26,7 +26,13 @@ fn main() {
         let (tx, events) = unbounded();
         let backend = Rc::new(Demo::new(tx));
         // "lento": latência de 3 s por comando, sem bloquear eventos ou comandos paralelos.
-        if flag("lento") || flag("eco") || flag("recusar") || flag("envio") {
+        if flag("lento")
+            || flag("eco")
+            || flag("recusar")
+            || flag("envio")
+            || flag("sync-tardio")
+            || flag("fila-lenta")
+        {
             let demo = Rc::downgrade(&backend);
             cx.spawn(async move |cx| {
                 loop {
@@ -38,9 +44,20 @@ fn main() {
             .detach();
         }
         backend.boot();
-        if ["voltar-rede", "miniaturas", "fim", "recusou", "expirou", "atendeu", "reconectar"]
-            .into_iter()
-            .any(flag)
+        if [
+            "publicar",
+            "retomar",
+            "perder",
+            "voltar-rede",
+            "miniaturas",
+            "fim",
+            "recusou",
+            "expirou",
+            "atendeu",
+            "reconectar",
+        ]
+        .into_iter()
+        .any(flag)
         {
             let demo = backend.clone();
             cx.spawn(async move |cx| {
@@ -309,7 +326,9 @@ impl VideoOutput for Frames {
         if flag("cobertura") { VideoMethod::Overlay } else { VideoMethod::Frames }
     }
     fn latest_frame(&self, t: &TrackId) -> Option<Frame> {
-        if t.as_str() == "sem-imagem" {
+        if t.as_str() == "sem-imagem"
+            || (flag("primeiro-quadro") && t.as_str() == "race" && self.start.elapsed().as_secs() < 6)
+        {
             return None;
         }
         Some(if t.as_str() == "cam" {

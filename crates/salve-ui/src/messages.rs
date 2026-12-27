@@ -81,7 +81,10 @@ pub(super) fn project(t: Arc<Timeline>) -> Arc<Timeline> {
     })
 }
 pub(super) fn sent(m: &Message) -> bool {
-    m.event.is_some() && m.change.is_none() && matches!(m.delivery, Delivery::Sent | Delivery::Read { .. })
+    m.body != Body::Deleted
+        && m.event.is_some()
+        && m.change.is_none()
+        && matches!(m.delivery, Delivery::Sent | Delivery::Read { .. })
 }
 pub(super) fn same_message(a: &Message, b: &Message) -> bool {
     match (&a.event, &b.event) {
@@ -417,7 +420,7 @@ impl Salve {
                 {
                     item = item.bg(rgb(p.tint)).border_l_2().border_color(rgb(p.accent))
                 }
-                if m.pinned {
+                if m.pinned && m.body != Body::Deleted {
                     item = item.child(row().gap_2().child(icon("pin", 13., p.accent)).child(label(
                         t.pinned_message,
                         12.,
@@ -501,7 +504,9 @@ impl Salve {
                         inner = inner.child(header);
                     }
                 }
-                if let Some(reply) = &m.reply_to {
+                if m.body != Body::Deleted
+                    && let Some(reply) = &m.reply_to
+                {
                     let target = reply.event.clone();
                     inner = inner.child(
                         self.hit(format!("quote-{index}"), t.reply, move |s, _, _| s.jump(target.clone()))
@@ -610,7 +615,7 @@ impl Salve {
                     });
                 }
                 let avatar = if small { 32. } else { 40. };
-                let quick = self.dialog.is_none() && change.is_none();
+                let quick = self.dialog.is_none() && change.is_none() && m.body != Body::Deleted;
                 let waiting = change.is_some()
                     || self.pending(|cmd| match cmd {
                         Command::DeleteMessage { room, message, .. }
@@ -626,10 +631,12 @@ impl Salve {
                         d.opacity(0.73)
                     })
                     .id(format!("message-{}", m.event.as_ref().map_or(m.id.as_str(), EventId::as_str)))
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Right,
-                        context_menu(self.weak.clone(), Dialog::Message(m.clone())),
-                    )
+                    .when(m.body != Body::Deleted, |d| {
+                        d.on_mouse_down(
+                            gpui_kit::MouseButton::Right,
+                            context_menu(self.weak.clone(), Dialog::Message(m.clone())),
+                        )
+                    })
                     .items_start()
                     .gap_3()
                     .max_w_full()
@@ -660,7 +667,7 @@ impl Salve {
                     .when(quick && !direct, |d| {
                         d.child(self.shortcuts(m, index, small).right(px(inset)).top_0())
                     });
-                if !m.reactions.is_empty() {
+                if m.body != Body::Deleted && !m.reactions.is_empty() {
                     let reactions = row()
                         .gap_1()
                         .flex_wrap()
@@ -744,6 +751,9 @@ impl Salve {
                 13.,
                 p.fg,
             ));
+        }
+        if m.body == Body::Deleted {
+            return status.when(direct, |d| d.child(label(self.time(m.timestamp_ms), 12., p.sub)));
         }
         if m.edited {
             status = status.child(label(t.edited, 12., p.sub))

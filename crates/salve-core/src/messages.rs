@@ -438,6 +438,7 @@ impl Session {
             queue::send_handle(echo).unwedge().await.map_err(error::unexpected)?;
         }
         room.send_queue().set_enabled(true);
+        self.stopped.borrow_mut().remove(room.room_id());
         Ok(Outcome::Done)
     }
 

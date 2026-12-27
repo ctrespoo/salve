@@ -5,6 +5,7 @@ use crate::{
     rooms,
     session::Session,
 };
+use futures_util::{StreamExt, stream};
 use matrix_sdk::{
     Room as SdkRoom, RoomState,
     deserialized_responses::{RawSyncOrStrippedState, SyncOrStrippedState},
@@ -23,6 +24,9 @@ use std::{
 
 /// Tipo de sala de voz usado pelo Element (MSC3417): o Salve cria e reconhece o mesmo.
 pub(crate) const CALL_ROOM_TYPE: &str = "org.matrix.msc3417.call";
+
+/// Entradas ao mesmo tempo ao aceitar uma comunidade.
+const PARALLEL_JOINS: usize = 4;
 
 /// Campo do Salve em `m.space.child` que marca um canal de avisos.
 pub(crate) const ANNOUNCEMENTS_HINT: &str = "chat.salve.announcements";
@@ -176,7 +180,9 @@ impl SpaceTree {
             .client
             .rooms()
             .into_iter()
-            .filter(|room| room.is_space() && matches!(room.state(), RoomState::Joined | RoomState::Invited))
+            .filter(|room| matches!(room.state(), RoomState::Joined | RoomState::Invited))
+            // Recém-aceita, pode ainda não ter o estado que diz que é um Space.
+            .filter(|room| room.is_space() || session.joining.borrow().contains_key(room.room_id()))
             .collect();
         let mut children = HashMap::new();
         for space in spaces.iter().filter(|space| space.state() == RoomState::Joined) {
@@ -191,7 +197,8 @@ impl SpaceTree {
         roots.sort_by_key(|space| space.room_id());
         for root in roots {
             let id = root.room_id().to_owned();
-            let joined = root.state() == RoomState::Joined;
+            // Durante a entrada ela ainda é o convite.
+            let joined = root.state() == RoomState::Joined && !session.joining.borrow().contains_key(&id);
             let own = children.get(&id).map_or(&[][..], Vec::as_slice);
             if joined && self.needs_hierarchy(&id, own, &children, all, dirty) {
                 match fetch_hierarchy(session, &id).await {
@@ -354,8 +361,11 @@ fn joinable(session: &Session, rule: &JoinRuleSummary) -> bool {
 
 async fn community(session: &Session, room: &SdkRoom, categories: Vec<Category>) -> Community {
     let levels = rooms::power_levels(room).await;
+    let joining = session.joining.borrow().get(room.room_id()).cloned();
     let permissions = match session.client.user_id() {
-        Some(me) if room.state() == RoomState::Joined => rooms::permissions(&levels, me, true),
+        Some(me) if joining.is_none() && room.state() == RoomState::Joined => {
+            rooms::permissions(&levels, me, true)
+        }
         _ => Permissions::default(),
     };
     Community {
@@ -363,7 +373,10 @@ async fn community(session: &Session, room: &SdkRoom, categories: Vec<Category>)
         name: rooms::room_name(room).await,
         topic: room.topic().map(Into::into),
         avatar: session.avatar_id(room.avatar_url().as_deref()),
-        membership: rooms::membership(session, room).await,
+        membership: match joining {
+            Some(invite) => invite,
+            None => rooms::membership(session, room).await,
+        },
         access: rooms::access(room),
         member_count: u32::try_from(room.joined_members_count()).unwrap_or(u32::MAX),
         permissions,
@@ -400,15 +413,20 @@ pub(crate) async fn join_open_rooms(session: &Session, space: &SdkRoomId) -> Res
         .flat_map(|(_, summary)| &summary.children)
         .map(|child| (child.id.clone(), child.via.clone()))
         .collect();
-    for (id, summary) in &rooms {
+    // Juntos, para um provedor lento não multiplicar a espera: as entradas não dependem umas das outras.
+    let missing = rooms.iter().filter(|(id, summary)| {
         let joined = session.client.get_room(id).is_some_and(|room| room.state() == RoomState::Joined);
-        if id == space || joined || !joinable(session, &summary.join_rule) {
-            continue;
-        }
-        let servers = via.get(id).map_or(&[][..], Vec::as_slice);
-        if let Err(error) = session.client.join_room_by_id_or_alias((&**id).into(), servers).await {
-            log::warn!("canal {id} não aberto: {error}");
-        }
-    }
+        id != space && !joined && joinable(session, &summary.join_rule)
+    });
+    let via = &via;
+    stream::iter(missing)
+        .for_each_concurrent(PARALLEL_JOINS, async |(id, _)| {
+            let servers = via.get(id).map_or(&[][..], Vec::as_slice);
+            match session.client.join_room_by_id_or_alias((&**id).into(), servers).await {
+                Ok(_) => session.await_sync(id).await,
+                Err(error) => log::warn!("canal {id} não aberto: {error}"),
+            }
+        })
+        .await;
     Ok(())
 }

@@ -525,3 +525,48 @@ fn unanswered_calls_are_missed_or_declined() {
     pause(6);
     expect_calls(&mut rui, &room, &[Missed, Missed, Missed, Declined, Started]);
 }
+
+/// Aceita e confere que, na resposta, a sala já não é convite no que a interface recebeu.
+fn accept(device: &mut Device, room: &RoomId) {
+    device.ok(Command::Join(room.clone()));
+    let membership = device.state.room(room).map(|room| &room.membership);
+    let community = device.state.community(room).map(|community| &community.membership);
+    assert_eq!(membership.or(community), Some(&Membership::Joined), "a resposta veio antes das listas");
+}
+
+#[test]
+#[ignore = "precisa do ambiente de infra/dev"]
+fn accepted_invites_arrive_complete() {
+    let (mut ana, _) = register("ana", &unique("ana"));
+    let (mut rui, rui_account) = register("rui", &unique("rui"));
+
+    step("conversa direta com mensagem: a prévia vem junto");
+    let direct = ana.room(Command::StartDirect(rui_account.user_id.clone()));
+    ana.wait("conversa", |state| state.room(&direct).map(|_| ()));
+    ana.ok(Command::OpenTimeline(direct.clone()));
+    say(&mut ana, &direct, "oi, tudo bem?");
+    see(&mut ana, &direct, "oi, tudo bem?");
+    rui.wait("convite", |state| state.room(&direct).map(|_| ()));
+    accept(&mut rui, &direct);
+    let preview = rui.wait("prévia", |state| state.room(&direct)?.latest.clone());
+    assert_eq!(preview.content, PreviewContent::Text("oi, tudo bem?".into()));
+
+    step("comunidade: segue como convite até ter os canais");
+    let club = ana.room(community("Clube", true));
+    ana.wait("canais", |state| (state.rooms.len() == 4).then_some(()));
+    ana.ok(Command::Invite { room: club.clone(), users: vec![rui_account.user_id] });
+    rui.wait("convite", |state| state.community(&club).map(|_| ()));
+    let before = rui.state.community_history.len();
+    accept(&mut rui, &club);
+    for communities in &rui.state.community_history[before..] {
+        let club = communities.iter().find(|community| community.id == club);
+        let club = club.expect("a comunidade não some no caminho");
+        let channels = club.categories.iter().flat_map(|category| category.channels.iter());
+        if club.membership == Membership::Joined {
+            let joined = channels.filter(|channel| channel.access == ChannelAccess::Joined).count();
+            assert_eq!(joined, 3, "{club:?}");
+        }
+    }
+    assert_eq!(rui.state.rooms.len(), 4, "os canais já estão na lista");
+    rui.assert_one_reply_each();
+}

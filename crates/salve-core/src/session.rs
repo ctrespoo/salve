@@ -24,7 +24,10 @@ use matrix_sdk::{
     timeout::timeout,
 };
 use matrix_sdk_ui::{room_list_service, sync_service, sync_service::SyncService};
-use salve_api::{Account, Connection, DeviceId, Event, Failure, FailureKind, MediaId, SessionState, UserId};
+use salve_api::{
+    Account, Connection, DeviceId, Event, Failure, FailureKind, MediaId, Membership, RoomId, SessionState,
+    UserId,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
@@ -33,7 +36,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::broadcast::{Receiver, error::RecvError};
+use tokio::sync::{
+    broadcast::{Receiver, error::RecvError},
+    watch,
+};
 
 const RECORD_KEY: &str = "session";
 
@@ -266,6 +272,12 @@ pub(crate) struct Session {
     /// Canais criados que ainda não constam na comunidade.
     pub(crate) unlisted: RefCell<HashSet<OwnedRoomId>>,
     pub(crate) waiters: queue::Waiters,
+    /// Salas com a fila parada depois de um erro passageiro, à espera do reenvio.
+    pub(crate) stopped: RefCell<HashSet<OwnedRoomId>>,
+    /// Convites de comunidade aceitos que ainda não têm o que mostrar: seguem como convite.
+    pub(crate) joining: RefCell<HashMap<OwnedRoomId, Membership>>,
+    /// Salas e comunidades que a interface já recebeu como suas.
+    pub(crate) listed: watch::Sender<HashSet<RoomId>>,
     /// Só mensagens a partir daqui geram aviso.
     pub(crate) started: MilliSecondsSinceUnixEpoch,
     pub(crate) presence: Presences,
@@ -411,6 +423,9 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
         creating: Cell::new(0),
         unlisted: RefCell::default(),
         waiters: Default::default(),
+        stopped: RefCell::default(),
+        joining: RefCell::default(),
+        listed: watch::Sender::default(),
         started: MilliSecondsSinceUnixEpoch::now(),
         presence,
         ignored: RefCell::default(),
@@ -476,6 +491,7 @@ async fn watch_connection(session: Rc<Session>, fresh: bool) {
             if connection == Connection::Online {
                 synced = true;
                 session.client.send_queue().set_enabled(true).await;
+                session.stopped.borrow_mut().clear();
                 let _ = session.rooms_dirty.unbounded_send(None);
                 let _ = session.security_dirty.unbounded_send(());
                 session.publish_account().await;
