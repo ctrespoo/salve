@@ -119,6 +119,10 @@ catalog! {
     changed_picture: "{} mudou a foto de perfil", "{} changed their profile picture";
     partial_space: "Comunidade “{}” criada. Canais que faltaram: {channel}.", "Created “{}”. Missing channels: {channel}.";
     server_down: "O servidor está indisponível. Tente de novo em instantes.", "The server is unavailable. Try again shortly.";
+    retry_automatic: "O servidor não respondeu. Sua mensagem está na fila e o Salve vai tentar de novo automaticamente.", "The server didn’t respond. Your message is queued and Salve will retry automatically.";
+    retry_now: "Tentar agora", "Retry now";
+    syncing_channels: "Sincronizando canais…", "Syncing channels…";
+    waiting_short: "Aguardando servidor…", "Waiting for server…";
     queued_server: "Na fila · Aguardando o servidor", "Queued · Waiting for the server";
     finalizing: "Finalizando envio…", "Finishing upload…";
     single_selected: "1 selecionada", "1 selected";
@@ -128,7 +132,6 @@ catalog! {
     forward_failed: "Não foi possível concluir o encaminhamento.", "Couldn’t finish forwarding.";
     waiting_server: "Aguardando confirmação do servidor…", "Waiting for server confirmation…";
     server_reconnect: "O servidor não respondeu. Tentando reconectar…", "The server didn’t respond. Reconnecting…";
-    auto_reconnect: "Conexão interrompida. Tentando reconectar…", "Connection interrupted. Reconnecting…";
     waiting_peer: "Carregando participante…", "Loading participant…";
     no_messages: "Ainda sem mensagens", "No messages yet";
     call_moved: "Chamada em outra janela", "Call in another window";
@@ -510,7 +513,8 @@ catalog! {
     share_starting: "Iniciando transmissão…", "Starting screen share…";
     share_wait: "Ninguém vê sua tela ainda.", "No one can see your screen yet.";
     share_paused: "Transmissão interrompida", "Screen share interrupted";
-    share_hidden: "Ninguém vê sua tela. A transmissão volta com a conexão.", "No one can see your screen. Sharing will resume when you reconnect.";
+    share_hidden: "Ninguém vê sua tela. Tentando retomar a transmissão…", "No one can see your screen. Trying to resume sharing…";
+    share_call_failed: "A conexão caiu e sua transmissão foi encerrada. Ao voltar, inicie a transmissão de novo.", "The connection dropped and your screen share ended. Share again after reconnecting.";
     share_ended: "Fim da transmissão", "Sharing stopped";
     share_lost: "Sua transmissão foi encerrada após a queda da conexão. Transmita de novo para compartilhar a tela.", "Your screen share ended when the connection dropped. Share again to restart it.";
     share_loading: "Carregando transmissão…", "Loading stream…";

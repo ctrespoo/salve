@@ -925,8 +925,8 @@ impl Context<'_> {
                 }),
             },
             Some(EventSendState::NotSentYet { .. }) => Delivery::Queued,
-            // Só a rede fica na fila calada: o provedor com problema é dito como é, e o envio continua
-            // sendo tentado. Durante o reenvio o que se diz é "enviando".
+            // Só a rede fica na fila calada: o provedor com problema é dito como é, e continua dito
+            // durante os reenvios automáticos. "Enviando" volta quando a pessoa tenta de novo.
             Some(EventSendState::SendingFailed { error, is_recoverable: true })
                 if error::kind(error) != FailureKind::ServerUnavailable =>
             {

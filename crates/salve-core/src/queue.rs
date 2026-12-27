@@ -184,9 +184,6 @@ pub(crate) async fn watch(session: Rc<Session>, mut updates: Receiver<SendQueueU
             room = paused.select_next_some() => {
                 let room: SdkRoom = room;
                 room.send_queue().set_enabled(true);
-                // Em reenvio: o que mostrava a falha volta a "enviando".
-                session.stopped.borrow_mut().remove(room.room_id());
-                session.timelines.refresh();
                 continue;
             }
         };
@@ -202,6 +199,7 @@ pub(crate) async fn watch(session: Rc<Session>, mut updates: Receiver<SendQueueU
             RoomSendQueueUpdate::SentEvent { transaction_id, .. }
             | RoomSendQueueUpdate::CancelledLocalEvent { transaction_id } => {
                 failures.remove(&transaction_id);
+                session.stopped.borrow_mut().remove(&room_id);
                 session.waiters.finish(&transaction_id, Ok(()));
             }
             RoomSendQueueUpdate::SendError { transaction_id, error, is_recoverable } => {

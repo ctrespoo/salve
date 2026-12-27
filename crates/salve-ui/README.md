@@ -82,7 +82,7 @@ para mudar tema, idioma e som durante o uso.
 | `lento falhar` | O primeiro pedido de ação falha. Tente criar um grupo com foto e repita sem preencher de novo. |
 | `lento arquivo` | O seletor de anexos fornece um CSV. |
 | `lento offline`, `lento envio` | Envie uma mensagem para ver a fila ou repetir um envio que falhou. |
-| `envio` | A primeira mensagem enviada falha. Abra as ações da mensagem para reenviar ou descartar. |
+| `envio` | O servidor não responde ao primeiro envio. A mensagem fica na fila e é confirmada após 11 segundos. Também dá para tentar agora ou descartar. |
 | `recebida` | Chamada recebida. |
 | `chamada` | Grade de participantes. Clique em Transmitir e alterne entre janela e tela. |
 | `chamada audio` | Escolha da captura com áudio disponível. |
@@ -116,11 +116,14 @@ Passe os nomes ao exemplo depois de `--`. Combine com `claro` ou `en`.
 - `eco lento` separa a chegada da mensagem e a confirmação do pedido em 1,9 s. Também atrasa a confirmação de saída depois do desligamento da chamada.
 - `mudancas` mostra edição, exclusão e reação pendentes e um arquivo aguardando confirmação após o upload.
 - `recusar` exibe a alteração por três segundos e simula a recusa de edição, exclusão ou reação.
-- `envio` falha no primeiro envio e permite reenviar. `servidor` mantém os envios na fila com a internet disponível. `voltar-rede` simula uma queda de cinco segundos.
+- `canais-tardios` separa a resposta da criação da comunidade e a chegada dos canais por 3,2 segundos.
+- `queda-rede` falha na primeira indicação de digitação, antes da queda detectada pelo sync. Digite nos primeiros 4 segundos.
+- `chamada queda-total` interrompe a transmissão e derruba a chamada. Use “Tentar de novo” para recuperar a voz.
+- `envio` simula o reenvio automático. `servidor` mantém os envios na fila com a internet disponível. `voltar-rede` simula uma queda de cinco segundos.
 - `perdida` inclui uma chamada perdida de Rafa na lista. `registro` mostra os três resultados de chamada na conversa com Bia.
 - `parcial` simula uma comunidade criada sem dois dos canais iniciais. `outra-janela` simula a chamada assumida em outra janela.
 - `queda` faz a primeira tentativa emitir tanto a falha da chamada quanto o erro do pedido.
-- `chamada publicar`, `chamada retomar` e `chamada perder` mudam o estado da transmissão após seis segundos. `chamada mic-incerto` simula participantes sem informação do microfone.
+- `chamada publicar`, `chamada retomar` e `chamada perder` mudam o estado da transmissão após seis segundos. `chamada mic-incerto` simula uma pessoa entrando enquanto as outras já estão conectadas.
 - `assistir primeiro-quadro` atrasa a chegada da imagem em seis segundos.
 - `dmconvite sync-tardio` confirma a entrada antes de atualizar a conversa. `audio-lido` mostra um áudio com diferença de dois segundos entre prévia e mensagem.
 - `recusar apagar` recusa uma edição e permite apagar a mensagem depois. `fila-lenta` aguarda mais de dez segundos para confirmar alterações.

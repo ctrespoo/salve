@@ -247,6 +247,56 @@ impl Drop for Video {
     }
 }
 
+// A falha da chamada e a retirada do estado local podem chegar em qualquer ordem.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum ShareRecovery {
+    Interrupted(RoomId),
+    Ended(RoomId),
+}
+impl ShareRecovery {
+    fn observe(state: &mut Option<Self>, previous: Option<&Call>, next: Option<&Call>, leaving: bool) {
+        if leaving {
+            *state = None;
+        } else if let Some(call) = next {
+            if matches!(call.share, ShareState::Interrupted)
+                || (call.phase == CallPhase::Reconnecting && matches!(call.share, ShareState::On { .. }))
+            {
+                *state = Some(Self::Interrupted(call.room.clone()));
+            } else if matches!(call.share, ShareState::Starting | ShareState::On { .. })
+                || matches!(state, Some(Self::Interrupted(id) | Self::Ended(id)) if *id != call.room)
+            {
+                *state = None;
+            } else if transport_ready(call) && matches!(state, Some(Self::Interrupted(_))) {
+                *state = Some(Self::Ended(call.room.clone()));
+            }
+        } else if let Some(call) = previous
+            && (matches!(call.share, ShareState::On { .. } | ShareState::Interrupted)
+                || matches!(state, Some(Self::Interrupted(id)) if *id == call.room))
+        {
+            *state = Some(Self::Ended(call.room.clone()));
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PeerState {
+    Loading,
+    Joining,
+    Disconnected,
+    Present,
+}
+
+pub(super) fn peer_state(peer: &Participant, local_connected: bool) -> PeerState {
+    if !local_connected {
+        PeerState::Loading
+    } else if !peer.connected {
+        PeerState::Disconnected
+    } else if peer.microphone.is_none() {
+        PeerState::Joining
+    } else {
+        PeerState::Present
+    }
+}
+
 fn sharing(c: &Call) -> bool {
     transport_ready(c) && matches!(c.share, ShareState::On { .. })
 }
@@ -320,6 +370,12 @@ impl Salve {
         }
     }
     pub(super) fn call_changed(&mut self, next: Option<Arc<Call>>, w: &mut Window, cx: &mut Cx) {
+        ShareRecovery::observe(
+            &mut self.desk.share_recovery,
+            self.call.as_deref(),
+            next.as_deref(),
+            self.desk.leaving.is_some(),
+        );
         let old = std::mem::replace(&mut self.call, next);
         if old.as_ref().map(|c| &c.room) != self.call.as_ref().map(|c| &c.room) {
             self.call_clock = CallClock::Idle;
@@ -608,6 +664,14 @@ impl Salve {
                 .child(fill().child(bold(t.call_moved, 15., p.fg)).child(label(t.moved_detail, 14., p.fg)))
                 .child(self.tool("x", t.close, |s, _, _| s.desk.failure = None).id("close-call-moved"));
         }
+        let lost_share = matches!(&self.desk.share_recovery, Some(ShareRecovery::Ended(id)) if id==room);
+        let detail = if lost_share && reason.kind == FailureKind::ConnectionLost {
+            t.share_call_failed.to_owned()
+        } else if lost_share {
+            format!("{} {}", self.failure(reason.kind), t.share_ended)
+        } else {
+            self.failure(reason.kind)
+        };
         let room = room.clone();
         let retry = self.btn("refresh-cw", t.retry, move |s, w, cx| {
             s.desk.failure = None;
@@ -620,28 +684,43 @@ impl Salve {
                 .map_or((false, false, false), |v| (v.1, v.2, v.3));
             s.start_voice(room.clone(), ring, microphone, camera, w, cx)
         });
-        let close = self.tool("x", t.close, |s, _, _| s.desk.failure = None).id("close-call-failure");
+        let close = self
+            .tool("x", t.close, |s, _, _| {
+                s.desk.failure = None;
+                s.desk.share_recovery = None
+            })
+            .id("close-call-failure");
         let mut banner = col().flex_none().bg(rgb(p.risk)).gap_1().px_3().py_1();
         let title = row().gap_2().child(icon("phone-off", 18., p.bad));
         if self.small() {
             banner = banner
                 .child(title.child(bold(t.call_failed, 15., p.fg).flex_1()).child(close))
-                .child(label(self.failure(reason.kind), 14., p.fg))
+                .child(label(detail, 14., p.fg))
                 .child(row().justify_end().child(retry));
         } else {
             banner = banner.child(
                 title
                     .child(bold(t.call_failed, 14., p.fg))
-                    .child(label(self.failure(reason.kind), 14., p.fg).min_w_0().flex_1())
+                    .child(label(detail, 14., p.fg).min_w_0().flex_1())
                     .child(retry)
                     .child(close),
             );
         }
         banner
     }
+    fn stop_share(&mut self) {
+        self.desk.share_recovery = None;
+        self.send(Command::StopShare)
+    }
+    fn share_ended(&self, c: &Call) -> bool {
+        matches!(&self.desk.share_recovery, Some(ShareRecovery::Ended(id)) if id==&c.room)
+            && transport_ready(c)
+            && c.share == ShareState::Off
+    }
     pub(super) fn call_summary(&self, c: &Call) -> Div {
         let p = self.p;
-        let lost = c.problem.as_ref().is_some_and(|f| f.kind == FailureKind::ShareLost);
+        let lost =
+            self.share_ended(c) || c.problem.as_ref().is_some_and(|f| f.kind == FailureKind::ShareLost);
         let status = match c.share {
             ShareState::Interrupted => self.t.share_paused,
             ShareState::Starting => self.t.share_starting,
@@ -888,12 +967,18 @@ impl Salve {
                         .child(self.tool("x", t.close, |s, _, _| s.stream_ended = false)),
                 )
             }
-            if let Some(problem) = c.problem.as_ref().filter(|problem| {
-                !self.problem_hidden
-                    && !(problem.kind == FailureKind::ConnectionLost
-                        && matches!(c.share, ShareState::Interrupted))
-            }) {
-                let ic = match problem.kind {
+            let problem = c
+                .problem
+                .as_ref()
+                .map(|f| f.kind)
+                .filter(|kind| {
+                    !(self.problem_hidden
+                        || c.phase == CallPhase::Reconnecting
+                            && matches!(kind, FailureKind::ConnectionLost | FailureKind::ServerUnavailable))
+                })
+                .or_else(|| self.share_ended(c).then_some(FailureKind::ShareLost));
+            if let Some(problem) = problem {
+                let ic = match problem {
                     FailureKind::CameraDenied => "video-off",
                     FailureKind::MicrophoneDenied => "mic-off",
                     FailureKind::CaptureDenied | FailureKind::ShareSourceClosed | FailureKind::ShareLost => {
@@ -901,21 +986,11 @@ impl Salve {
                     }
                     _ => "wifi-off",
                 };
-                let mut bar = row().gap_2().child(icon(ic, 18., p.accent)).child(
-                    bold(
-                        match (c.phase, problem.kind) {
-                            (CallPhase::Reconnecting, FailureKind::ConnectionLost) => t.auto_reconnect.into(),
-                            (CallPhase::Reconnecting, FailureKind::ServerUnavailable) => {
-                                t.server_reconnect.into()
-                            }
-                            (_, kind) => self.failure(kind),
-                        },
-                        14.,
-                        p.accent,
-                    )
-                    .flex_1(),
-                );
-                let again = match problem.kind {
+                let mut bar = row()
+                    .gap_2()
+                    .child(icon(ic, 18., p.accent))
+                    .child(bold(self.failure(problem), 14., p.accent).flex_1());
+                let again = match problem {
                     FailureKind::CameraDenied => {
                         Some(self.btn("video", t.retry, send(Command::SetCamera(true))))
                     }
@@ -940,7 +1015,12 @@ impl Salve {
                         .py_2()
                         .flex_none()
                         .bg(rgb(p.tint))
-                        .child(bar.child(self.tool("x", t.close, |s, _, _| s.problem_hidden = true)))
+                        .child(bar.child(self.tool("x", t.close, move |s, _, _| {
+                            s.problem_hidden = true;
+                            if problem == FailureKind::ShareLost {
+                                s.desk.share_recovery = None
+                            }
+                        })))
                         .children(again),
                 )
             }
@@ -972,7 +1052,7 @@ impl Salve {
                         )
                         .when(c.share == ShareState::Starting, |d| {
                             d.child(
-                                self.tool("screen-share-off", t.stop_share, send(Command::StopShare))
+                                self.tool("screen-share-off", t.stop_share, |s, _, _| s.stop_share())
                                     .id("cancel-share"),
                             )
                         }),
@@ -1009,6 +1089,8 @@ impl Salve {
         }
         let waiting = !ready(c) || denied(c);
         if waiting || self.desk.ready_until > 0 {
+            let reconnecting_server = c.phase == CallPhase::Reconnecting
+                && c.problem.as_ref().is_some_and(|f| f.kind == FailureKind::ServerUnavailable);
             let color = if waiting { p.accent } else { p.ok };
             let status = if waiting {
                 t.voice_silent
@@ -1026,7 +1108,13 @@ impl Salve {
                     .py_2()
                     .bg(rgb(if waiting { p.tint } else { p.panel }))
                     .child(icon(if waiting || !c.microphone { "mic-off" } else { "mic" }, 20., color))
-                    .when(waiting && !compact, |d| d.child(bold(self.phase(c), 15., color)))
+                    .when(waiting && !compact, |d| {
+                        d.child(bold(
+                            if reconnecting_server { t.server_reconnect } else { self.phase(c) },
+                            15.,
+                            color,
+                        ))
+                    })
                     .child(bold(status, 15., if waiting { p.fg } else { color })),
             );
         }
@@ -1264,25 +1352,20 @@ impl Salve {
                     bg
                 },
             ));
-        let waiting = v.me && self.call.as_deref().is_some_and(|c| !ready(c));
-        let loading = !v.me && !v.connected && self.call.as_ref().is_none_or(|c| !transport_ready(c));
-        let state_icon = if waiting {
-            "mic-off"
-        } else if loading {
-            "clock"
+        let state = if v.me {
+            self.call
+                .as_deref()
+                .filter(|c| !ready(c))
+                .map(|_| ("mic-off", p.bad, if self.small() { t.voice_off } else { t.voice_silent }))
         } else {
-            "wifi-off"
+            match peer_state(v, self.call.as_deref().is_some_and(transport_ready)) {
+                PeerState::Loading => Some(("clock", p.sub, t.waiting_peer)),
+                PeerState::Joining => Some(("clock", p.accent, t.voice_wait)),
+                PeerState::Disconnected => Some(("wifi-off", p.bad, t.disconnected)),
+                PeerState::Present => None,
+            }
         };
-        if waiting || !v.connected {
-            let text = if loading {
-                t.waiting_peer
-            } else if waiting && self.small() {
-                t.voice_off
-            } else if waiting {
-                t.voice_silent
-            } else {
-                t.disconnected
-            };
+        if let Some((state_icon, tone, text)) = state {
             return d
                 .flex_col()
                 .gap_3()
@@ -1299,7 +1382,7 @@ impl Salve {
                             .py_2()
                             .px_3()
                             .bg(rgb(p.panel))
-                            .child(icon(state_icon, 18., if loading { p.sub } else { p.bad }))
+                            .child(icon(state_icon, 18., tone))
                             .child(
                                 bold(text, if self.small() { 12. } else { 14. }, p.fg)
                                     .text_center()
@@ -1307,14 +1390,7 @@ impl Salve {
                             ),
                     )
                 })
-                .when(strip, |d| {
-                    d.child(
-                        icon(state_icon, 16., if loading { p.sub } else { p.bad })
-                            .absolute()
-                            .bottom_1()
-                            .right_1(),
-                    )
-                });
+                .when(strip, |d| d.child(icon(state_icon, 16., tone).absolute().bottom_1().right_1()));
         }
         let camera_track =
             v.camera.as_ref().filter(|_| v.me || self.call.as_deref().is_some_and(transport_ready));
@@ -1451,7 +1527,7 @@ impl Salve {
             if s.call.as_ref().is_some_and(|c| c.share == ShareState::Off) {
                 s.show(Dialog::Picker, w, cx)
             } else {
-                s.send(Command::StopShare)
+                s.stop_share()
             }
         };
         d = d
@@ -1525,6 +1601,34 @@ mod tests {
         assert!(matches!(restored, CallClock::Started(500)));
     }
 
+    #[test]
+    fn interrupted_share_survives_call_teardown_until_republished() {
+        let mut recovery = None;
+        let mut c = active_call();
+        c.phase = CallPhase::Reconnecting;
+        c.share = ShareState::Interrupted;
+        ShareRecovery::observe(&mut recovery, None, Some(&c), false);
+        assert!(matches!(recovery, Some(ShareRecovery::Interrupted(_))));
+        ShareRecovery::observe(&mut recovery, Some(&c), None, false);
+        assert!(matches!(recovery, Some(ShareRecovery::Ended(_))));
+        c.phase = CallPhase::Connected;
+        c.share = ShareState::Off;
+        ShareRecovery::observe(&mut recovery, None, Some(&c), false);
+        assert!(matches!(recovery, Some(ShareRecovery::Ended(_))));
+        c.share = ShareState::Starting;
+        ShareRecovery::observe(&mut recovery, None, Some(&c), false);
+        assert!(recovery.is_none());
+    }
+
+    #[test]
+    fn leaving_voice_does_not_report_a_lost_share() {
+        let mut c = active_call();
+        c.share = ShareState::Interrupted;
+        let mut recovery = Some(ShareRecovery::Interrupted(c.room.clone()));
+        ShareRecovery::observe(&mut recovery, Some(&c), None, true);
+        assert!(recovery.is_none());
+    }
+
     fn active_call() -> Call {
         Call {
             microphone: true,
@@ -1552,6 +1656,21 @@ mod tests {
             problem: None,
         }
     }
+    #[test]
+    fn remote_join_is_distinct_from_mute_and_local_reconnect() {
+        let mut c = active_call();
+        let peer = &mut Arc::make_mut(&mut c.participants)[0];
+        peer.me = false;
+        peer.microphone = None;
+        assert_eq!(peer_state(peer, true), PeerState::Joining);
+        assert_eq!(peer_state(peer, false), PeerState::Loading);
+        peer.microphone = Some(false);
+        assert_eq!(peer_state(peer, true), PeerState::Present);
+        peer.connected = false;
+        assert_eq!(peer_state(peer, true), PeerState::Disconnected);
+        assert_eq!(peer_state(peer, false), PeerState::Loading);
+    }
+
     #[test]
     fn unknown_microphone_is_not_ready_to_speak() {
         let mut call = active_call();

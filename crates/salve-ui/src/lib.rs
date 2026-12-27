@@ -698,6 +698,14 @@ impl Salve {
     fn text(&self, k: Field, cx: &App) -> Arc<str> {
         self.value(k, cx).trim().into()
     }
+    fn focus_field(&self, field: Field, w: &mut Window, cx: &mut App) {
+        use gpui_kit::component::input::RopeExt as _;
+        self.fields[&field].update(cx, |i, cx| {
+            i.focus(w, cx);
+            let end = i.text().offset_to_position(i.text().len());
+            i.set_cursor_position(end, w, cx)
+        })
+    }
     fn set(&self, k: Field, v: &str, w: &mut Window, cx: &mut Cx) {
         self.fields[&k].update(cx, |i, cx| i.set_value(v.to_owned(), w, cx))
     }
@@ -778,6 +786,10 @@ impl Salve {
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
         self.update_feedback(cx);
+        if self.desk.network_until != 0 && self.platform.now_ms() >= self.desk.network_until {
+            self.desk.network_until = 0;
+            cx.notify()
+        }
         if self.desk.rejected.is_some_and(|(_, _, until)| self.platform.now_ms() >= until) {
             self.desk.rejected = None;
             cx.notify()
@@ -995,7 +1007,8 @@ impl Render for Salve {
         if !signed {
             root = root.child(self.entry(cx))
         } else {
-            if self.connection == Connection::Offline {
+            let offline = self.connection == Connection::Offline || self.desk.network_until != 0;
+            if offline {
                 status = Some(
                     center()
                         .flex_none()
@@ -1012,8 +1025,7 @@ impl Render for Salve {
             }
             if self.dialog.is_none()
                 && let Some(err) = self.error
-                && !(self.connection == Connection::Offline
-                    && matches!(err, FailureKind::Offline | FailureKind::ConnectionLost))
+                && !matches!(err, FailureKind::Offline | FailureKind::ConnectionLost)
             {
                 root = root.child(self.error_bar(err))
             }
@@ -1083,9 +1095,19 @@ impl Render for Salve {
                     other => self.failure(other),
                 };
                 let text = format!("{} {detail}", action.failed(self.t));
-                root = root.child(self.notice(&text, true))
-            } else if self.connection == Connection::Online && self.waiting_on_mutation() {
-                root = root.child(self.notice(self.t.still_waiting, false))
+                root = root.child(self.rejection_notice(&text))
+            } else if !offline && self.platform.kind() == PlatformKind::Windows && self.waiting_on_mutation()
+            {
+                status = Some(
+                    center().gap_2().child(icon("clock", 16., p.accent)).child(
+                        label(
+                            if self.small() { self.t.waiting_short } else { self.t.still_waiting },
+                            13.,
+                            p.fg,
+                        )
+                        .truncate(),
+                    ),
+                );
             }
         }
         if self.desk.copied_until > 0 {
@@ -1118,7 +1140,9 @@ impl Render for Salve {
         }
         if self.platform.kind() != PlatformKind::Windows
             && self.desk.rejected.is_none()
-            && !self.waiting_on_mutation()
+            && (!self.waiting_on_mutation()
+                || self.connection != Connection::Online
+                || self.desk.network_until != 0)
             && let Some(bar) = status.take()
         {
             root = root.child(self.notice_container().child(bar.rounded(px(12.)).shadow_md()));

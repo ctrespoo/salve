@@ -192,6 +192,14 @@ impl Salve {
                         if self.provider.is_none() {
                             self.send(Command::DiscoverProvider { server: self.server.clone() })
                         }
+                        if self.provider.as_ref().is_some_and(|p| p.password) && self.dialog.is_none() {
+                            let field = if self.text(Field::User, cx).is_empty() {
+                                Field::User
+                            } else {
+                                Field::Password
+                            };
+                            self.focus_field(field, w, cx)
+                        }
                         self.error = reason.map(|v| v.kind).filter(|_| !self.unreadable_session)
                     }
                     SessionState::WaitingBrowser { ref url } => {
@@ -212,6 +220,9 @@ impl Salve {
                 }
             }
             Event::Connection(v) => {
+                if matches!(v, Connection::Online | Connection::Offline) {
+                    self.desk.network_until = 0;
+                }
                 if v == Connection::Online && self.connection != v {
                     self.media.failed.clear();
                 }
@@ -301,6 +312,16 @@ impl Salve {
                 let was_invitation = matches!(&self.dialog, Some(Dialog::Room(id))
                     if self.space(id).is_some_and(|s| matches!(s.membership, Membership::Invited { .. })));
                 self.communities = v;
+                if self.desk.syncing_channels.as_ref().is_some_and(|id| {
+                    self.space(id).is_some_and(|s| s.categories.iter().any(|cat| !cat.channels.is_empty()))
+                }) && let Some(id) = self.desk.syncing_channels.take()
+                    && self.community.as_ref() == Some(&id)
+                    && self.chat.is_none()
+                    && self.page == Page::Chat
+                    && self.dialog.is_none()
+                {
+                    self.choose_space(id, w, cx)
+                }
                 if was_invitation
                     && matches!(&self.dialog, Some(Dialog::Room(id))
                     if self.space(id).is_none_or(|s| s.membership == Membership::Joined))
@@ -477,6 +498,9 @@ impl Salve {
                 if self.call.as_ref().is_some_and(|c| c.room == room) {
                     self.call_changed(None, w, cx)
                 }
+                if failure.kind != FailureKind::OpenedElsewhere {
+                    self.desk.left_room = Some(room.clone());
+                }
                 self.desk.failure = Some((room, failure));
                 self.desk.leave_at = None;
                 self.disconnected_sound()
@@ -561,6 +585,9 @@ impl Salve {
                     self.desk.saved_until = 0
                 }
                 self.form.pending.retain(|r| *r != request);
+                if form && !self.saving() && self.form.failed {
+                    self.focus_dialog(w, cx)
+                }
                 if form && !self.saving() && !self.form.failed && matches!(result, Ok(Outcome::Done)) {
                     self.close(w, cx)
                 }
@@ -677,6 +704,14 @@ impl Salve {
                         _ => self.error = Some(f.kind),
                     },
                 }
+                // Um pedido pode falhar antes do sync, ou sem que a conexão toda caia.
+                if self.account().is_some()
+                    && self.dialog.is_none()
+                    && matches!(self.error, Some(FailureKind::Offline | FailureKind::ConnectionLost))
+                {
+                    self.error = None;
+                    self.desk.network_until = self.platform.now_ms() + 7000;
+                }
             }
         }
     }
@@ -738,6 +773,14 @@ impl Salve {
                 if !matches!(op, Pending::Navigate(_)) {
                     return;
                 }
+                // A resposta da criação pode preceder os vínculos dos canais no sync.
+                // Os três canais iniciais são geral, avisos e voz.
+                if self.form.defaults
+                    && missing.len() < 3
+                    && self.space(&id).is_none_or(|s| s.categories.iter().all(|cat| cat.channels.is_empty()))
+                {
+                    self.desk.syncing_channels = Some(id.clone());
+                }
                 self.desk.partial = self
                     .form
                     .creating
@@ -792,7 +835,16 @@ impl Salve {
             Outcome::Provider(p) => {
                 self.server = p.server.clone();
                 self.user_hint(w, cx);
+                if p.password
+                    && self.dialog.is_none()
+                    && matches!(self.session, SessionState::SignedOut { .. })
+                {
+                    self.focus_field(Field::User, w, cx);
+                }
                 self.provider = Some(p);
+                if matches!(self.dialog, Some(Dialog::Register)) {
+                    self.focus_dialog(w, cx)
+                }
                 if matches!(
                     self.error,
                     Some(FailureKind::ProviderNotFound | FailureKind::ProviderUnsupported)

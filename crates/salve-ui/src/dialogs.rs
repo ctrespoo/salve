@@ -57,7 +57,6 @@ impl Salve {
             Dialog::Community | Dialog::Channel(_) | Dialog::Category(_) | Dialog::Rename(_) => {
                 self.set(Field::Name, "", w, cx);
                 self.set(Field::Topic, "", w, cx);
-                self.fields[&Field::Name].update(cx, |input, cx| input.focus(w, cx));
             }
             Dialog::Confirm { .. } => self.set(Field::Reason, "", w, cx),
             Dialog::Image(_) | Dialog::AttachmentPreview => self.desk.zoom = 1.,
@@ -72,10 +71,7 @@ impl Salve {
                 self.desk.tone_open = false;
                 self.desk.emoji_hover = None;
                 self.set(Field::PaletteQuery, "", w, cx);
-                self.fields[&Field::PaletteQuery].update(cx, |i, cx| {
-                    i.set_placeholder(self.t.search, w, cx);
-                    i.focus(w, cx)
-                })
+                self.fields[&Field::PaletteQuery].update(cx, |i, cx| i.set_placeholder(self.t.search, w, cx))
             }
             Dialog::Picker => {
                 self.picker = SharePicker::Loading;
@@ -84,6 +80,45 @@ impl Salve {
             _ => {}
         }
         self.dialog = Some(dialog);
+        self.focus_dialog(w, cx)
+    }
+
+    pub(super) fn focus_dialog(&self, w: &mut Window, cx: &mut App) {
+        let Some(dialog) = &self.dialog else { return };
+        let initial = match dialog {
+            Dialog::Jump | Dialog::Forward(_) | Dialog::React(_) | Dialog::Emoji => Some(Field::PaletteQuery),
+            Dialog::NewChat | Dialog::Invite(_) => Some(Field::Query),
+            Dialog::Group
+            | Dialog::Community
+            | Dialog::Channel(_)
+            | Dialog::Category(_)
+            | Dialog::Rename(_) => Some(Field::Name),
+            Dialog::Provider => Some(Field::Server),
+            Dialog::Report(..)
+            | Dialog::Confirm {
+                action: Command::Ban { .. } | Command::Kick { .. } | Command::DeleteMessage { .. },
+                ..
+            } => Some(Field::Reason),
+            Dialog::Recover => Some(Field::Key),
+            Dialog::Register
+                if self
+                    .provider
+                    .as_ref()
+                    .is_some_and(|p| matches!(p.registration, Registration::Form { .. })) =>
+            {
+                Some(Field::User)
+            }
+            Dialog::Settings(id)
+                if self.form.settings == manage::Section::Identity
+                    && self.permissions(id).change_settings =>
+            {
+                Some(Field::Name)
+            }
+            _ => None,
+        };
+        if let Some(field) = initial {
+            self.focus_field(field, w, cx)
+        }
     }
     pub(super) fn close(&mut self, w: &mut Window, cx: &mut Cx) {
         self.error = None;

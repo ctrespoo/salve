@@ -631,6 +631,9 @@ impl Salve {
                         d.opacity(0.73)
                     })
                     .id(format!("message-{}", m.event.as_ref().map_or(m.id.as_str(), EventId::as_str)))
+                    .when(m.body == Body::Deleted, |d| {
+                        d.on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                    })
                     .when(m.body != Body::Deleted, |d| {
                         d.on_mouse_down(
                             gpui_kit::MouseButton::Right,
@@ -807,37 +810,61 @@ impl Salve {
                         12.,
                         p.fg,
                     )),
-                Delivery::Failed(_)
-                    if self.pending(|cmd| {
-                        matches!(cmd,
-                    Command::RetrySend {room, message}
-                    if message == &m.id && Some(room) == self.chat.as_ref())
-                    }) =>
-                {
-                    status.child(icon("clock", 14., p.sub)).child(label(t.sending, 12., p.fg))
+                Delivery::Failed(f) => {
+                    let automatic = f.kind == FailureKind::ServerUnavailable;
+                    let retrying = self.pending(|cmd| matches!(cmd,
+                        Command::RetrySend { room, message } if message == &m.id && Some(room) == self.chat.as_ref()));
+                    if retrying && !automatic {
+                        return status.child(icon("clock", 14., p.sub)).child(label(t.sending, 12., p.fg));
+                    }
+                    if !automatic {
+                        status = status.child(icon("circle-alert", 15., p.bad)).child(label(
+                            self.failure(f.kind),
+                            12.,
+                            p.bad,
+                        ));
+                    }
+                    if let Some(room) = &self.chat {
+                        status = status
+                            .child(
+                                self.btn(
+                                    if retrying { "clock" } else { "refresh-cw" },
+                                    if automatic { t.retry_now } else { t.retry },
+                                    send(Command::RetrySend { room: room.clone(), message: m.id.clone() }),
+                                )
+                                .id(("retry-post", index))
+                                .when(!automatic, |d| d.bg(rgb(p.risk)))
+                                .when(retrying, |d| d.opacity(0.65)),
+                            )
+                            .child(
+                                self.tool(
+                                    "trash-2",
+                                    t.discard,
+                                    send(Command::DiscardFailed {
+                                        room: room.clone(),
+                                        message: m.id.clone(),
+                                    }),
+                                )
+                                .id(("discard-post", index)),
+                            );
+                    }
+                    if automatic {
+                        col()
+                            .gap_1()
+                            .min_w_0()
+                            .max_w(px(360.))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .items_start()
+                                    .child(icon("clock", 16., p.accent))
+                                    .child(label(t.retry_automatic, 13., p.fg).min_w_0().flex_1()),
+                            )
+                            .child(status)
+                    } else {
+                        status
+                    }
                 }
-                Delivery::Failed(f) => status
-                    .child(icon("circle-alert", 15., p.bad))
-                    .child(label(self.failure(f.kind), 12., p.bad))
-                    .when_some(self.chat.clone(), |d, room| {
-                        d.child(
-                            self.btn(
-                                "refresh-cw",
-                                t.retry,
-                                send(Command::RetrySend { room: room.clone(), message: m.id.clone() }),
-                            )
-                            .id(("retry-post", index))
-                            .bg(rgb(p.risk)),
-                        )
-                        .child(
-                            self.tool(
-                                "trash-2",
-                                t.discard,
-                                send(Command::DiscardFailed { room, message: m.id.clone() }),
-                            )
-                            .id(("discard-post", index)),
-                        )
-                    }),
             }
         }
 
@@ -1027,12 +1054,7 @@ impl Salve {
             s.desk.extra.clear();
             s.desk.tagged.clear();
             s.focus_composer(w, cx);
-            s.composer.update(cx, |i, cx| {
-                use gpui_kit::component::input::RopeExt as _;
-                i.set_value(text.to_string(), w, cx);
-                let end = i.text().offset_to_position(i.text().len());
-                i.set_cursor_position(end, w, cx)
-            })
+            s.set_draft_text(text, w, cx)
         }
     }
     fn shortcut(&self, index: usize, ic: &str, name: &'static str, action: impl Click) -> Button {
@@ -1095,15 +1117,17 @@ impl Salve {
         let id = room.id.clone();
         let mut d = col();
         if let Delivery::Failed(f) = &m.delivery {
-            d = d
-                .child(
-                    label(self.failure(f.kind), 14., self.p.bad).p_3().rounded(px(10.)).bg(rgb(self.p.risk)),
-                )
-                .child(self.primary(
-                    "refresh-cw",
-                    t.retry,
-                    submit(Command::RetrySend { room: id.clone(), message: m.id.clone() }),
-                ));
+            let automatic = f.kind == FailureKind::ServerUnavailable;
+            let note = if automatic {
+                label(t.retry_automatic, 14., p.fg).bg(rgb(p.tint))
+            } else {
+                label(self.failure(f.kind), 14., p.bad).bg(rgb(p.risk))
+            };
+            d = d.child(note.p_3().rounded(px(10.))).child(self.primary(
+                "refresh-cw",
+                if automatic { t.retry_now } else { t.retry },
+                submit(Command::RetrySend { room: id.clone(), message: m.id.clone() }),
+            ));
         }
         if let Body::Text(text) = &m.body {
             for (i, url) in text

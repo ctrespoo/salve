@@ -125,7 +125,12 @@ impl Salve {
             }
             let color = if active { p.accent } else { p.sub };
             nav = nav.child(
-                self.interactive(format!("manage-{text}"), text, move |s, _, _| {
+                self.interactive(format!("manage-{text}"), text, move |s, w, cx| {
+                    if tab == Identity && admin {
+                        s.focus_field(Field::Name, w, cx)
+                    } else {
+                        s.layer.focus(w, cx)
+                    }
                     s.form.settings = tab;
                     s.form.discard = false
                 })

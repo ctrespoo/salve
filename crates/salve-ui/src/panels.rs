@@ -72,7 +72,8 @@ impl Salve {
             Pane::Pins => self.load_pins(room),
             Pane::Members => {
                 self.set(Field::MemberQuery, "", w, cx);
-                self.fields[&Field::MemberQuery].update(cx, |i, cx| i.set_placeholder(self.t.search, w, cx))
+                self.fields[&Field::MemberQuery].update(cx, |i, cx| i.set_placeholder(self.t.search, w, cx));
+                self.focus_field(Field::MemberQuery, w, cx)
             }
             Pane::Search => {
                 self.set(Field::History, "", w, cx);

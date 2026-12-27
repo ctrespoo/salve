@@ -263,9 +263,9 @@ impl Salve {
             .w(px(width))
             .on_children_prepainted(self.video.rounded_cover(12))
     }
-    pub(super) fn notice(&self, text: &str, rejected: bool) -> Div {
+    pub(super) fn rejection_notice(&self, text: &str) -> Div {
         let p = self.p;
-        let tone = if rejected { p.bad } else { p.accent };
+        let tone = p.bad;
         self.notice_container().child(
             row()
                 .gap_2()
@@ -276,13 +276,9 @@ impl Salve {
                 .border_1()
                 .border_color(rgb(tone))
                 .shadow_md()
-                .child(icon(if rejected { "circle-alert" } else { "clock" }, 18., tone))
+                .child(icon("circle-alert", 18., tone))
                 .child(label(text.trim().to_owned(), 14., p.fg).min_w_0().flex_1())
-                .when(rejected, |d| {
-                    d.child(
-                        self.tool("x", self.t.close, |s, _, _| s.desk.rejected = None).id("close-rejected"),
-                    )
-                }),
+                .child(self.tool("x", self.t.close, |s, _, _| s.desk.rejected = None).id("close-rejected")),
         )
     }
     pub(super) fn waiting_on_mutation(&self) -> bool {

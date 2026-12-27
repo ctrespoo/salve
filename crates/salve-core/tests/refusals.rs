@@ -10,7 +10,7 @@ mod support;
 
 use proxy::Proxy;
 use salve_api::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::{Device, PASSWORD, Raw, data_dir, register, say, server, step};
 
 const SLOW: Duration = Duration::from_secs(3);
@@ -444,13 +444,17 @@ fn a_provider_error_never_leaves_the_queue_stuck_in_silence() {
     let message = say_sent(&mut device, &room, "alvo");
     let unavailable = |m: &Message| matches!(&m.delivery, Delivery::Failed(failure) if failure.kind == FailureKind::ServerUnavailable);
 
-    step("mensagem com 500: falha, e cada reenvio volta a dizer enviando");
+    step("mensagem com 500: a falha fica estável durante os reenvios, e sai sozinha");
     proxy.fail_after("/send/", 500, SLOW);
     device.ok(send(&room, "insiste"));
     let failed = device.wait("falha", |state| state.text(&room, "insiste").filter(unavailable));
-    let sending = |m: &Message| matches!(m.delivery, Delivery::Sending { .. });
-    when(&mut device, &room, &failed.id, "reenviando", sending);
-    when(&mut device, &room, &failed.id, "falha outra vez", unavailable);
+    let until = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+        let shown =
+            device.wait("mensagem", |state| state.messages(&room).find(|m| m.id == failed.id).cloned());
+        assert!(unavailable(&shown), "{:?}", shown.delivery);
+    }
     proxy.clear();
     sent(&mut device, &room, "insiste");
 

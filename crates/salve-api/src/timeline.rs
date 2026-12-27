@@ -186,5 +186,6 @@ pub enum Delivery {
     Read {
         by: u32,
     },
+    /// Com `ServerUnavailable` o envio continua sendo tentado sozinho.
     Failed(Failure),
 }

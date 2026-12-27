@@ -31,6 +31,7 @@ fn main() {
             || flag("recusar")
             || flag("envio")
             || flag("sync-tardio")
+            || flag("canais-tardios")
             || flag("fila-lenta")
         {
             let demo = Rc::downgrade(&backend);
@@ -46,6 +47,8 @@ fn main() {
         backend.boot();
         if [
             "publicar",
+            "queda-total",
+            "queda-rede",
             "retomar",
             "perder",
             "voltar-rede",

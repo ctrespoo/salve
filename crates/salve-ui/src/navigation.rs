@@ -47,7 +47,11 @@ impl Salve {
         self.drawer = false;
         self.expanded = false;
         self.page = page;
-        self.focus.focus(w, cx)
+        match self.page {
+            Page::Members(_) => self.focus_field(Field::Query, w, cx),
+            Page::Settings(Tab::Profile) => self.focus_field(Field::DisplayName, w, cx),
+            _ => self.focus.focus(w, cx),
+        }
     }
     pub(super) fn choose_space(&mut self, id: RoomId, w: &mut Window, cx: &mut Cx) {
         let Some(group) = self.space(&id) else { return };
@@ -85,6 +89,11 @@ impl Salve {
             self.expanded = false
         } else {
             self.page(Page::Chat, w, cx)
+        }
+        if self.current().is_some_and(|r| r.membership == Membership::Joined && r.permissions.send)
+            && self.dialog.is_none()
+        {
+            self.composer.update(cx, |i, cx| i.focus(w, cx))
         }
     }
     pub(super) fn select_chat(&mut self, id: Option<RoomId>, w: &mut Window, cx: &mut Cx) {
@@ -487,12 +496,11 @@ impl Salve {
     }
     fn voice_icons(&self, d: Button, v: &Participant, connected: bool) -> Button {
         let p = self.p;
-        if !v.connected {
-            return if connected {
-                d.opacity(0.6).child(icon("wifi-off", 16., p.bad))
-            } else {
-                d.child(icon("clock", 15., p.sub))
-            };
+        match call::peer_state(v, connected) {
+            call::PeerState::Loading => return d.child(icon("clock", 15., p.sub)),
+            call::PeerState::Joining => return d.opacity(0.64).child(icon("clock", 16., p.accent)),
+            call::PeerState::Disconnected => return d.opacity(0.6).child(icon("wifi-off", 16., p.bad)),
+            call::PeerState::Present => {}
         }
         d.when(v.speaking && v.microphone == Some(true), |d| d.child(icon("audio-lines", 16., p.ok)))
             .when(v.microphone == Some(false), |d| d.child(icon("mic-off", 16., p.sub)))
@@ -542,6 +550,7 @@ impl Salve {
                     _ if v.pending && !matches!(delivery, Some(Delivery::Failed(_))) => ("clock", tone),
                     Some(Delivery::Read { .. }) => ("check-check", p.accent),
                     Some(Delivery::Queued | Delivery::Sending { .. }) => ("clock", tone),
+                    Some(Delivery::Failed(f)) if f.kind == FailureKind::ServerUnavailable => ("clock", tone),
                     Some(Delivery::Failed(_))
                         if self.pending(|cmd| matches!(cmd,Command::RetrySend{room:r,..} if *r==room.id)) =>
                     {

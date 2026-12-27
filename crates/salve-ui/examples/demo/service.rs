@@ -7,6 +7,7 @@ enum Delayed {
     Sync(RoomId),
     Microphone(RoomId),
     Delivery(RoomId, MessageId, u8),
+    Channels(RoomId),
 }
 pub struct Demo {
     queue: RefCell<Vec<(Instant, Delayed)>>,
@@ -82,6 +83,16 @@ impl Demo {
         }
     }
     pub fn animate(&self, n: usize) {
+        if n == 5
+            && flag("queda-total")
+            && let Some(c) = self.call.take()
+        {
+            self.publish_call();
+            self.emit(Event::CallFailed {
+                room: c.room,
+                failure: Failure::new(FailureKind::ConnectionLost, "demo"),
+            });
+        }
         if n == 6 && (flag("publicar") || flag("retomar") || flag("perder")) {
             self.change_call(|c| {
                 c.phase = CallPhase::Connected;
@@ -97,7 +108,10 @@ impl Demo {
                 }
             });
         }
-        if flag("voltar-rede") && n == 5 {
+        if flag("queda-rede") && n == 5 {
+            self.emit(Event::Connection(Connection::Offline))
+        }
+        if flag("voltar-rede") && n == 5 || flag("queda-rede") && n == 9 {
             self.emit(Event::Connection(Connection::Online))
         }
         if flag("reconectar") && matches!(n, 4..=7) {
@@ -228,6 +242,40 @@ impl Demo {
             step,
         })))
     }
+    fn initial_channels(&self, community: &RoomId) -> Arc<[Category]> {
+        let mut channels = Vec::new();
+        for (name, kind, room_kind) in [
+            ("geral", ChannelKind::Text, RoomKind::Text),
+            ("avisos", ChannelKind::Announcements, RoomKind::Announcements),
+            ("Sala de voz", ChannelKind::Voice, RoomKind::Voice),
+        ] {
+            if flag("parcial") && kind != ChannelKind::Voice {
+                continue;
+            }
+            let mut r = room(name, room_kind);
+            r.id = RoomId::new(format!("{}/{name}", community.as_str()));
+            r.member_count = 1;
+            r.active_ms = NOW;
+            self.messages.borrow_mut().insert(
+                r.id.clone(),
+                vec![TimelineItem::Notice {
+                    id: MessageId::new("created"),
+                    who: user(4),
+                    notice: Notice::Created,
+                    timestamp_ms: NOW,
+                }],
+            );
+            channels.push(Channel {
+                id: r.id.clone(),
+                name: name.into(),
+                kind,
+                access: ChannelAccess::Joined,
+                restricted: false,
+            });
+            self.rooms.borrow_mut().push(Arc::new(r));
+        }
+        Arc::from([Category { id: None, name: "".into(), channels: channels.into() }])
+    }
     fn publish_call(&self) {
         self.emit(Event::Call(self.call.borrow().clone().map(Arc::new)))
     }
@@ -301,6 +349,7 @@ impl Demo {
             } else if flag("envio") && self.serial.get() == 1 {
                 m.event = None;
                 m.delivery = Delivery::Failed(Failure::new(FailureKind::ServerUnavailable, "demo"));
+                self.delay(11000, Delayed::Delivery(id.clone(), m.id.clone(), 5));
             }
             if flag("lento") && !matches!(m.delivery, Delivery::Queued | Delivery::Failed(_)) {
                 m.event = None;
@@ -578,14 +627,19 @@ impl Demo {
                 self.refresh_rooms();
                 return Ok(Outcome::Room(id));
             }
-            CreateCommunity { name, avatar, .. } => {
+            CreateCommunity { name, avatar, with_default_channels, .. } => {
                 let mut c = communities()[0].as_ref().clone();
                 c.name = name.clone();
                 c.avatar = avatar.map(|_| MediaId::new("game"));
                 c.id = RoomId::new(name);
                 let id = c.id.clone();
-                if flag("parcial") {
-                    c.categories = Arc::default();
+                c.categories = Arc::default();
+                if with_default_channels {
+                    if flag("canais-tardios") {
+                        self.delay(3200, Delayed::Channels(id.clone()));
+                    } else {
+                        c.categories = self.initial_channels(&id);
+                    }
                 }
                 self.spaces.borrow_mut().push(Arc::new(c));
                 self.refresh_rooms();
@@ -801,6 +855,11 @@ impl Demo {
                 }
                 let mut c = call(room);
                 c.microphone = microphone;
+                if flag("queda-total") && self.serial.replace(1) == 0 {
+                    c.phase = CallPhase::Reconnecting;
+                    c.share = ShareState::Interrupted;
+                    c.problem = Some(Failure::new(FailureKind::ConnectionLost, "demo"));
+                }
                 if flag("sem-sfu") {
                     c.phase = CallPhase::Reconnecting;
                     c.problem = Some(Failure::new(FailureKind::ConnectionLost, "demo"))
@@ -879,7 +938,12 @@ impl Demo {
                 if flag("sem-transmissao") {
                     c.problem = Some(Failure::new(FailureKind::ShareLost, "demo"));
                 }
-                if flag("mic-incerto") || c.phase == CallPhase::Reconnecting {
+                if flag("mic-incerto") {
+                    let peer = &mut Arc::make_mut(&mut c.participants)[2];
+                    peer.microphone = None;
+                    peer.speaking = false;
+                }
+                if c.phase == CallPhase::Reconnecting && !flag("retomar") && !flag("perder") {
                     for v in Arc::make_mut(&mut c.participants).iter_mut().skip(1) {
                         v.microphone = None;
                         v.speaking = false;
@@ -999,18 +1063,37 @@ impl Demo {
                 self.members(room)
             }
             RetrySend { room, message } => {
+                self.queue
+                    .borrow_mut()
+                    .retain(|(_, task)| !matches!(task,Delayed::Delivery(r,m,_) if *r==room&&*m==message));
                 self.edit(room.clone(), message.clone(), |m| {
                     m.delivery = Delivery::Sending { progress_percent: None }
                 });
                 self.delay(2250, Delayed::Delivery(room, message, 5))
             }
-            DiscardFailed { room, message } => self.history(room, |items| {
-                items.retain(|i| !matches!(i,TimelineItem::Message(m) if m.id==message))
-            }),
+            DiscardFailed { room, message } => {
+                self.queue
+                    .borrow_mut()
+                    .retain(|(_, task)| !matches!(task, Delayed::Delivery(r,m,_) if *r==room && *m==message));
+                self.history(room.clone(), |items| {
+                    items.retain(|i| !matches!(i,TimelineItem::Message(m) if m.id==message))
+                });
+                if flag("envio")
+                    && self.serial.get() == 1
+                    && let Some(r) = self.rooms.borrow_mut().iter_mut().find(|r| r.id == room)
+                {
+                    Arc::make_mut(r).latest =
+                        rooms().into_iter().find(|r| r.id == room).and_then(|r| r.latest.clone());
+                }
+                self.refresh_rooms()
+            }
             LoadOlder(id) => self.history(id, |items| {
                 eprintln!("history: older");
                 items.splice(0..0, older_page());
             }),
+            SetTyping { typing: true, .. } if flag("queda-rede") && self.serial.replace(1) == 0 => {
+                return Err(Failure::new(FailureKind::ConnectionLost, "demo"));
+            }
             CloseTimeline(_) | SetTyping { .. } | UnwatchMembers(_) => {}
         }
         Ok(Outcome::Done)
@@ -1098,6 +1181,12 @@ impl Demo {
             match task {
                 Delayed::Confirm(request) => {
                     self.emit(Event::Finished { request, result: Ok(Outcome::Done) })
+                }
+                Delayed::Channels(id) => {
+                    if let Some(space) = self.spaces.borrow_mut().iter_mut().find(|c| c.id == id) {
+                        Arc::make_mut(space).categories = self.initial_channels(&id);
+                    }
+                    self.refresh_rooms()
                 }
                 Delayed::Sync(id) => {
                     let _ = self.handle(Command::Join(id));

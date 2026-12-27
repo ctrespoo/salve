@@ -63,12 +63,20 @@ impl Salve {
             tagged: self.desk.tagged.clone(),
         }
     }
+    pub(super) fn set_draft_text(&self, text: &str, w: &mut Window, cx: &mut App) {
+        use gpui_kit::component::input::RopeExt as _;
+        self.composer.update(cx, |i, cx| {
+            i.set_value(text.to_owned(), w, cx);
+            let end = i.text().offset_to_position(i.text().len());
+            i.set_cursor_position(end, w, cx)
+        })
+    }
     pub(super) fn restore(&mut self, draft: Draft, w: &mut Window, cx: &mut Cx) {
         self.compose = draft.mode;
         self.desk.extra = draft.extra;
         self.desk.tagged = draft.tagged;
         self.set_attachment(draft.file, cx);
-        self.composer.update(cx, |i, cx| i.set_value(draft.text.to_string(), w, cx));
+        self.set_draft_text(&draft.text, w, cx);
     }
     pub(super) fn cancel_compose(&mut self, w: &mut Window, cx: &mut Cx) {
         if let Compose::Edit(_, old) = std::mem::take(&mut self.compose) {
@@ -518,6 +526,7 @@ impl Salve {
         }
         let Some(r) = self.current() else {
             if let Some(space) = self.community.as_ref().and_then(|id| self.space(id)) {
+                let syncing = self.desk.syncing_channels.as_ref() == Some(&space.id);
                 let has_channels = space.categories.iter().any(|c| !c.channels.is_empty());
                 return center()
                     .flex_col()
@@ -525,7 +534,15 @@ impl Salve {
                     .gap_3()
                     .child(self.community_avatar(space, 72.))
                     .child(self.title(self.name(&space.id).to_owned(), 22.))
-                    .when(!has_channels, |d| {
+                    .when(!has_channels && syncing, |d| {
+                        d.child(
+                            row()
+                                .gap_2()
+                                .child(icon("clock", 17., self.p.accent))
+                                .child(self.hint(self.t.syncing_channels)),
+                        )
+                    })
+                    .when(!has_channels && !syncing, |d| {
                         let id = space.id.clone();
                         d.child(self.hint(self.t.no_channels)).when(space.permissions.manage_channels, |d| {
                             d.child(self.primary("plus", self.t.new_channel, show(Dialog::Channel(id))))
@@ -628,15 +645,41 @@ impl Salve {
                     )
                 }),
         );
-        if r.encryption == Encryption::NotEncrypted {
-            let status = if tight { t.no_encryption } else { t.unprotected };
-            title = title.child(
-                self.hit("unprotected", status, show(Dialog::Protection(id.clone())))
-                    .self_start()
-                    .gap_1()
-                    .child(icon("lock-keyhole-open", 14., p.accent))
-                    .child(bold(status, 12., p.accent).truncate()),
+        let waiting = self.platform.kind() != PlatformKind::Windows
+            && self.connection == Connection::Online
+            && self.desk.network_until == 0
+            && self.waiting_on_mutation();
+        let server_status = || {
+            row().gap_1().min_w_0().child(icon("clock", 14., p.accent)).child(
+                label(
+                    if tight || r.encryption == Encryption::NotEncrypted {
+                        t.waiting_short
+                    } else {
+                        t.still_waiting
+                    },
+                    12.,
+                    p.accent,
+                )
+                .truncate()
+                .min_w_0(),
             )
+        };
+        if r.encryption == Encryption::NotEncrypted {
+            let status = if tight || waiting { t.no_encryption } else { t.unprotected };
+            title = title.child(
+                row()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        self.hit("unprotected", status, show(Dialog::Protection(id.clone())))
+                            .gap_1()
+                            .child(icon("lock-keyhole-open", 14., p.accent))
+                            .when(!waiting || !tight, |d| d.child(bold(status, 12., p.accent).truncate())),
+                    )
+                    .when(waiting, |d| d.child(server_status())),
+            )
+        } else if waiting {
+            title = title.child(server_status())
         } else if let RoomKind::Direct { presence, .. } = r.kind {
             let status = match presence {
                 Presence::Online => t.online,
@@ -995,7 +1038,8 @@ impl Salve {
                     if !current.empty() {
                         queue.push(current)
                     }
-                    s.restore(next, w, cx)
+                    s.restore(next, w, cx);
+                    s.composer.update(cx, |i, cx| i.focus(w, cx))
                 }
             }))
         }
