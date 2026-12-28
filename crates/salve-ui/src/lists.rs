@@ -113,7 +113,7 @@ impl Salve {
                 .px_2()
                 .h(px(46.))
                 .gap_3()
-                .when(selected, |d| d.bg(rgb(p.tint)))
+                .when(selected, |d| selected_button(d, p))
                 .child(icon(
                     if selected {
                         "circle-check"
@@ -223,7 +223,7 @@ impl Salve {
             .px_2()
             .h(px(52.))
             .gap_3()
-            .when(chosen, |d| d.bg(rgb(p.tint)))
+            .when(chosen, |d| selected_button(d, p))
             .child(self.room_avatar(room, 34.))
             .child(
                 col()

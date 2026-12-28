@@ -277,7 +277,7 @@ impl Salve {
                 .size(px(if self.width < 380. { 29. } else { 33. }))
                 .text_size(px(19.))
                 .child(key)
-                .when(active, |d| d.bg(rgb(p.tint)))
+                .when(active, |d| selected_button(d, p))
                 .on_hover(emoji_hover(weak, key, title)),
             )
         }
@@ -330,7 +330,7 @@ impl Salve {
                     .text_size(px(20.))
                     .justify_center()
                     .child(key)
-                    .when(i == self.desk.tone, |d| d.bg(rgb(p.tint)))
+                    .when(i == self.desk.tone, |d| selected_button(d, p))
                 }),
             ))
         } else {
@@ -532,7 +532,7 @@ impl Salve {
                 .h(px(39.))
                 .flex_none()
                 .gap_2()
-                .when(i == selected, |d| d.bg(rgb(p.tint)))
+                .when(i == selected, |d| selected_button(d, p))
                 .children(face)
                 .child(
                     bold(value, 16., if shortcut { p.accent } else { p.fg })

@@ -169,6 +169,11 @@ pub(super) fn pill(text: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
 }
 
 pub(super) type Button = Stateful<Div>;
+/// Preserve the selected background when the pointer enters a button.
+pub(super) fn selected_button(button: Button, p: Palette) -> Button {
+    button.bg(rgb(p.tint)).hover(move |d| d.bg(rgb(p.tint)).text_color(rgb(p.accent)))
+}
+
 pub(super) trait Click: Fn(&mut Salve, &mut Window, &mut Context<Salve>) + 'static {}
 impl<F: Fn(&mut Salve, &mut Window, &mut Context<Salve>) + 'static> Click for F {}
 

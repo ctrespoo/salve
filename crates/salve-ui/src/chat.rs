@@ -960,9 +960,9 @@ impl Salve {
                 }
                 head = head.child(
                     self.tool(ic, name, move |s, w, cx| s.toggle_pane(pane, w, cx))
+                        .when(self.desk.pane == Some(pane), |d| selected_button(d, p))
                         .id(format!("panel-open-{ic}"))
-                        .size(px(if tight { 32. } else { 40. }))
-                        .when(self.desk.pane == Some(pane), |d| d.bg(rgb(p.tint))),
+                        .size(px(if tight { 32. } else { 40. })),
                 )
             }
         }
@@ -1023,6 +1023,7 @@ impl Salve {
                     .child(self.beginning(r)),
             )
         } else {
+            use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
             let items = list(self.history.clone(), move |i, _, cx| {
                 if let Some(s) = weak.upgrade() {
                     return s.read(cx).item(i, side, layout).into_any_element();
@@ -1037,11 +1038,60 @@ impl Salve {
                         gpui_kit::MouseButton::Right,
                         context_menu(self.weak.clone(), Dialog::Room(id.clone())),
                     )
-                    .child(items),
+                    .relative()
+                    .child(items)
+                    .child(
+                        div().absolute().inset_0().child(
+                            Scrollbar::vertical(&self.history)
+                                .id("history-scroll")
+                                .viewport_from_layout()
+                                .mode(ScrollbarMode::Always)
+                                .styles(move |style| {
+                                    style
+                                        .thumb(|s| s.bg(rgb(p.edge)))
+                                        .thumb_hover(|s| s.bg(rgb(p.sub)))
+                                        .thumb_active(|s| s.bg(rgb(p.accent)))
+                                }),
+                        ),
+                    )
+                    .when(
+                        self.desk.scrolled || self.timeline.as_ref().is_some_and(|tl| tl.focus.is_some()),
+                        |d| {
+                            let below = self.desk.below;
+                            let name = if below > 0 {
+                                format!("{} · {below}", t.latest)
+                            } else {
+                                t.latest.to_owned()
+                            };
+                            d.child(
+                                self.hit("latest", name, |s, _, _| s.latest())
+                                    .absolute()
+                                    .right(px(20.))
+                                    .bottom(px(12.))
+                                    .size(px(42.))
+                                    .rounded_full()
+                                    .justify_center()
+                                    .border_1()
+                                    .border_color(rgb(p.line))
+                                    .bg(rgb(p.panel))
+                                    .shadow_md()
+                                    .child(icon("chevron-down", 23., p.fg))
+                                    .when(below > 0, |b| {
+                                        b.child(
+                                            pill(below.to_string(), INK, SUN)
+                                                .absolute()
+                                                .top(px(-12.))
+                                                .right_0(),
+                                        )
+                                    }),
+                            )
+                        },
+                    ),
             )
         }
         if let Some(tl) = &self.timeline
             && tl.focus.is_some()
+            && matches!(tl.newer, History::Loading | History::Failed(_))
         {
             area = area.child(
                 row()
@@ -1059,23 +1109,7 @@ impl Salve {
                             d.child(self.btn("refresh-cw", t.retry, send(Command::LoadNewer(id.clone()))))
                         }
                         _ => d,
-                    })
-                    .child(self.primary("arrow-right", t.latest, |s, _, _| s.latest())),
-            )
-        } else if self.desk.scrolled {
-            area = area.child(
-                row().justify_center().flex_none().bg(rgb(p.bg)).pt_2().child(
-                    self.menu(
-                        "chevron-down",
-                        if self.desk.below > 0 {
-                            format!("{} · {}", t.latest, self.desk.below)
-                        } else {
-                            t.latest.to_owned()
-                        },
-                        |s, _, _| s.latest(),
-                    )
-                    .bg(rgb(p.tint)),
-                ),
+                    }),
             )
         }
         if self.desk.drag_until > 0 && r.permissions.send {

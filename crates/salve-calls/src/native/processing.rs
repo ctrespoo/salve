@@ -21,9 +21,9 @@ impl Processor {
     fn new(options: MicrophoneProcessing) -> Self {
         let module = AudioProcessingModule::new(
             options.echo_cancellation,
-            true, // automatic gain control
-            true, // high-pass filter
-            options.noise_suppression,
+            true,                      // automatic gain control
+            true,                      // high-pass filter
+            options.noise_suppression, // Reduce stationary noise before RNNoise.
         );
         Self { module, options, playback_ms: 0 }
     }
@@ -48,6 +48,10 @@ impl Processor {
         }
     }
 
+    pub(super) fn suppression_enabled(&self) -> bool {
+        self.options.noise_suppression
+    }
+
     pub(super) fn playback(&mut self, mix: &mut [i16; BLOCK], queued: u32) -> Result<(), RtcError> {
         if self.options.echo_cancellation {
             self.playback_ms = (queued / SAMPLES_PER_MS).min(500) as i32;
@@ -62,6 +66,66 @@ impl Processor {
             self.module.set_stream_delay_ms((self.playback_ms + capture_ms).clamp(0, 500))?;
         }
         self.module.process_stream(block, RATE as i32, 1)
+    }
+}
+
+/// Keep inference off the shared playback lock. RNNoise consumes 10 ms of
+/// unscaled 48 kHz PCM and retains one frame of overlap between calls.
+#[derive(Default)]
+pub(super) struct SpeechFilter {
+    state: Option<Box<nnnoiseless::DenoiseState<'static>>>,
+    gain: f32,
+}
+
+impl SpeechFilter {
+    pub(super) fn process(&mut self, block: &mut [i16; MONO], enabled: bool) {
+        if !enabled {
+            *self = Self::default();
+            return;
+        }
+        let state = self.state.get_or_insert_with(nnnoiseless::DenoiseState::new);
+        let mut input = block.map(f32::from);
+        soften_impulse(&mut input);
+        const { assert!(MONO == nnnoiseless::DenoiseState::FRAME_SIZE) };
+        let mut output = [0.; MONO];
+        let speech = state.process_frame(&mut output, &input);
+        // RNNoise can pass quiet noise through unchanged. Apply a soft floor
+        // between words, opening immediately and releasing over 200 ms.
+        let target = (0.15 + speech * 2.5).min(1.);
+        let previous = self.gain;
+        self.gain = target.max(previous - 0.05);
+        let mut gain = previous.max(target);
+        let step = (self.gain - gain) / MONO as f32;
+        for (sample, filtered) in block.iter_mut().zip(output) {
+            *sample = (filtered * gain).round() as i16;
+            gain += step;
+        }
+    }
+}
+
+/// A switch click can carry most of a frame's energy in less than 1 ms.
+/// Limit just that spike before it excites the denoiser's overlapping windows.
+/// Distributed energy (speech and sustained tones) leaves the frame untouched.
+fn soften_impulse(input: &mut [f32; MONO]) {
+    let mut peak = 0;
+    let mut energy = 0.;
+    for (i, &sample) in input.iter().enumerate() {
+        energy += sample * sample;
+        if sample.abs() > input[peak].abs() {
+            peak = i;
+        }
+    }
+    if input[peak].powi(2) * 8. <= energy {
+        return;
+    }
+    let start = peak.saturating_sub(24);
+    let end = (peak + 25).min(MONO);
+    let burst: f32 = input[start..end].iter().map(|v| v * v).sum();
+    if burst > energy * 0.75 {
+        for (i, sample) in input[start..end].iter_mut().enumerate() {
+            let distance = (i + start).abs_diff(peak) as f32;
+            *sample *= 0.1 + 0.9 * (distance / 24.).powi(2);
+        }
     }
 }
 
@@ -120,6 +184,49 @@ mod tests {
                 input.capture(&mut [0; MONO], 10).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn impulse_filter_preserves_sustained_signals_and_handles_frame_edges() {
+        let mut tone = std::array::from_fn(|i| 5000. * (i as f32 * 0.1).sin());
+        let original = tone;
+        soften_impulse(&mut tone);
+        assert_eq!(tone, original);
+        for i in [0, MONO / 2, MONO - 1] {
+            let mut click = [0.; MONO];
+            click[i] = -16000.;
+            soften_impulse(&mut click);
+            assert!(click[i].abs() <= 1601.);
+        }
+    }
+
+    #[test]
+    fn speech_filter_reduces_background_and_isolated_clicks_and_can_be_bypassed() {
+        let mut filter = SpeechFilter::default();
+        let mut processor =
+            Processor::new(MicrophoneProcessing { echo_cancellation: false, noise_suppression: true });
+        let mut seed = 21;
+        let mut before = 0.;
+        let mut after = 0.;
+        for i in 0..200 {
+            let mut frame = std::array::from_fn(|_| noise(&mut seed) / 16);
+            if i % 40 == 20 {
+                frame[100..105].copy_from_slice(&[16000, -12000, 8000, -4000, 2000]);
+            }
+            processor.capture(&mut frame, 10).unwrap();
+            before += energy(&frame);
+            filter.process(&mut frame, true);
+            after += energy(&frame);
+        }
+        // Include the last delayed output frame in the comparison.
+        let mut tail = [0; MONO];
+        filter.process(&mut tail, true);
+        after += energy(&tail);
+        assert!(after < before * 0.25, "relative noise energy {}", after / before);
+        let mut raw = [123; MONO];
+        filter.process(&mut raw, false);
+        assert_eq!(raw, [123; MONO]);
+        assert!(filter.state.is_none());
     }
 
     #[test]

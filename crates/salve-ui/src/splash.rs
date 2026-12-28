@@ -45,7 +45,6 @@ struct Splash {
     colors: Palette,
     light: bool,
     reduced: bool,
-    windows: bool,
     step: u32,
 }
 
@@ -88,7 +87,6 @@ pub fn open_splash(
             colors: Palette::new(light),
             light,
             reduced,
-            windows: platform.kind() == PlatformKind::Windows,
             step: 0,
         })
     });
@@ -167,12 +165,11 @@ impl Render for Splash {
             .font_family("Salve Text")
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
-            .when(self.windows, |d| d.child(surface::caption(p, t, None, None, None)))
+            .window_control_area(gpui_kit::WindowControlArea::Drag)
             .child(
                 fill()
                     .items_center()
                     .justify_center()
-                    .pb_10()
                     .child(brand(self.light, w.scale_factor() > 1.25))
                     .child(
                         row()

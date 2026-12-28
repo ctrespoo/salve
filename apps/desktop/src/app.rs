@@ -91,7 +91,7 @@ fn startup_poll(updates: Updates) -> Box<dyn FnMut() -> SplashState> {
 const QUIT_LIMIT: Duration = Duration::from_secs(4);
 
 fn tray_wanted(platform: &dyn Platform) -> bool {
-    platform.read_setting("tray").as_deref() == Some("1")
+    platform.read_setting("tray").as_deref() != Some("0")
 }
 
 /// Windows sign-in passes this so that Salve starts in the tray.
