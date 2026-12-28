@@ -2,8 +2,8 @@
 #![cfg(windows)]
 mod support;
 use salve_api::*;
-use serde_json::json;
-use support::{Device, Raw, register, request, say, see};
+use serde_json::{Value, json};
+use support::{Device, Raw, register, request, say, see, sign_in};
 
 fn category(owner: &mut Device, space: &RoomId, name: &str) -> RoomId {
     owner.room(Command::CreateCategory { community: space.clone(), name: name.into() })
@@ -46,6 +46,118 @@ fn relocate(space: &RoomId, id: &RoomId, from: Option<&RoomId>, to: Option<&Room
 
 fn link(parent: &RoomId, kind: &str, child: &RoomId) -> String {
     format!("/rooms/{}/state/m.space.{kind}/{}", parent.as_str(), child.as_str())
+}
+
+fn state_of(raw: &Raw, room: &RoomId, key: &str) -> Value {
+    raw.get(&format!("/rooms/{}/state/{key}", room.as_str()))
+}
+
+/// The guest joins through an invitation, which also opens the community's channels to it.
+fn enter(owner: &mut Device, guest: &mut Device, account: &Account, space: &RoomId) {
+    owner.ok(Command::Invite { room: space.clone(), users: vec![account.user_id.clone()] });
+    guest.wait("invitation", |s| s.community(space).map(|_| ()));
+    guest.ok(Command::Join(space.clone()));
+    guest.wait("joined", |s| (s.community(space)?.membership == Membership::Joined).then_some(()));
+}
+
+fn promote(owner: &mut Device, admin: &mut Device, account: &Account, space: &RoomId) {
+    let user = account.user_id.clone();
+    owner.ok(Command::SetRole { room: space.clone(), user, role: Role::Admin });
+    admin.wait("admin role", |s| s.community(space)?.permissions.manage_channels.then_some(()));
+}
+
+#[test]
+#[ignore = "requires infra/dev"]
+fn a_promoted_admin_creates_rooms_that_keep_the_creator_and_protected_levels() {
+    let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let (owner_name, admin_name) = (format!("founder{tag}"), format!("deputy{tag}"));
+    let (mut owner, founder) = register("founder", &owner_name);
+    let (mut admin, deputy) = register("deputy", &admin_name);
+    let space =
+        owner.room(Command::CreateCommunity { name: "Club".into(), avatar: None, default_channels: None });
+    enter(&mut owner, &mut admin, &deputy, &space);
+    promote(&mut owner, &mut admin, &deputy, &space);
+
+    let news = category(&mut admin, &space, "News");
+    admin.wait("new category", |s| {
+        let categories = &s.community(&space)?.categories;
+        categories.iter().any(|item| item.id.as_ref() == Some(&news)).then_some(())
+    });
+    let chat = admin.room(Command::CreateChannel {
+        community: space.clone(),
+        category: Some(news.clone()),
+        name: "chat".into(),
+        kind: ChannelKind::Text,
+        access: Access::Community,
+    });
+
+    let raw = Raw::login(&admin_name);
+    let founder_id = founder.user_id.as_str();
+    for room in [&news, &chat] {
+        assert_eq!(state_of(&raw, room, "m.room.create")["room_version"], "12");
+        assert_eq!(state_of(&raw, room, "m.room.power_levels")["users"][founder_id], 100);
+    }
+    let levels = state_of(&raw, &chat, "m.room.power_levels");
+    for kind in ["power_levels", "history_visibility", "encryption", "server_acl"] {
+        assert_eq!(levels["events"][format!("m.room.{kind}")], 100, "{kind}");
+    }
+    assert!(levels["events"]["m.room.tombstone"].as_i64() > Some(100), "{levels}");
+
+    // The community creator is an ordinary admin here and cannot replace the channel.
+    let founder = Raw::login(&owner_name);
+    request("POST", &format!("/join/{}", chat.as_str()), &founder.token, &json!({}));
+    assert_eq!(state_of(&founder, &chat, &format!("m.room.member/{founder_id}"))["membership"], "join");
+    let tombstone = format!("/rooms/{}/state/m.room.tombstone", chat.as_str());
+    let content = json!({ "body": "moved", "replacement_room": news.as_str() });
+    assert_eq!(request("PUT", &tombstone, &founder.token, &content)["errcode"], "M_FORBIDDEN");
+    admin.assert_one_reply_each();
+    owner.assert_one_reply_each();
+}
+
+#[test]
+#[ignore = "requires infra/dev"]
+fn community_removal_reaches_channels_the_admin_never_opened() {
+    let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let (owner_name, admin_name) = (format!("keeper{tag}"), format!("warden{tag}"));
+    let (mut owner, _) = register("keeper", &owner_name);
+    let (mut admin, deputy) = register("warden", &admin_name);
+    let (mut first, kicked) = register("first", &format!("kicked{tag}"));
+    let (mut second, banned) = register("second", &format!("banned{tag}"));
+    let space =
+        owner.room(Command::CreateCommunity { name: "Club".into(), avatar: None, default_channels: None });
+    enter(&mut owner, &mut admin, &deputy, &space);
+    promote(&mut owner, &mut admin, &deputy, &space);
+    let chat = owner.room(Command::CreateChannel {
+        community: space.clone(),
+        category: None,
+        name: "chat".into(),
+        kind: ChannelKind::Text,
+        access: Access::Community,
+    });
+    admin.ok(Command::Join(chat.clone()));
+    enter(&mut owner, &mut first, &kicked, &space);
+    enter(&mut owner, &mut second, &banned, &space);
+
+    let mut raw = Raw::login(&owner_name);
+    let member = |raw: &Raw, user: &UserId| {
+        state_of(raw, &chat, &format!("m.room.member/{}", user.as_str()))["membership"].clone()
+    };
+    assert_eq!(member(&raw, &kicked.user_id), "join");
+    assert_eq!(member(&raw, &banned.user_id), "join");
+    // Lazy loading gives a new client the members behind recent messages. Leave only the owner's.
+    raw.text(&chat, "latest");
+
+    drop(admin);
+    let (mut admin, _) = sign_in("warden-second", &admin_name);
+    admin.wait("community and its channel", |s| {
+        let community = s.community(&space)?;
+        (community.permissions.kick && community.has_channel(&chat) && s.room(&chat).is_some()).then_some(())
+    });
+    admin.ok(Command::Kick { room: space.clone(), user: kicked.user_id.clone(), reason: None });
+    admin.ok(Command::Ban { room: space.clone(), user: banned.user_id.clone(), reason: None });
+    assert_eq!(member(&raw, &kicked.user_id), "leave");
+    assert_eq!(member(&raw, &banned.user_id), "ban");
+    admin.assert_one_reply_each();
 }
 
 #[test]
