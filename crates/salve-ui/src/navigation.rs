@@ -657,9 +657,10 @@ impl Salve {
             .when(self.incoming.is_some() && self.alerts_paused(), |d| {
                 d.child(self.tinted_tool("phone-incoming", t.incoming, p.ok, show(Dialog::Incoming)))
             })
-            .when(self.height >= 550., |d| {
-                d.child(self.tinted_tool("search", t.find_messages, p.sub, show(Dialog::Finder)))
-            })
+            .when(
+                self.height >= 550. && (self.platform.kind() != PlatformKind::Windows || self.small()),
+                |d| d.child(self.tinted_tool("search", t.find_messages, p.sub, show(Dialog::Finder))),
+            )
             .child(self.activity_button())
             .when(self.quiet_now(), |d| {
                 d.child(self.tinted_tool("bell-off", t.do_not_disturb, p.accent, show(Dialog::Quiet)))

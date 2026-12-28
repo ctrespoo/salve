@@ -102,7 +102,7 @@ fn open(home: &Path, platform: Rc<dyn Platform>, quit: &Cell<Option<Shutdown>>, 
     let (connected, shutdown) = salve_core::start_with_shutdown(config);
     quit.set(Some(shutdown));
     let language = salve_i18n::Language::from_setting(platform.read_setting("language").as_deref());
-    let enabled = platform.read_setting("tray").as_deref() == Some("1");
+    let enabled = platform.read_setting("tray").as_deref() != Some("0");
     let background = std::env::args_os().skip(1).any(|arg| arg == "--background");
     salve_ui::open_with_window(platform, connected, cx, move |window| {
         crate::tray::attach(window, language, enabled, background)
