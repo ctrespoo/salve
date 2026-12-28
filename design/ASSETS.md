@@ -9,7 +9,7 @@
 - **Stickers.** The eight [expressions](stickers/) of the Salve balloon are original vector drawings. The build generates local thumbnails and larger PNG files for sending.
 - **Icons.** [Archive](icons/archive.svg), [bookmark](icons/bookmark.svg), [calendar](icons/calendar.svg), [chat lists](icons/chat-lists.svg), [notebook](icons/notebook.svg), [location](icons/place.svg), [poll](icons/poll.svg) and [QR code](icons/qr-code.svg) are original Salve vector drawings.
 - **Badges.** The laje, floresta, pista, cafe and onda badges in [the art directory](art/) are original. The messages-square and cloud-off empty states adapt Lucide icons with modified color and weight. Keep the full Lucide notices with them.
-- **Sounds.** The original sound set was made from a wood percussion sample generated for the project with OpenAI Sound. The signals use variations in pitch, filtering, envelopes and mixing.
+- **Sounds.** The A3 sound set combines wooden agogo, muted percussion and soft chime samples generated for Salve with OpenAI Sound. The signals use variations in pitch, filtering, envelopes and mixing.
 - **Previews.** [Application screenshots](previews/) use the local demo with fictional data. The [site preview](previews/site.png) shows the project’s landing page. The earlier [design studies](studies/) describe a visual direction. They may show example names, roles, permissions or features that differ from the app.
 
 See the [project license](../LICENSE). This inventory documents provenance and makes no claim of exclusivity over generated assets.
