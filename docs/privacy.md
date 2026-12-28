@@ -159,7 +159,7 @@ The options in **Settings → Voice and video** apply to this device. **Join cal
 
 If the browser asks for microphone access, let go, answer the prompt and press again. Permission can be granted after a key release. Salve discards a late track before publishing it. Other tabs and apps can still use the same hardware.
 
-**Echo cancellation** and **Noise suppression** start enabled. On Windows, WebRTC uses the audio Salve plays during a call to reduce speaker echo at the microphone. Noise suppression also applies to voice notes. In a browser, Salve requests the selected filters from the audio device. Support varies. If the browser cannot change a live filter, Salve can briefly restart the input on the existing call. A muted microphone stays off. These settings leave screen-share audio alone.
+**Echo cancellation** and **Noise suppression** start enabled. On Windows, WebRTC uses the audio Salve plays during a call to reduce speaker echo at the microphone. Windows calls use local WebRTC and RNNoise filters to reduce steady noise and short clicks. Voice notes use WebRTC noise suppression. In a browser, Salve requests the selected filters from the audio device. Support varies. If the browser cannot change a live filter, Salve can briefly restart the input on the existing call. A muted microphone stays off. These settings leave screen-share audio alone.
 
 The speaking indicator uses short audio samples from the current input and received voices. The client falls back to activity reported by the media service when local measurements are unavailable. The indicator does not confirm another participant heard you.
 

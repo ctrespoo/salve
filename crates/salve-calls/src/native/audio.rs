@@ -162,6 +162,7 @@ pub(super) fn microphone(
     let (ready, opened) = mpsc::channel();
     let worker = Worker::spawn("salve-mic", move |stop| {
         let mut meter = Meter::default();
+        let mut speech = super::processing::SpeechFilter::default();
         let mut warned = false;
         let result = capture(wanted.as_ref(), stop, &permit, &ready, |input| {
             if !permit.active() {
@@ -173,7 +174,11 @@ pub(super) fn microphone(
                 }
                 return;
             };
-            let result = apm.lock().unwrap_or_else(PoisonError::into_inner).capture(block, delay_ms);
+            let (result, suppress) = {
+                let mut processor = apm.lock().unwrap_or_else(PoisonError::into_inner);
+                (processor.capture(block, delay_ms), processor.suppression_enabled())
+            };
+            speech.process(block, suppress);
             if let Err(error) = result
                 && !warned
             {
