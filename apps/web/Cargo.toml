@@ -12,7 +12,8 @@ repository.workspace = true
 pages = []
 
 [lib]
-crate-type = ["cdylib", "rlib"]
+# An extra rlib would make Cargo skip the release profile's LTO for the whole Web build.
+crate-type = ["cdylib"]
 
 [dependencies]
 ogg.workspace = true

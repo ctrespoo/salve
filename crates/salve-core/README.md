@@ -5,7 +5,7 @@ The Matrix client behind [salve-api](../salve-api/src). Start it with `salve_cor
 ## Embedding the client
 
 - Supply the app and device names, public OAuth client URL, data directory, secret store, redirect strategy, device privacy settings and optional media engine. The Web data directory is a prefix for IndexedDB.
-- Windows uses `DpapiSecrets` and a loopback redirect. Web uses `BrowserSecrets` and a page redirect to `oauth.html`. When `SessionState::WaitingBrowser` arrives, open the provided URL. The callback page passes its URL through the named broadcast channel. A second Web tab cannot own the same session. It receives a signed-out state with the detail `TAB_LOCKED`.
+- Windows uses `DpapiSecrets` and a loopback redirect. Web uses `BrowserSecrets` and a page redirect to `oauth.html`. When `SessionState::WaitingBrowser` arrives, open the provided URL. The callback page passes its URL through the named broadcast channel. A second Web tab cannot own the same session. It receives a signed-out state with `FailureKind::OpenInAnotherTab`.
 - Match each request ID with one `Event::Finished`. Events may arrive ahead of the completion. A request accepted into a local send queue can still fail at the homeserver.
 - Closing a verification dialog also uses `CancelVerification` after completion. Closing a call or shutting down should wait for the leave operation before terminating the process.
 

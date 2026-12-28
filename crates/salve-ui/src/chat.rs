@@ -71,7 +71,8 @@ impl Salve {
     pub(super) fn set_draft_text(&self, text: &str, w: &mut Window, cx: &mut App) {
         use gpui_kit::component::input::RopeExt as _;
         self.composer.update(cx, |i, cx| {
-            i.set_value(text.to_owned(), w, cx);
+            // The Web IME mirrors this text in a textarea, which keeps only LF.
+            i.set_value(text.replace("\r\n", "\n").replace('\r', "\n"), w, cx);
             let end = i.text().offset_to_position(i.text().len());
             i.set_cursor_position(end, w, cx)
         })
@@ -301,7 +302,10 @@ impl Salve {
                 });
             })
             .detach();
-            self.compose = Compose::New;
+            // A failed edit can return to the composer while recording. Keep it and its prior draft.
+            if !matches!(self.compose, Compose::Edit(..)) {
+                self.compose = Compose::New;
+            }
             return;
         } else if let Some(file) = draft.file.clone() {
             Command::SendFile {
@@ -444,7 +448,7 @@ impl Salve {
         self.interrupt_playback();
         // The composer leaves the view during capture. Keep Escape and shortcuts active.
         self.focus.focus(w, cx);
-        let task = self.platform.start_recording(self.talk.processing);
+        let task = self.platform.start_recording(self.devices.microphone.as_ref(), self.talk.processing);
         self.desk.levels.clear();
         cx.spawn_in(w, async move |this, cx| {
             let mut result = Some(task.await);
@@ -1152,11 +1156,11 @@ impl Salve {
         let small = side || self.width < 1030. || self.desk.pane.is_some() && self.width < 1430.;
         let avatar = if small { 32. } else { 40. };
         let now = self.platform.now_ms();
-        let mut grouped = self.timeline.as_ref().and_then(|tl| tl.items.last()).is_some_and(|v| {
-            matches!(v, TimelineItem::Message(m) if m.mine
-                && !matches!(m.delivery, Delivery::Failed(_))
-                && (0..300_000).contains(&now.saturating_sub(m.timestamp_ms)))
-        });
+        let mut grouped = self
+            .timeline
+            .as_ref()
+            .and_then(|tl| tl.items.last())
+            .is_some_and(|v| messages::continues_header(v, now));
         let mut stack = col()
             .flex_none()
             .when(bubbles, |d| d.items_end())

@@ -75,6 +75,8 @@ impl View {
 }
 
 const PAGE: u16 = 30;
+/// Reply targets fetched at once.
+const REPLY_FETCHES: usize = 4;
 /// Maximum history requests per action.
 const ROUNDS: u8 = 6;
 const COALESCE: Duration = Duration::from_millis(50);
@@ -83,6 +85,9 @@ const ECHO: Duration = Duration::from_secs(2);
 /// Messages to load around a focused event.
 const CONTEXT: u16 = 40;
 
+/// Messages from this account in the last snapshot sent to the UI. None before the first one.
+type Mine = Option<HashSet<MessageId>>;
+
 pub(crate) struct Open {
     timeline: Rc<Timeline>,
     view: View,
@@ -90,8 +95,7 @@ pub(crate) struct Open {
     history: RefCell<History>,
     newer: RefCell<History>,
     refresh: UnboundedSender<()>,
-    /// Messages from this account in the last snapshot sent to the UI.
-    mine: watch::Sender<HashSet<MessageId>>,
+    mine: watch::Sender<Mine>,
     task: RefCell<Option<AbortHandle>>,
 }
 
@@ -108,6 +112,8 @@ pub(crate) struct Timelines {
     open: RefCell<HashMap<OwnedRoomId, Rc<Open>>>,
     threads: RefCell<HashMap<OwnedRoomId, Rc<Open>>>,
     loading_threads: RefCell<HashMap<OwnedRoomId, (salve_api::EventId, AbortHandle)>>,
+    /// Jumps still waiting for the provider.
+    focusing: RefCell<HashMap<OwnedRoomId, AbortHandle>>,
     /// Callers requesting a room that is opening wait for it to become ready.
     opening: Mutex<()>,
     built: Cell<u32>,
@@ -116,6 +122,9 @@ pub(crate) struct Timelines {
 impl Timelines {
     pub(crate) fn clear(&self) {
         for (_, (_, pending)) in self.loading_threads.borrow_mut().drain() {
+            pending.abort();
+        }
+        for (_, pending) in self.focusing.borrow_mut().drain() {
             pending.abort();
         }
         // The task holds a reference to its own `Open`. Abort it explicitly on close.
@@ -130,10 +139,17 @@ impl Timelines {
         if let Some((_, pending)) = self.loading_threads.borrow_mut().remove(room) {
             pending.abort();
         }
+        self.cancel_focus(room);
         for map in [&self.open, &self.threads] {
             if let Some(open) = map.borrow_mut().remove(room) {
                 abort(&open);
             }
+        }
+    }
+
+    fn cancel_focus(&self, room: &matrix_sdk::ruma::RoomId) {
+        if let Some(pending) = self.focusing.borrow_mut().remove(room) {
+            pending.abort();
         }
     }
 
@@ -180,13 +196,13 @@ fn abort(open: &Open) {
 }
 
 /// Messages already visible before a send.
-pub(crate) struct Shown(Option<(watch::Receiver<HashSet<MessageId>>, HashSet<MessageId>)>);
+pub(crate) struct Shown(Option<(watch::Receiver<Mine>, HashSet<MessageId>)>);
 
 impl Shown {
     /// Wait briefly for the sent message to replace the placeholder without flicker. Continue on timeout.
     pub(crate) async fn wait(self) {
         let Some((mut now, before)) = self.0 else { return };
-        let appeared = pin!(now.wait_for(|mine| !mine.is_subset(&before)));
+        let appeared = pin!(now.wait_for(|mine| mine.as_ref().is_some_and(|mine| !mine.is_subset(&before))));
         future::select(appeared, pin!(sleep(ECHO))).await;
     }
 }
@@ -195,7 +211,7 @@ impl Session {
     pub(crate) fn shown(&self, id: &RoomId) -> Result<Shown> {
         Ok(Shown(self.timelines.get(&parse_room(id)?).map(|open| {
             let now = open.mine.subscribe();
-            let before = now.borrow().clone();
+            let before = now.borrow().clone().unwrap_or_default();
             (now, before)
         })))
     }
@@ -313,21 +329,31 @@ impl Session {
     ) -> Result<Outcome> {
         let target = parse_event(event)?;
         let room = self.room(id)?;
-        let _guard = self.timelines.opening.lock().await;
-        let open = self.timelines.get(room.room_id());
+        let room_id = room.room_id().to_owned();
+        let guard = self.timelines.opening.lock().await;
+        self.timelines.cancel_focus(&room_id);
+        let open = self.timelines.get(&room_id);
         let open = open.ok_or_else(|| error::not_found("This chat is closed"))?;
         // Already loaded. The UI only needs to scroll to it.
         if open.timeline.item_by_event_id(&target).await.is_some() {
             return Ok(Outcome::Done);
         }
-        // This fails for missing or inaccessible messages.
-        let view = View::Context(target.clone());
-        let timeline = self.build_timeline(&room, &view).await?;
-        if timeline.item_by_event_id(&target).await.is_none() {
-            return Err(error::not_found("The message is outside this chat"));
-        }
-        self.install(ctx, room, timeline, view)?;
-        Ok(Outcome::Done)
+        // A slow provider must not block other commands, so the request runs without the lock. Closing
+        // the chat, sending or jumping elsewhere aborts it.
+        let (focus, cancel) = future::abortable(async move {
+            // This fails for missing or inaccessible messages.
+            let view = View::Context(target.clone());
+            let timeline = self.build_timeline(&room, &view).await?;
+            if timeline.item_by_event_id(&target).await.is_none() {
+                return Err(error::not_found("The message is outside this chat"));
+            }
+            let _guard = self.timelines.opening.lock().await;
+            self.install(ctx, room, timeline, view)?;
+            Ok(Outcome::Done)
+        });
+        self.timelines.focusing.borrow_mut().insert(room_id, cancel);
+        drop(guard);
+        focus.await.map_err(|_| Failure::new(FailureKind::Cancelled, "Jump canceled"))?
     }
 
     pub(crate) async fn focus_latest(self: &Rc<Self>, ctx: &Ctx, id: &RoomId) -> Result<Outcome> {
@@ -337,7 +363,13 @@ impl Session {
 
     /// Return to the latest messages before sending.
     pub(crate) async fn show_latest(self: &Rc<Self>, ctx: &Ctx, id: &RoomId) -> Result<()> {
-        self.go_latest(ctx, id, None, None).await
+        self.go_latest(ctx, id, None, None).await?;
+        // `shown` needs the messages from before the send, so wait for a new timeline to publish them.
+        if let Some(open) = self.timelines.get(&parse_room(id)?) {
+            let mut mine = open.mine.subscribe();
+            future::select(pin!(mine.wait_for(Option::is_some)), pin!(sleep(ECHO))).await;
+        }
+        Ok(())
     }
 
     /// Replace the focused timeline with the live timeline. Load back to `anchor` if supplied. If `only` is
@@ -351,6 +383,10 @@ impl Session {
     ) -> Result<()> {
         let room_id = parse_room(id)?;
         let guard = self.timelines.opening.lock().await;
+        // Returning on request overrides a pending jump. Reaching the present by scrolling does not.
+        if only.is_none() {
+            self.timelines.cancel_focus(&room_id);
+        }
         let wanted =
             |open: &Rc<Open>| open.view.focus().is_some() && only.is_none_or(|only| Rc::ptr_eq(only, open));
         if !self.timelines.get(&room_id).is_some_and(|open| wanted(&open)) {
@@ -539,6 +575,15 @@ async fn publish(
     let mut thread_order = threads::Order::default();
     let mut fetched = HashSet::new();
     let mut published: Option<salve_api::Timeline> = None;
+    // Reply targets may need the provider. Fetch them beside the loop, so that no request holds back the
+    // next snapshot.
+    let (wanted, unfetched) = mpsc::unbounded::<OwnedEventId>();
+    let timeline = &open.timeline;
+    let replies = unfetched.for_each_concurrent(REPLY_FETCHES, |event| async move {
+        if let Err(error) = timeline.fetch_details_for_event(&event).await {
+            log::debug!("Reply target unavailable: {error}");
+        }
+    });
     // Resolve names for readers and reactors. The SDK supplies senders. Poll alongside the loop to avoid
     // holding a lock needed by the next snapshot.
     let named = Cell::new(false);
@@ -565,13 +610,11 @@ async fn publish(
                         Event::Thread { root: salve_api::EventId::new(root.as_str()), timeline }
                     }
                 });
-                open.mine.send_replace(mine);
+                open.mine.send_replace(Some(mine));
             }
             for event in missing {
-                if fetched.insert(event.clone())
-                    && let Err(error) = open.timeline.fetch_details_for_event(&event).await
-                {
-                    log::debug!("Reply target unavailable: {error}");
+                if fetched.insert(event.clone()) {
+                    let _ = wanted.unbounded_send(event);
                 }
             }
             let expiry = expires.map(|at| {
@@ -581,15 +624,16 @@ async fn publish(
             let mut expiry: OptionFuture<_> = expiry.into();
             select! {
                 _ = expiry => {}
-                change = changes.next() => if change.is_none() { return },
+                change = changes.next() => if change.is_none() { break },
                 _ = refreshes.next() => {}
             }
             sleep(COALESCE).await;
             while let Some(Some(_)) = changes.next().now_or_never() {}
             while let Some(Some(())) = refreshes.next().now_or_never() {}
         }
+        wanted.close_channel();
     };
-    futures_util::future::join(members, publishing).await;
+    futures_util::future::join3(members, replies, publishing).await;
 }
 
 /// Full snapshot plus the replies whose original messages still need fetching.
@@ -921,6 +965,8 @@ impl Context<'_> {
                     (poll.map_or(Body::Unsupported, Body::Poll), state.is_edit())
                 }
                 MsgLikeKind::Sticker(sticker) => {
+                    cited.me =
+                        event.original_json().zip(me).is_some_and(|(raw, me)| mentions::notifies(raw, me));
                     let sticker = sticker.content();
                     let source = MediaSource::from(sticker.source.clone());
                     let media = Media {

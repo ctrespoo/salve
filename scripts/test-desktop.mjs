@@ -1,7 +1,7 @@
 // Windows integration test with an isolated desktop, a private DPAPI profile
 // and accounts provisioned exclusively on the development Synapse server.
 import { strict as assert } from 'node:assert';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join, resolve, dirname } from 'node:path';
@@ -35,6 +35,8 @@ async function launch(run) {
     env: { ...process.env, SALVE_HOME: home, SALVE_E2E: 'localhost:18008' },
   });
   const closed = once(child, 'close');
+  // Kill the whole tree. Stopping only powershell.exe would leave salve.exe holding the output pipe.
+  const stop = () => spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' });
   const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const drive = async line => {
     const verb = line.split(' ', 1)[0];
@@ -62,11 +64,17 @@ async function launch(run) {
     await drive('resize 1280 834');
     await drive('wait 650');
     await run({ drive, click, key, type, capture });
-  } finally {
-    child.stdin.end('quit\n');
-    const [code] = await closed;
-    assert.equal(code,0,'Desktop client failed to shut down');
+  } catch (error) {
+    // A build without the driver never reads 'quit', so asking it to close would hang.
+    stop();
+    await closed;
+    throw error;
   }
+  child.stdin.end('quit\n');
+  const hung = setTimeout(stop, 20000);
+  const [code] = await closed;
+  clearTimeout(hung);
+  assert.equal(code,0,'Desktop client failed to shut down');
 }
 
 try {

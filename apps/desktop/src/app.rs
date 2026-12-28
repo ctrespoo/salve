@@ -94,6 +94,26 @@ fn startup_poll(updates: Updates) -> Box<dyn FnMut() -> SplashState> {
 /// `on_app_quit` allows just 200 ms, which may be shorter than a server round trip.
 const QUIT_LIMIT: Duration = Duration::from_secs(4);
 
+fn tray_wanted(platform: &dyn Platform) -> bool {
+    platform.read_setting("tray").as_deref() == Some("1")
+}
+
+/// Windows sign-in passes this so that Salve starts in the tray.
+fn background_start() -> bool {
+    std::env::args_os().skip(1).any(|arg| arg == "--background")
+}
+
+/// Wait for the startup update without the splash screen, which would put a window on screen and take focus.
+fn wait_unseen(mut poll: Box<dyn FnMut() -> SplashState>, done: Box<dyn FnOnce(&mut App)>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        while poll() != SplashState::Done {
+            cx.background_executor().timer(Duration::from_millis(60)).await;
+        }
+        cx.update(done);
+    })
+    .detach();
+}
+
 fn open(home: &Path, platform: Rc<dyn Platform>, quit: &Cell<Option<Shutdown>>, cx: &mut App) {
     let Some(config) = config(home, &*platform) else {
         log::error!("Invalid SALVE_PUBLIC_URL, rebuild with a public HTTPS address");
@@ -102,8 +122,8 @@ fn open(home: &Path, platform: Rc<dyn Platform>, quit: &Cell<Option<Shutdown>>, 
     let (connected, shutdown) = salve_core::start_with_shutdown(config);
     quit.set(Some(shutdown));
     let language = salve_i18n::Language::from_setting(platform.read_setting("language").as_deref());
-    let enabled = platform.read_setting("tray").as_deref() == Some("1");
-    let background = std::env::args_os().skip(1).any(|arg| arg == "--background");
+    let enabled = tray_wanted(&*platform);
+    let background = background_start();
     salve_ui::open_with_window(platform, connected, cx, move |window| {
         crate::tray::attach(window, language, enabled, background)
     });
@@ -156,13 +176,15 @@ pub fn run() {
         let platform: Rc<dyn Platform> =
             Rc::new(Desktop::new(&folders.home, &folders.cache, activate, Some(updater)));
         bring_forward(activations, cx);
+        let hidden = background_start() && tray_wanted(&*platform);
         let main_window = Rc::clone(&platform);
-        salve_ui::open_splash(
-            platform,
-            startup_poll(updates),
-            Box::new(move |cx| open(&folders.home, main_window, &quit, cx)),
-            cx,
-        );
+        let poll = startup_poll(updates);
+        let done = Box::new(move |cx: &mut App| open(&folders.home, main_window, &quit, cx));
+        if hidden {
+            wait_unseen(poll, done, cx);
+        } else {
+            salve_ui::open_splash(platform, poll, done, cx);
+        }
     });
     if let Some(core) = shutdown.take()
         && !core.wait(QUIT_LIMIT)

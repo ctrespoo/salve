@@ -26,7 +26,7 @@ The [Windows audio processor](src/native/processing.rs) uses a playback referenc
 ## Development
 
 - Run `./scripts/setup.ps1` for the Windows SDK dependencies. Add `-WithSfu` for a local SFU.
-- Run `node --test crates/salve-calls/js/microphone.test.js crates/salve-calls/js/activity.test.js` from the repository root to simulate delayed permissions and publication failures without opening an audio device.
+- Run `node --test crates/salve-calls/js/bridge.test.js crates/salve-calls/js/microphone.test.js crates/salve-calls/js/activity.test.js` from the repository root to simulate delayed permissions, publication failures and connection drops without opening an audio device.
 - Run `node scripts/test-voice.mjs` after installing the browser test dependencies. It exercises the compiled bridge with a synthetic Web Audio source and no media server.
 - After changing the bridge, run `bun install --frozen-lockfile` and `bun run build` in `crates/salve-calls/js`. Commit the updated `dist` bundle. A normal contributor build uses those bundled files without Bun. Refresh [third-party notices](../../THIRD_PARTY.md) if dependencies change.
 - Use [the local test lab](../../infra/dev/README.md) for synthetic cross-platform media and a generated screen-share fixture. [Optional hardware interop tests](tests/interop/run.mjs) access real devices. Run those only with explicit consent in an isolated session.

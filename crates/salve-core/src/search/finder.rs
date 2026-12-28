@@ -157,7 +157,7 @@ impl RoomScan {
                 self.from = page.end.filter(|value| !value.is_empty() && Some(value) != self.from.as_ref());
             }
             SearchSource::Bookmarks => {
-                let saved = crate::bookmarks::snapshot(&room).await;
+                let saved = crate::bookmarks::saved(&room).await?;
                 let start = match &self.from {
                     None => 0,
                     Some(cursor) => saved
@@ -169,12 +169,8 @@ impl RoomScan {
                 for id in &saved[start..end] {
                     let event = crate::manage::parse_event(id)?;
                     let Some(value) = session.resolve_message(&room, &event).await else { continue };
-                    let message = value.message;
-                    if query.is_empty()
-                        || matches!(&message.content,
-                        PreviewContent::Text(value) | PreviewContent::File(value) if fold(value).contains(query))
-                    {
-                        messages.push(message);
+                    if query.is_empty() || value.text.is_some_and(|text| fold(&text).contains(query)) {
+                        messages.push(value.message);
                     }
                 }
                 self.from = saved.get(end).map(|id| id.as_str().to_owned());

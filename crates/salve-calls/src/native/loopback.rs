@@ -42,11 +42,18 @@ impl Loopback {
         Ok(Self { client })
     }
 
-    /// Deliver 10 ms stereo blocks until `stop`. Silence produces no blocks.
-    pub(super) fn run(self, stop: &AtomicBool, mut sink: impl FnMut(&[i16])) -> Result<(), Failure> {
+    /// Deliver 10 ms stereo blocks until `stop`, calling `started` once the stream runs. Silence produces no
+    /// blocks.
+    pub(super) fn run(
+        self,
+        stop: &AtomicBool,
+        started: impl FnOnce(),
+        mut sink: impl FnMut(&[i16]),
+    ) -> Result<(), Failure> {
         let event = self.client.set_get_eventhandle().map_err(failure)?;
         let capture = self.client.get_audiocaptureclient().map_err(failure)?;
         self.client.start_stream().map_err(failure)?;
+        started();
         let mut bytes = VecDeque::new();
         let mut block = [0_i16; 960];
         while !stop.load(Ordering::Relaxed) {

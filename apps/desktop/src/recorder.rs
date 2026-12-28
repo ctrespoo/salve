@@ -197,9 +197,12 @@ pub struct MicRecorder {
 }
 
 impl MicRecorder {
-    pub fn start(suppress_noise: bool) -> Result<Self, Failure> {
-        let device = cpal::default_host()
-            .default_input_device()
+    /// Capture from `selected`, or from the system default if it is unset or gone.
+    pub fn start(selected: Option<&str>, suppress_noise: bool) -> Result<Self, Failure> {
+        let host = cpal::default_host();
+        let device = selected
+            .and_then(|id| crate::audio::device_by_id(&host, id))
+            .or_else(|| host.default_input_device())
             .ok_or_else(|| Failure::new(FailureKind::DeviceNotFound, "No microphone available"))?;
         let supported = device.default_input_config().map_err(device_failure)?;
         let config = supported.config();

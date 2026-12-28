@@ -567,12 +567,7 @@ impl Salve {
                 };
                 if let Some(mode) = mode {
                     let current = r.notify;
-                    let target = if mode == NotifyMode::Muted {
-                        self.desk.quiet_modes.entry(ch.id.clone()).or_insert(current);
-                        mode
-                    } else {
-                        self.desk.quiet_modes.remove(&ch.id).unwrap_or(mode)
-                    };
+                    let target = bulk_mode(&mut self.desk.quiet_modes, &ch.id, current, mode);
                     if current != target {
                         self.send(Command::SetNotifications { room: ch.id.clone(), mode: target })
                     }
@@ -848,7 +843,7 @@ impl Salve {
     pub(super) fn members_page(&self, id: &RoomId, cx: &App) -> Div {
         let t = self.t;
         let title = self.room(id).map(|r| self.chat_title(r)).unwrap_or_else(|| self.name(id).into());
-        let query = self.value(Field::Query, cx).to_lowercase();
+        let query = picker::fold(&self.value(Field::Query, cx));
         let mut list = fill().rounded(px(16.)).overflow_hidden().bg(rgb(self.p.panel));
         if let Some(members) = &self.members {
             let indices: Vec<_> = members
@@ -858,9 +853,7 @@ impl Salve {
                     (v.state != MemberState::Requesting || v.can_moderate)
                         && (!self.desk.banned || v.state == MemberState::Banned)
                         && self.role_filter.is_none_or(|r| v.role == r)
-                        && (query.is_empty()
-                            || v.person.id.as_str().to_lowercase().contains(&query)
-                            || v.person.name.to_lowercase().contains(&query))
+                        && (query.is_empty() || person_matches(&v.person, &query))
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -1048,5 +1041,53 @@ impl Salve {
             )
         }
         d
+    }
+}
+
+/// Member search, with a `query` already folded by [`picker::fold`].
+pub(super) fn person_matches(person: &Person, query: &str) -> bool {
+    picker::fold(&person.name).contains(query) || picker::fold(person.id.as_str()).contains(query)
+}
+
+/// The mode a bulk mute or unmute sets on a channel. `saved` holds what the mute replaced.
+fn bulk_mode(
+    saved: &mut HashMap<RoomId, NotifyMode>,
+    room: &RoomId,
+    current: NotifyMode,
+    mode: NotifyMode,
+) -> NotifyMode {
+    if mode != NotifyMode::Muted {
+        return saved.remove(room).unwrap_or(mode);
+    }
+    let previous = saved.entry(room.clone()).or_insert(current);
+    // An already muted channel keeps what an earlier bulk mute saved.
+    if current != NotifyMode::Muted {
+        *previous = current;
+    }
+    mode
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_search_ignores_accents_and_the_case_of_ids() {
+        let person = Person { id: UserId::new("@Old:example.org"), name: "João".into(), avatar: None };
+        assert!(person_matches(&person, &picker::fold("joao")));
+        assert!(person_matches(&person, &picker::fold("@old")));
+        assert!(!person_matches(&person, "maria"));
+    }
+
+    #[test]
+    fn bulk_unmute_restores_the_mode_each_channel_had_last() {
+        use NotifyMode::{All, MentionsOnly, Muted};
+        let room = RoomId::new("channel");
+        let mut saved = HashMap::new();
+        assert_eq!(bulk_mode(&mut saved, &room, All, Muted), Muted);
+        // The user changes this channel alone, then mutes the community again.
+        assert_eq!(bulk_mode(&mut saved, &room, MentionsOnly, Muted), Muted);
+        assert_eq!(bulk_mode(&mut saved, &room, Muted, Muted), Muted);
+        assert_eq!(bulk_mode(&mut saved, &room, Muted, All), MentionsOnly);
     }
 }

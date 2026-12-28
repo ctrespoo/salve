@@ -612,6 +612,8 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
     }
     if flag("poll") && matches!(id.as_str(), "Bia Santos" | "geral") {
         let mut m = message(4, 0, "");
+        m.id = MessageId::new("poll");
+        m.event = Some(EventId::new("poll"));
         m.can_edit = false;
         let en = flag("en");
         let choices = if en {
@@ -640,6 +642,8 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
     }
     if flag("voice-read") && id.as_str() == "Bia Santos" {
         let mut m = message(4, 0, "");
+        m.id = MessageId::new("voice-read");
+        m.event = Some(EventId::new("voice-read"));
         m.body = Body::Voice {
             media: media("audio", "voz.wav", "audio/wav"),
             waveform: (0..56).map(|i| ((i * 71 + 13) % 244) as u8).collect(),

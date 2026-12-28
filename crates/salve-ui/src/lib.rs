@@ -719,7 +719,8 @@ impl Salve {
                             this.register(w, cx)
                         }
                         Key if matches!(this.dialog, Some(Dialog::Recover)) => {
-                            this.send(Command::Recover { key: Secret::new(this.value(Key, cx).as_str()) })
+                            let key = Secret::new(this.value(Key, cx).as_str());
+                            this.submit_form(Command::Recover { key }, w, cx)
                         }
                         PollQuestion => this.focus_field(PollOption(0), w, cx),
                         PollOption(index) if index + 1 < this.form.poll_entries => {
@@ -1542,10 +1543,9 @@ impl Render for Salve {
             root = root.child(self.edit_menu(key))
         }
         if let Some((name, x, y, 0)) = &self.desk.tip
-            && self.dialog.is_none()
             && self.desk.text_menu.is_none()
         {
-            let rail = *x < 80.;
+            let rail = self.dialog.is_none() && *x < 80.;
             let y = y - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
             let top = if rail {
                 y - 17.

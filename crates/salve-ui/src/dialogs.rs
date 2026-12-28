@@ -216,6 +216,7 @@ impl Salve {
             self.set(Field::Token, "", w, cx)
         }
         self.requests.clear_dialog();
+        self.desk.tip = None;
         if let Some(image) = self.form.preview.take() {
             image.remove_asset(cx);
         }
@@ -540,8 +541,9 @@ impl Salve {
                         t.verify,
                         submit(Command::StartVerification { with: VerificationTarget::OwnDevices }),
                     ))
-                    .child(self.footer(t.restore, |s, _, cx| {
-                        s.send(Command::Recover { key: Secret::new(s.value(Field::Key, cx).as_str()) })
+                    .child(self.footer(t.restore, |s, w, cx| {
+                        let key = Secret::new(s.value(Field::Key, cx).as_str());
+                        s.submit_form(Command::Recover { key }, w, cx)
                     })),
             ),
             Dialog::Key(secret) => {

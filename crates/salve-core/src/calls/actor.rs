@@ -751,20 +751,10 @@ impl Actor {
         if room.state() != RoomState::Joined {
             return self.hang_up();
         }
-        let mut members = match membership::read(&room).await {
+        let mut joined = match membership::read(&room).await {
             Ok(members) => members,
             Err(failure) => return log::warn!(error:? = failure; "Could not read call participants"),
         };
-        // Remove anyone who left the room even if their call membership has yet to expire.
-        let mut joined = Vec::with_capacity(members.len());
-        for member in members.drain(..) {
-            let known = room.get_member_no_sync(&member.user).await.ok().flatten();
-            if known.is_none_or(|known| {
-                *known.membership() == matrix_sdk::ruma::events::room::member::MembershipState::Join
-            }) {
-                joined.push(member);
-            }
-        }
         let mut new_people = Vec::new();
         if let Some(call) = &self.call {
             for member in &joined {
@@ -780,6 +770,7 @@ impl Actor {
         let own = own.map(|index| joined.remove(index));
         let vanished = own.is_none() && call.joined_ts.is_some();
         if let Some(own) = own {
+            call.announced.borrow_mut().observe(own.joined_ts);
             call.joined_ts = Some(own.joined_ts);
         }
 
@@ -1408,11 +1399,15 @@ impl Actor {
                 due = true;
             }
         }
-        if due
-            && self.write(Some(now))
+        if !due {
+            return;
+        }
+        // A slow local clock would backdate the membership for everyone else.
+        let joined_ts = now + call.announced.borrow().lag_ms;
+        if self.write(Some(joined_ts))
             && let Some(call) = self.call.as_mut()
         {
-            call.joined_ts = Some(now);
+            call.joined_ts = Some(joined_ts);
         }
     }
 
@@ -1574,18 +1569,7 @@ async fn prepare(
     room: matrix_sdk::Room,
 ) -> Result<(String, Token)> {
     let members = membership::read(&room).await?;
-    let service = match membership::forced_focus(&members) {
-        Some(service) => service.to_owned(),
-        None => match transport::discover(&client, &cache).await {
-            Ok(service) => service,
-            // This account's provider has no service. Try one advertised by a participant.
-            Err(failure) => members
-                .first()
-                .and_then(|oldest| membership::publishing_focus(oldest, &members))
-                .map(str::to_owned)
-                .ok_or(failure)?,
-        },
-    };
+    let service = membership::join_focus(&members, transport::discover(&client, &cache)).await?;
     let token = transport::token(&client, &cache, &service, room.room_id()).await?;
     Ok((service, token))
 }

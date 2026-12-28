@@ -22,7 +22,7 @@ pub enum CanvasFontFallback {
     /// Use Canvas for eligible emoji, including missing text-presentation symbols.
     Emoji,
     /// Also allow approximate independent rendering of eligible horizontal CJK text.
-    // Salve: este é o padrão, e passa a valer para qualquer escrita que falte nas fontes.
+    // Salve: this is the default, and applies to any script the fonts lack.
     #[default]
     EmojiAndCjk,
 }
@@ -69,12 +69,19 @@ pub fn classify_canvas_fallback(grapheme: &str) -> Option<CanvasFallback> {
                 is_emoji: true,
                 emoji_presentation,
             },
-            // Salve: o que sobra também vai para o navegador, que tem as fontes do sistema.
-            // Sequências ZWJ e emojis mais novos que a tabela entram coloridos.
+            // Salve: the rest also goes to the browser, which has the system fonts. ZWJ
+            // sequences and emoji newer than the table are drawn in color. Assigned symbols
+            // that are not emoji stay text, so they take the text color.
             None => {
-                let emoji = grapheme.starts_with(|base| matches!(base, '\u{1f000}'..='\u{1faff}'))
-                    || (grapheme.contains('\u{200d}')
-                        && grapheme.chars().next().is_some_and(|base| base.is_emoji_char()));
+                let emoji = grapheme.starts_with(|base: char| {
+                    matches!(base, '\u{1f000}'..='\u{1faff}')
+                        && (base.is_emoji_char()
+                            || base.general_category() == GeneralCategory::Unassigned)
+                }) || (grapheme.contains('\u{200d}')
+                    && grapheme
+                        .chars()
+                        .next()
+                        .is_some_and(|base| base.is_emoji_char()));
                 CanvasFallback {
                     is_emoji: emoji,
                     emoji_presentation: emoji,
@@ -84,7 +91,7 @@ pub fn classify_canvas_fallback(grapheme: &str) -> Option<CanvasFallback> {
     }
 }
 
-// Salve: escritas em que as letras se ligam ou trocam de lugar. O navegador precisa da palavra toda.
+// Salve: scripts whose letters join or change places. The browser needs the whole word.
 pub(crate) fn joins_letters(grapheme: &str) -> bool {
     grapheme.chars().next().is_some_and(|base| {
         matches!(

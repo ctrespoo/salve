@@ -9,9 +9,6 @@ use std::rc::Rc;
 /// Prefix for the per-request OAuth channel. The callback page appends a dot and the returned state.
 pub const OAUTH_CHANNEL: &str = "salve-oauth";
 
-/// Storage failure `detail` when another tab already holds the account lock.
-pub const TAB_LOCKED: &str = "another-tab";
-
 struct Handle {
     commands: UnboundedSender<(RequestId, Command)>,
     events: UnboundedSender<Event>,

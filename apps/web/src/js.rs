@@ -86,6 +86,7 @@ extern "C" {
     pub fn start_recording(
         echo_cancellation: bool,
         noise_suppression: bool,
+        microphone: &str,
     ) -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(catch)]
     pub fn cancel_recording_request() -> Result<(), JsValue>;

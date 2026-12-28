@@ -42,6 +42,29 @@ impl Worker {
             .map_err(|error| Failure::new(FailureKind::Unexpected, error.to_string()))?;
         Ok(Self { stop, thread: Some(thread) })
     }
+
+    /// Ask the thread to stop without waiting for it.
+    fn detach(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread = None;
+    }
+}
+
+/// Wait for a capture worker to open its device and report the outcome. A driver call can hang and the
+/// thread only sees the stop flag afterwards, so a worker that times out is left behind instead of joined.
+fn wait_for_open<T>(
+    worker: Worker,
+    opened: &mpsc::Receiver<Result<T, Failure>>,
+    limit: Duration,
+    timed_out: Failure,
+) -> Result<(Worker, T), Failure> {
+    match opened.recv_timeout(limit) {
+        Ok(result) => result.map(|value| (worker, value)),
+        Err(_) => {
+            worker.detach();
+            Err(timed_out)
+        }
+    }
 }
 
 impl Drop for Worker {
@@ -127,6 +150,22 @@ impl MicPermit {
 }
 
 #[test]
+fn a_stuck_driver_does_not_outlast_the_open_timeout() {
+    let (release, stuck) = mpsc::channel::<()>();
+    let worker = Worker::spawn("test-stuck", move |_| {
+        let _ = stuck.recv_timeout(Duration::from_secs(30));
+    })
+    .unwrap();
+    let (_ready, opened) = mpsc::channel::<Result<(), Failure>>();
+    let timed_out = Failure::new(FailureKind::DeviceNotFound, "test");
+    let began = Instant::now();
+    let result = wait_for_open(worker, &opened, Duration::from_millis(10), timed_out.clone());
+    assert_eq!(result.err(), Some(timed_out));
+    assert!(began.elapsed() < Duration::from_secs(10));
+    drop(release);
+}
+
+#[test]
 fn releasing_the_microphone_invalidates_queued_and_active_captures() {
     let gate = MicGate::default();
     let capturing = gate.permit();
@@ -203,11 +242,8 @@ pub(super) fn microphone(
             }
         }
     })?;
-    match opened.recv_timeout(Duration::from_secs(10)) {
-        Ok(Ok(fallback)) => Ok((worker, fallback)),
-        Ok(Err(error)) => Err(error),
-        Err(_) => Err(Failure::new(FailureKind::DeviceNotFound, "Microphone timed out")),
-    }
+    let timed_out = Failure::new(FailureKind::DeviceNotFound, "Microphone timed out");
+    wait_for_open(worker, &opened, Duration::from_secs(10), timed_out)
 }
 
 /// Both WASAPI timestamps use 100 ns units on the performance counter clock. If the device
@@ -280,11 +316,13 @@ fn capture(
     client.stop_stream().map_err(failure)
 }
 
-/// Capture shared program audio. Wait for loopback activation to report errors.
+/// Capture shared program audio. Wait for the stream to start to report errors, and pass later ones to
+/// `lost`.
 pub(super) fn share_audio(
     target: loopback::Target,
     source: NativeAudioSource,
     runtime: tokio::runtime::Handle,
+    lost: impl FnOnce(Failure) + Send + 'static,
 ) -> Result<Worker, Failure> {
     let (ready, opened) = mpsc::channel();
     let worker = Worker::spawn("salve-loopback", move |stop| {
@@ -295,8 +333,13 @@ pub(super) fn share_audio(
                 return;
             }
         };
-        let _ = ready.send(Ok(()));
-        let result = client.run(stop, |block| {
+        let mut started = false;
+        let on_start = || {
+            started = true;
+            // The caller may have given up, in which case the worker stops shortly.
+            let _ = ready.send(Ok(()));
+        };
+        let result = client.run(stop, on_start, |block| {
             let frame = AudioFrame {
                 data: Cow::Borrowed(block),
                 sample_rate: RATE,
@@ -309,12 +352,15 @@ pub(super) fn share_audio(
         });
         if let Err(error) = result {
             log::warn!(error:? = error; "Screen audio capture failed");
+            if started {
+                lost(error);
+            } else {
+                let _ = ready.send(Err(error));
+            }
         }
     })?;
-    match opened.recv_timeout(Duration::from_secs(5)) {
-        Ok(result) => result.map(|()| worker),
-        Err(_) => Err(Failure::new(FailureKind::CaptureDenied, "Audio loopback timed out")),
-    }
+    let timed_out = Failure::new(FailureKind::CaptureDenied, "Audio loopback timed out");
+    wait_for_open(worker, &opened, Duration::from_secs(5), timed_out).map(|(worker, ())| worker)
 }
 
 /// Play mixed audio until the handle drops. Discard audio if no output device is available.

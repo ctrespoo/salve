@@ -4,12 +4,14 @@
 Build the Windows installer and signed GitHub Releases assets locally.
 With -Draft, upload a draft on GitHub for manual review.
 With -TestPackage, use disposable keys in target and never upload or stage a release.
+With -Notes <file>, the app shows that UTF-8 text before restarting to update.
 #>
 [CmdletBinding()]
 param(
     [ValidatePattern('^[\w.-]+/[\w.-]+$')][string]$Repository = 'ctrespoo/salve',
     [string]$PublicUrl = 'https://ctrespoo.github.io/salve/',
     [string]$KeyDirectory,
+    [string]$Notes,
     [switch]$Draft,
     [switch]$TestPackage,
     [switch]$SkipTests
@@ -18,6 +20,9 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 if ($TestPackage -and ($Draft -or $KeyDirectory)) { throw "Test packages cannot be uploaded or use release keys." }
 if (!$KeyDirectory) { $KeyDirectory = Join-Path $root 'deploy/keys' }
+# Resolve from the caller's directory, before moving to the repository root.
+$notesOption = @()
+if ($Notes) { $notesOption = @('--notes', (Resolve-Path -LiteralPath $Notes).ProviderPath) }
 
 function Invoke-Checked([scriptblock]$Command) {
     & $Command
@@ -97,7 +102,7 @@ try {
     Copy-Item -LiteralPath 'LICENSE','THIRD_PARTY.md','licenses/Rust.txt','design/fonts/OFL.txt','crates/salve-ui/EMOJIBASE-LICENSE','.tools/webrtc/LICENSE.md' -Destination "$app/licenses"
     Copy-Item -LiteralPath 'design/icons/LICENSE' -Destination "$app/licenses/Lucide.txt"
     # This also reads the finished installer back and compares every packed file.
-    Invoke-Checked { & $xtask pack --dir $app --setup "$target/release/salve-setup.exe" --app Salve --version $version --exe salve.exe --out $out }
+    Invoke-Checked { & $xtask pack --dir $app --setup "$target/release/salve-setup.exe" --app Salve --version $version --exe salve.exe --out $out @notesOption }
     try {
         if (!$TestPackage) { $env:SALVE_UPDATE_KEY_PASSWORD = $signingPassword }
         Invoke-Checked { & $xtask sign --key $key --feed $feed --app Salve --pubkey $public }

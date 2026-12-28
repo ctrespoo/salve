@@ -35,6 +35,10 @@ impl Salve {
     }
 
     pub(super) fn refresh_picker(&mut self, picker: SharePicker, cx: &mut Cx) {
+        // A refresh keeps the list, and the choice made in it, until the new one arrives.
+        if matches!((&self.picker, &picker), (SharePicker::Sources(_), SharePicker::Loading)) {
+            return;
+        }
         let mut previous = std::mem::take(&mut self.thumbs);
         let mut initial = true;
         if let SharePicker::Sources(items) = &picker {
@@ -284,7 +288,7 @@ impl Salve {
                             s.choose_source(None)
                         }))
                         .child(space())
-                        .child(self.tool("refresh-cw", t.retry, show(Dialog::Picker))),
+                        .child(self.tool("refresh-cw", t.retry, send(Command::RefreshShareSources))),
                 );
                 let width = if self.width < 680. { (self.width - 76.).min(340.) } else { 296. };
                 let mut grid = row().flex_wrap().gap_4();

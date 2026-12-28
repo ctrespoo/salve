@@ -185,6 +185,8 @@ try {
   assert.equal(await page.locator('link[rel=manifest]').getAttribute('href'), './manifest.en.webmanifest');
   const manifest = await (await page.request.get(base+'web/manifest.webmanifest')).json();
   const english = await (await page.request.get(base+'web/manifest.en.webmanifest')).json();
+  // Installed copies are matched by this identity.
+  assert.equal(manifest.id, './');
   assert.equal(manifest.lang, 'pt-BR');
   assert.equal(english.lang, 'en');
   assert.equal(preview, english.description);

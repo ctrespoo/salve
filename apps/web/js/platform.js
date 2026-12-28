@@ -331,7 +331,7 @@ export function cancel_recording_request() {
   request?.stream?.getTracks().forEach(track => track.stop());
 }
 
-export async function start_recording(echoCancellation = true, noiseSuppression = true) {
+export async function start_recording(echoCancellation = true, noiseSuppression = true, microphone = '') {
   cancel_recording_request();
   const request = {};
   microphoneRequest = request;
@@ -343,7 +343,13 @@ export async function start_recording(echoCancellation = true, noiseSuppression 
   let session;
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation, noiseSuppression, autoGainControl: true },
+      // `ideal` lets the browser use another microphone when the selected one is gone.
+      audio: {
+        echoCancellation,
+        noiseSuppression,
+        autoGainControl: true,
+        ...(microphone && { deviceId: { ideal: microphone } }),
+      },
     });
     request.stream = stream;
     check();
@@ -467,9 +473,27 @@ export function set_app_badge(unread) {
   operation?.catch(() => {});
 }
 
+// Android browsers expose the API but reject its constructor, since only a service worker may notify there.
+let constructorWorks;
+
+function create_notification(title, options) {
+  try {
+    const notification = new Notification(title, options);
+    constructorWorks = true;
+    return notification;
+  } catch (error) {
+    if (error instanceof TypeError) constructorWorks = false;
+    throw error;
+  }
+}
+
 export function notification_permission() {
   if (!('Notification' in window) || !window.isSecureContext) return 'unavailable';
-  return Notification.permission;
+  // The probe shows nothing without permission. Android rejects it even with permission.
+  if (constructorWorks === undefined && (Notification.permission !== 'granted' || /Android/.test(navigator.userAgent))) {
+    try { create_notification('', { silent: true }).close(); } catch { /* Recorded above. */ }
+  }
+  return constructorWorks === false ? 'unavailable' : Notification.permission;
 }
 
 export function request_notifications() {
@@ -498,7 +522,7 @@ export function clear_notifications() {
 export function notify(id, title, body) {
   if (notification_permission() !== 'granted') return;
   const icon = new URL('./icons/icon-192.png', document.baseURI).href;
-  const notification = new Notification(title, { body, icon, silent: true });
+  const notification = create_notification(title, { body, icon, silent: true });
   alerts.set(id, notification);
   if (alerts.size > 20) {
     const oldest = alerts.keys().next().value;

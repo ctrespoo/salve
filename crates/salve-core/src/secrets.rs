@@ -134,6 +134,12 @@ impl BrowserSecrets {
     }
 }
 
+/// Where [`BrowserSecrets`] keeps the copy made by [`SecretStore::preserve`].
+#[cfg(target_family = "wasm")]
+pub(crate) fn backup_key(key: &str) -> String {
+    format!("{key}.unreadable")
+}
+
 #[cfg(target_family = "wasm")]
 impl SecretStore for BrowserSecrets {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
@@ -141,6 +147,14 @@ impl SecretStore for BrowserSecrets {
         storage
             .get_item(&format!("salve.{key}"))
             .map_err(|_| "The browser denied a localStorage read".to_owned())
+    }
+
+    fn preserve(&self, key: &str) {
+        if let Ok(Some(value)) = self.get(key)
+            && let Err(error) = self.set(&backup_key(key), &value)
+        {
+            log::warn!("Could not back up stored credential: {error}");
+        }
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), String> {

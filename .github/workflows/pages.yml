@@ -112,7 +112,7 @@ jobs:
         shell: pwsh
         run: ./scripts/site.ps1
       - run: npm ci --prefix crates/salve-calls/tests/interop --ignore-scripts --no-audit --no-fund
-      - run: node --test crates/salve-calls/js/microphone.test.js crates/salve-calls/js/activity.test.js apps/web/js/navigation.test.mjs
+      - run: node --test crates/salve-calls/js/bridge.test.js crates/salve-calls/js/microphone.test.js crates/salve-calls/js/activity.test.js apps/web/js/navigation.test.mjs
       - run: node scripts/test-voice.mjs
       - run: node scripts/test-site.mjs
       - run: node scripts/test-offline.mjs

@@ -6,12 +6,16 @@ use std::path::Path;
 use windows::{
     Win32::{
         Foundation::ERROR_FILE_NOT_FOUND,
-        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW},
+        System::Registry::{
+            HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
+        },
     },
     core::HSTRING,
 };
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Windows records here whether the user turned a startup entry off in Settings or Task Manager.
+const RUN_APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const NAME: &str = "Salve.Desktop";
 
 fn command_for(exe: &Path) -> Option<String> {
@@ -56,7 +60,34 @@ fn state(command: &str) -> Option<bool> {
         return None;
     }
     let stored = buffer.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
-    stored.iter().copied().eq(command.encode_utf16()).then_some(true)
+    stored.iter().copied().eq(command.encode_utf16()).then(|| !turned_off())
+}
+
+/// The first byte of the approval record is odd for an entry that Windows will not start.
+fn turned_off() -> bool {
+    let mut record = [0u8; 12];
+    let mut bytes = size_of_val(&record) as u32;
+    // SAFETY: strings are terminated and the size in bytes exactly matches the writable buffer.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(RUN_APPROVED),
+            &HSTRING::from(NAME),
+            RRF_RT_REG_BINARY,
+            None,
+            Some(record.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    status.is_ok() && bytes > 0 && record[0] & 1 != 0
+}
+
+/// Forget that the user turned the entry off in Windows, so that it starts again.
+fn approve() -> windows::core::Result<()> {
+    // SAFETY: the strings are terminated and name a single value of this user.
+    let status =
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN_APPROVED), &HSTRING::from(NAME)) };
+    if status == ERROR_FILE_NOT_FOUND { Ok(()) } else { status.ok() }
 }
 
 pub(super) fn enabled() -> Option<bool> {
@@ -70,7 +101,7 @@ pub(super) fn set_enabled(on: bool) -> bool {
         return true;
     }
     let result = if on {
-        system::set_user_string(RUN, NAME, &command)
+        system::set_user_string(RUN, NAME, &command).and_then(|()| approve())
     } else {
         // SAFETY: delete the single named value for this user, after checking the exact command.
         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), &HSTRING::from(NAME)) }.ok()

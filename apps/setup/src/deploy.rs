@@ -1,5 +1,6 @@
 //! Replace the application files as a unit. The previous version stays in place until the new one is ready.
 
+use crate::run::report;
 use anyhow::{Context as _, Result, ensure};
 use salve_package::{CURRENT, HELPER, PACKAGES, PackageInfo, unpack};
 use std::{
@@ -25,10 +26,7 @@ pub(crate) fn deploy(
 ) -> Result<()> {
     fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
     let [current, staging, previous] = [CURRENT, STAGING, PREVIOUS].map(|name| root.join(name));
-    // A power loss may have interrupted a switch between its two renames.
-    if !current.exists() && previous.exists() {
-        rename(&previous, &current)?;
-    }
+    recover(root)?;
     remove(&staging)?;
     let result = (|| {
         let info = unpack(package, &staging).context("extract the package")?;
@@ -43,10 +41,25 @@ pub(crate) fn deploy(
         let _ = remove(&staging);
         return result;
     }
-    adopt_helper(root)?;
+    if let Err(error) = adopt_helper(root) {
+        // The new version is already active. With a helper still in place, it must be registered.
+        if !root.join(HELPER).is_file() {
+            return Err(error);
+        }
+        report(&error.context("keep the previous helper"));
+    }
     // Leftovers waste space but do not affect the new version.
     let _ = remove(&previous);
     let _ = remove(&root.join(PACKAGES));
+    Ok(())
+}
+
+/// A power loss may have interrupted a switch between its two renames. Put the previous version back.
+pub(crate) fn recover(root: &Path) -> Result<()> {
+    let [current, previous] = [CURRENT, PREVIOUS].map(|name| root.join(name));
+    if !current.exists() && previous.exists() {
+        rename(&previous, &current)?;
+    }
     Ok(())
 }
 
@@ -65,11 +78,7 @@ fn switch(current: &Path, staging: &Path, previous: &Path) -> Result<()> {
 /// Move the helper out of the package. A running executable can be renamed but not overwritten.
 fn adopt_helper(root: &Path) -> Result<()> {
     let [helper, old] = [HELPER, OLD_HELPER].map(|name| root.join(name));
-    if let Err(error) = fs::remove_file(&old)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        return Err(error).context("remove the old helper");
-    }
+    remove(&old).context("remove the old helper")?;
     let replacing = helper.exists();
     if replacing {
         rename(&helper, &old)?;
@@ -206,6 +215,20 @@ mod tests {
         let [current, missing, previous] = [CURRENT, "missing", PREVIOUS].map(|name| fixture.root.join(name));
         assert!(switch(&current, &missing, &previous).is_err());
         fixture.assert_version("1.0.0");
+    }
+
+    #[test]
+    fn a_locked_old_helper_does_not_fail_an_activated_version() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let fixture = Fixture::new();
+        fixture.deploy(&fixture.first).unwrap();
+        let old = fixture.root.join(OLD_HELPER);
+        fs::write(&old, "").unwrap();
+        // An antivirus scan holds the file without sharing it.
+        let _lock = fs::File::options().read(true).share_mode(0).open(&old).unwrap();
+        fixture.deploy(&fixture.second).unwrap();
+        assert_eq!(fs::read_to_string(fixture.root.join("current/probe.exe")).unwrap(), "2.0.0");
+        assert_eq!(fs::read_to_string(fixture.root.join(HELPER)).unwrap(), "helper 1.0.0");
     }
 
     #[test]

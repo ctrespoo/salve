@@ -29,12 +29,8 @@ pub(crate) fn text(kind: &MessageType, style: Style, names: &Names) -> Option<St
     };
     let body = without_quote(body);
     let html = formatted.as_ref().filter(|formatted| formatted.format.as_str() == "org.matrix.custom.html");
-    if style == Style::Plain
-        && let Some(preview) = super::spoilers::preview(kind)
-    {
-        return Some(preview);
-    }
-    let text = html.and_then(|html| rich(body, &html.body, style, names));
+    let spoiler = (style == Style::Plain).then(|| super::spoilers::preview(kind)).flatten();
+    let text = spoiler.or_else(|| html.and_then(|html| rich(body, &html.body, style, names)));
     let text = text.unwrap_or_else(|| body.to_owned());
     Some(match kind {
         MessageType::Emote(_) if style == Style::Plain => format!("* {text}"),
@@ -83,7 +79,7 @@ pub(super) fn caption_source(kind: &MessageType) -> Option<std::sync::Arc<str>> 
 
 fn convert(html: &str, style: Style, names: &Names) -> String {
     let html = Html::parse(html);
-    let mut writer = Writer { style, names, out: String::new() };
+    let mut writer = Writer { style, names, out: String::new(), tight: false };
     for node in html.children() {
         writer.node(&node, 0);
     }
@@ -152,6 +148,8 @@ struct Writer<'a> {
     style: Style,
     names: &'a Names,
     out: String,
+    /// List items keep their blocks on adjacent lines.
+    tight: bool,
 }
 
 impl Writer<'_> {
@@ -161,7 +159,8 @@ impl Writer<'_> {
 
     /// Render the children into a separate buffer.
     fn inner(&self, node: &NodeRef, depth: usize) -> String {
-        let mut writer = Writer { style: self.style, names: self.names, out: String::new() };
+        let mut writer =
+            Writer { style: self.style, names: self.names, out: String::new(), tight: self.tight };
         for child in node.children() {
             writer.node(&child, depth);
         }
@@ -172,7 +171,7 @@ impl Writer<'_> {
     fn gap(&mut self) {
         self.out.truncate(self.out.trim_end().len());
         if !self.out.is_empty() {
-            self.out.push_str(if self.markdown() { "\n\n" } else { "\n" });
+            self.out.push_str(if self.markdown() && !self.tight { "\n\n" } else { "\n" });
         }
     }
 
@@ -220,7 +219,9 @@ impl Writer<'_> {
             }
             "br" => {
                 self.out.truncate(self.out.trim_end_matches(' ').len());
-                self.out.push('\n');
+                if !(self.tight && self.out.ends_with('\n')) {
+                    self.out.push('\n');
+                }
             }
             "strong" | "b" => self.wrap("**", &self.inner(node, depth)),
             "em" | "i" => self.wrap("*", &self.inner(node, depth)),
@@ -321,6 +322,7 @@ impl Writer<'_> {
             .children()
             .filter(|child| child.as_element().is_some_and(|element| &*element.name.local == "li"));
         let mut lines = Vec::new();
+        let tight = std::mem::replace(&mut self.tight, true);
         for (index, item) in items.enumerate() {
             let number = start.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
             let marker = if ordered {
@@ -330,10 +332,11 @@ impl Writer<'_> {
             } else {
                 "• ".into()
             };
-            let text = self.inner(&item, depth).trim().replace("\n\n", "\n");
+            let text = self.inner(&item, depth);
             let indent = format!("\n{}", " ".repeat(marker.chars().count()));
-            lines.push(format!("{marker}{}", text.replace('\n', &indent)));
+            lines.push(format!("{marker}{}", text.trim().replace('\n', &indent)));
         }
+        self.tight = tight;
         self.block(&lines.join("\n"));
     }
 
@@ -341,16 +344,24 @@ impl Writer<'_> {
         let mut rows = Vec::new();
         let mut pending = vec![node.clone()];
         while let Some(current) = pending.pop() {
-            if current.as_element().is_some_and(|element| &*element.name.local == "tr") {
-                let cells: Vec<String> = current
-                    .children()
-                    .filter(|child| child.as_element().is_some())
-                    .map(|cell| self.inner(&cell, depth).trim().replace('\n', " ").replace('|', "\\|"))
-                    .collect();
-                rows.push(cells);
-            } else {
-                let children: Vec<NodeRef> = current.children().collect();
-                pending.extend(children.into_iter().rev());
+            match current.as_element().map(|element| &*element.name.local) {
+                Some("tr") => {
+                    let cells: Vec<String> = current
+                        .children()
+                        .filter(|child| child.as_element().is_some())
+                        .map(|cell| self.inner(&cell, depth).trim().replace('\n', " ").replace('|', "\\|"))
+                        .collect();
+                    rows.push(cells);
+                }
+                // The caption goes above the rows.
+                Some("caption") => {
+                    let text = self.inner(&current, depth);
+                    self.block(text.trim());
+                }
+                _ => {
+                    let children: Vec<NodeRef> = current.children().collect();
+                    pending.extend(children.into_iter().rev());
+                }
             }
         }
         let mut lines = Vec::new();
@@ -367,7 +378,7 @@ impl Writer<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use matrix_sdk::ruma::owned_user_id;
+    use matrix_sdk::ruma::{events::room::message::EmoteMessageEventContent, owned_user_id};
 
     fn read(body: &str, html: &str) -> String {
         let kind = MessageType::text_html(body, html);
@@ -411,6 +422,21 @@ mod tests {
         };
         let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(test);
         thread.expect("thread").join().expect("no panic");
+    }
+
+    #[test]
+    fn table_captions_and_blank_lines_in_listed_code_survive() {
+        let table = "<table><caption>Prices</caption><tr><td>a</td></tr></table>";
+        assert_eq!(read("a", table), "Prices\n\n| a |\n| --- |");
+        let list = "<ul><li><pre><code>a\n\nb</code></pre></li></ul>";
+        assert_eq!(read("x", list), "- ```\n  a\n  \n  b\n  ```");
+    }
+
+    #[test]
+    fn an_emote_with_a_spoiler_keeps_its_star_in_previews() {
+        let html = r#"dances <span data-mx-spoiler="">badly</span>"#;
+        let kind = MessageType::Emote(EmoteMessageEventContent::html("dances [Spoiler]", html));
+        assert_eq!(text(&kind, Style::Plain, &Names::new()).as_deref(), Some("* dances [Spoiler]"));
     }
 
     #[test]

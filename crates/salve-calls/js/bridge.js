@@ -4,6 +4,7 @@ import {
   BaseKeyProvider,
   ConnectionErrorReason,
   ConnectionQuality,
+  ConnectionState,
   DisconnectReason,
   Room,
   RoomEvent,
@@ -335,6 +336,8 @@ export class Bridge {
     const share = this.share;
     if (!share) return;
     share.interrupted = true;
+    // A copy still being published has no publication yet, so nothing else would stop it.
+    for (const track of share.published) track.stop();
     share.published = [];
     if (share.track) this.#removeVideo(share.track);
     share.track = null;
@@ -532,7 +535,22 @@ export class Bridge {
       if (this.share === share) this.stopShare();
     });
     const link = this.publishing;
-    if (link) await this.#publishShare(link, share);
+    if (link) await this.#publishOrHold(link, share);
+  }
+
+  // A dropped or reconnecting link rejects the publication. Keep capturing and republish after recovery.
+  async #publishOrHold(link, share) {
+    try {
+      await this.#publishShare(link, share);
+    } catch (error) {
+      if (this.share !== share) throw error;
+      // The drop already interrupted the share.
+      if (this.links.get(link.id) !== link) return;
+      if (link.room.state === ConnectionState.Connected) throw error;
+      // Remove whatever did get published, so recovery republishes video and audio together.
+      this.#unpublishShare(link, share);
+      this.#interruptShare();
+    }
   }
 
   async #publishShare(link, share) {
@@ -556,11 +574,10 @@ export class Bridge {
 
   #resumeShare(link) {
     const share = this.share;
-    if (!share?.media.length || share.published.length) return;
-    this.#publishShare(link, share).catch((error) => {
+    // `#join` can get here after its link has already dropped.
+    if (this.links.get(link.id) !== link || !share?.media.length || share.published.length) return;
+    this.#publishOrHold(link, share).catch((error) => {
       if (this.share !== share) return;
-      // A second disconnection interrupted publication. Retry after recovery.
-      if (this.links.get(link.id) !== link) return;
       this.stopShare();
       this.problem('shareLost', error);
     });
@@ -571,14 +588,19 @@ export class Bridge {
     if (!share) return;
     this.share = null;
     if (share.track) this.#removeVideo(share.track);
-    const local = this.publishing?.room.localParticipant;
-    for (const publication of local?.trackPublications.values() ?? []) {
+    const link = this.publishing;
+    if (link) this.#unpublishShare(link, share);
+    for (const track of [...share.media, ...share.published]) track.stop();
+    this.emit({ type: 'shareOff' });
+  }
+
+  #unpublishShare(link, share) {
+    const local = link.room.localParticipant;
+    for (const publication of local.trackPublications.values()) {
       if (share.published.includes(publication.track?.mediaStreamTrack)) {
         local.unpublishTrack(publication.track, true).catch((error) => this.problem('unexpected', error));
       }
     }
-    for (const track of [...share.media, ...share.published]) track.stop();
-    this.emit({ type: 'shareOff' });
   }
 
   #localPublished(publication) {
@@ -702,36 +724,37 @@ export class Bridge {
       pointerEvents: 'none',
       zIndex: '10',
     });
-    element.srcObject = new MediaStream([track.mediaStreamTrack]);
+    // Attaching through the SDK moves the element to the new capture when a device switch restarts the track.
+    track.attach(element);
     document.body.appendChild(element);
     element.play().catch(() => {});
-    this.videos.set(id, element);
+    this.videos.set(id, { element, track });
   }
 
   #removeVideo(id) {
-    const element = this.videos.get(id);
-    if (!element) return;
-    element.srcObject = null;
-    element.remove();
+    const video = this.videos.get(id);
+    if (!video) return;
+    video.track.detach(video.element);
+    video.element.remove();
     this.videos.delete(id);
   }
 
   videoWidth(track) {
-    return this.videos.get(track)?.videoWidth ?? 0;
+    return this.videos.get(track)?.element.videoWidth ?? 0;
   }
 
   videoHeight(track) {
-    return this.videos.get(track)?.videoHeight ?? 0;
+    return this.videos.get(track)?.element.videoHeight ?? 0;
   }
 
   hideVideo(track) {
-    const element = this.videos.get(track);
+    const element = this.videos.get(track)?.element;
     if (element) element.style.display = 'none';
   }
 
   // `covers` holds [x, y, width, height, ...] rectangles where the video must be hidden.
   placeVideo(track, x, y, width, height, clipX, clipY, clipWidth, clipHeight, radius, covers) {
-    const element = this.videos.get(track);
+    const element = this.videos.get(track)?.element;
     if (!element) return;
     // The remaining area is a union of disjoint rectangles relative to the video element.
     let visible = [[

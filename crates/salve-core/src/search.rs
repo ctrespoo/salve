@@ -28,6 +28,7 @@ use matrix_sdk::{
 use salve_api::text::search_key as fold;
 use salve_api::{Body, EventId, FoundMessage, FoundMessages, Outcome, PreviewContent, RoomId, SharedFilter};
 use std::{
+    borrow::Cow,
     collections::{HashMap, VecDeque},
     sync::Arc,
 };
@@ -45,6 +46,8 @@ type Edits = HashMap<(OwnedEventId, OwnedUserId), MessageType>;
 
 pub(crate) struct Resolved {
     pub(crate) message: FoundMessage,
+    /// What a message search matches, absent when there is nothing to search.
+    text: Option<String>,
     pub(crate) thread: Option<EventId>,
     pub(crate) mentions_me: bool,
 }
@@ -119,6 +122,11 @@ fn caption(kind: &MessageType) -> Option<&str> {
     }
 }
 
+/// The text a message search matches, without revealing spoilers or repeating the quote.
+fn searchable(kind: &MessageType) -> Cow<'_, str> {
+    crate::spoilers::preview(kind).map_or_else(|| without_quote(kind.body()).into(), Into::into)
+}
+
 fn shared(kind: &MessageType, filter: SharedFilter, visible: &str) -> bool {
     match filter {
         SharedFilter::PhotosAndVideos => matches!(kind, MessageType::Image(_) | MessageType::Video(_)),
@@ -170,6 +178,18 @@ fn poll_question(event: &AnySyncMessageLikeEvent) -> Option<&str> {
         && let UnstablePollStartEventContent::New(original) = &poll.content
     {
         Some(&original.poll_start.question.text)
+    } else {
+        None
+    }
+}
+
+/// What to show for a referenced event whose content cannot be read.
+fn unavailable(event: &AnySyncMessageLikeEvent) -> Option<PreviewContent> {
+    // A redacted encrypted event is never decrypted, so check for redaction first.
+    if event.is_redacted() {
+        Some(PreviewContent::Deleted)
+    } else if matches!(event, AnySyncMessageLikeEvent::RoomEncrypted(_)) {
+        Some(PreviewContent::Undecryptable)
     } else {
         None
     }
@@ -240,11 +260,10 @@ impl Session {
             if self.is_ignored(&original.1) {
                 continue;
             }
-            let spoiler = crate::spoilers::preview(kind);
-            let visible = spoiler.as_deref().unwrap_or_else(|| without_quote(kind.body()));
+            let visible = searchable(kind);
             let gallery = match query {
-                Query::Text(term) if !fold(visible).contains(term) => continue,
-                Query::Shared(filter) if !shared(kind, filter, visible) => continue,
+                Query::Text(term) if !fold(&visible).contains(term) => continue,
+                Query::Shared(filter) if !shared(kind, filter, &visible) => continue,
                 Query::Shared(SharedFilter::PhotosAndVideos | SharedFilter::Files | SharedFilter::Voice) => {
                     true
                 }
@@ -373,13 +392,13 @@ impl Session {
         let time = event.origin_server_ts().0.into();
         let mut thread = None;
         let mut mentions_me = false;
-        let content = if matches!(event, AnySyncMessageLikeEvent::RoomEncrypted(_)) {
-            PreviewContent::Undecryptable
-        } else if event.is_redacted() {
-            PreviewContent::Deleted
+        let mut text = None;
+        let content = if let Some(content) = unavailable(&event) {
+            content
         } else if matches!(event, AnySyncMessageLikeEvent::Sticker(_)) {
             PreviewContent::Sticker
         } else if let Some(question) = poll_question(&event) {
+            text = Some(question.to_owned());
             crate::polls::preview(question)
         } else if let Some(message) = text_message(event) {
             if let Some(Relation::Thread(relation)) = &message.content.relates_to {
@@ -400,18 +419,42 @@ impl Session {
                     Some(Relation::Replacement(edit)) => Some(edit.new_content.msgtype),
                     _ => None,
                 });
-            content_of(self, room, edited.as_ref().unwrap_or(&message.content.msgtype)).await
+            let kind = edited.as_ref().unwrap_or(&message.content.msgtype);
+            text = Some(searchable(kind).into_owned());
+            content_of(self, room, kind).await
         } else {
             PreviewContent::Other
         };
-        Some(Resolved { message: found(self, room, id, &sender, time, content).await, thread, mentions_me })
+        let message = found(self, room, id, &sender, time, content).await;
+        Some(Resolved { message, text, thread, mentions_me })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Edits, Searches, fold, has_link};
-    use salve_api::RoomId;
+    use super::{Edits, Searches, fold, has_link, unavailable};
+    use salve_api::{PreviewContent, RoomId};
+
+    #[test]
+    fn a_deleted_encrypted_message_is_not_reported_as_undecryptable() {
+        let event = serde_json::from_value(serde_json::json!({
+            "type": "m.room.encrypted",
+            "event_id": "$gone:example.org",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1,
+            "content": {},
+            "unsigned": { "redacted_because": {
+                "type": "m.room.redaction",
+                "event_id": "$redaction:example.org",
+                "sender": "@alice:example.org",
+                "origin_server_ts": 2,
+                "redacts": "$gone:example.org",
+                "content": { "redacts": "$gone:example.org" }
+            } }
+        }))
+        .unwrap();
+        assert!(matches!(unavailable(&event), Some(PreviewContent::Deleted)));
+    }
 
     #[test]
     fn independent_searches_can_resume_once_only_in_their_room() {

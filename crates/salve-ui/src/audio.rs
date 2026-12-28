@@ -7,6 +7,12 @@ impl Salve {
         }
     }
 
+    /// Whether a recording, or its microphone request, takes the composer's place in the open chat.
+    pub(super) fn recording_here(&self) -> bool {
+        self.recorder.is_some() && self.desk.recording == self.chat
+            || self.recording_pending.as_ref().is_some_and(|room| self.chat.as_ref() == Some(&**room))
+    }
+
     pub(super) fn pause_recording(&mut self) {
         if let Some(rec) = &self.recorder {
             if !rec.paused() {

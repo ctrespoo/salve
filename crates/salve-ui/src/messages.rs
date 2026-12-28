@@ -35,28 +35,36 @@ fn allowed(url: &str) -> bool {
         _ => false,
     }
 }
+/// Wraps bare addresses in angle brackets, which makes `matrix:` ones clickable.
+/// Code and raw HTML stay exactly as written.
 fn markdown(text: &str) -> String {
+    use ::markdown::mdast::Node;
     let mut result = String::with_capacity(text.len());
-    let mut fence = None;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if let Some(mark) = fence {
-            result.push_str(line);
-            if trimmed.trim_end() == mark {
-                fence = None
+    let mut done = 0;
+    // Most messages have no address and need no second parse. The parser panics
+    // on some inputs (wooorm/markdown-rs#275), which must not take the app down.
+    if text.contains(':')
+        && let Ok(Ok(tree)) =
+            std::panic::catch_unwind(|| ::markdown::to_mdast(text, &::markdown::ParseOptions::gfm()))
+    {
+        let mut nodes = vec![&tree];
+        while let Some(node) = nodes.pop() {
+            match (node, node.position()) {
+                (Node::Code(_) | Node::InlineCode(_) | Node::Html(_), Some(at)) => {
+                    link_text(&text[done..at.start.offset], &mut result);
+                    done = at.end.offset;
+                    result.push_str(&text[at.start.offset..done]);
+                }
+                _ => nodes.extend(node.children().into_iter().flatten().rev()),
             }
-        } else if let Some(mark) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
-            fence = Some(mark);
-            result.push_str(line);
-        } else {
-            link_line(line, &mut result);
         }
     }
+    link_text(&text[done..], &mut result);
     result
 }
-fn link_line(text: &str, result: &mut String) {
+fn link_text(text: &str, result: &mut String) {
     for token in text.split_inclusive(char::is_whitespace) {
-        let url = token.trim_end_matches(|c: char| c.is_whitespace() || ".,;!?".contains(c));
+        let url = trim_url(token);
         if allowed(url) && !url.contains(['<', '>']) {
             result.push('<');
             result.push_str(url);
@@ -66,6 +74,32 @@ fn link_line(text: &str, result: &mut String) {
             result.push_str(token)
         }
     }
+}
+/// Drops the punctuation and Markdown markers that follow an address in a
+/// sentence. A closing bracket stays when the address also opens it.
+fn trim_url(token: &str) -> &str {
+    let unmatched =
+        |open: char, close: char| token.matches(close).count().saturating_sub(token.matches(open).count());
+    let mut round = unmatched('(', ')');
+    let mut square = unmatched('[', ']');
+    token.trim_end_matches(|c: char| {
+        let extra = match c {
+            ')' => &mut round,
+            ']' => &mut square,
+            _ => return c.is_whitespace() || ".,;!?>\"'`*~".contains(c),
+        };
+        if *extra == 0 {
+            return false;
+        }
+        *extra -= 1;
+        true
+    })
+}
+/// The addresses that the message menu can open or copy.
+fn addresses(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace()
+        .map(|s| trim_url(s.split_once("](").map_or(s, |(_, v)| v).trim_start_matches('<')))
+        .filter(|v| allowed(v))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Layout {
@@ -346,6 +380,14 @@ fn consecutive(previous: &TimelineItem, current: &Message) -> bool {
         && (0..300_000).contains(&current.timestamp_ms.saturating_sub(before.timestamp_ms))
 }
 
+/// Whether a message being sent now goes under `previous`'s header, as its echo will in `consecutive`.
+pub(super) fn continues_header(previous: &TimelineItem, now: i64) -> bool {
+    matches!(previous, TimelineItem::Message(m) if m.mine
+        && m.thread.is_none()
+        && !matches!(m.delivery, Delivery::Failed(_))
+        && (0..300_000).contains(&now.saturating_sub(m.timestamp_ms)))
+}
+
 impl Salve {
     fn activity(&self, id: &MessageId) -> Div {
         let t = self.t;
@@ -392,7 +434,8 @@ impl Salve {
                 Notice::TopicChanged(n) => (t.changed, n.as_ref()),
                 Notice::EncryptionEnabled => (t.secured, ""),
                 Notice::Call(_) => continue,
-                Notice::NameChanged { new, .. } => (t.rename_detail, new.as_deref().unwrap_or(t.unknown)),
+                Notice::NameChanged { new: Some(new), .. } => (t.rename_detail, new.as_ref()),
+                Notice::NameChanged { new: None, .. } => (t.removed_name, ""),
                 Notice::AvatarChanged => (t.changed_picture, ""),
                 Notice::RoomAvatarChanged => (t.changed_avatar, ""),
                 Notice::SettingsChanged => (t.changed_settings, ""),
@@ -468,7 +511,15 @@ impl Salve {
                 format!("{first} · {last}")
             }
         };
-        let open = self.desk.expanded.contains(id);
+        // The summary takes the newest notice's id, so any earlier one keeps it open.
+        let run: Vec<_> = raw.items[start..=end]
+            .iter()
+            .filter_map(|v| match v {
+                TimelineItem::Notice { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let open = run.iter().any(|id| self.desk.expanded.contains(id));
         let key = id.clone();
         col()
             .w_full()
@@ -478,7 +529,11 @@ impl Salve {
             .when(open, |d| d.bg(rgb(p.panel)).pb_2())
             .child(
                 self.hit(format!("activity-{id}"), summary.clone(), move |s, _, _| {
-                    if !s.desk.expanded.remove(&key) {
+                    let mut was_open = false;
+                    for id in &run {
+                        was_open |= s.desk.expanded.remove(id);
+                    }
+                    if !was_open {
                         s.desk.expanded.insert(key.clone());
                     }
                     let offset = s.history.logical_scroll_top();
@@ -1387,6 +1442,10 @@ impl Salve {
         let msg = message.clone();
         move |s, w, cx| {
             let Some(text) = editable_text(&msg) else { return };
+            // The recording bar replaces the composer, so an edit cannot be typed there.
+            if s.recording_here() {
+                return;
+            }
             if matches!(s.compose, Compose::Edit(..)) {
                 s.cancel_compose(w, cx)
             }
@@ -1443,7 +1502,7 @@ impl Salve {
             .when(!small && self.current().is_some_and(|r| r.permissions.send), |d| {
                 d.child(self.shortcut(index, "reply", t.reply, Self::reply_to(m)))
             })
-            .when(!small && editable_text(m).is_some(), |d| {
+            .when(!small && editable_text(m).is_some() && !self.recording_here(), |d| {
                 d.child(self.shortcut(index, "pencil", edit_label(m, t), Self::edit_message(m)))
             })
             .when(!small, |d| {
@@ -1471,17 +1530,7 @@ impl Salve {
             ));
         }
         if let Body::Text(text) = &m.body {
-            for (i, url) in text
-                .split_whitespace()
-                .map(|s| {
-                    s.split_once("](")
-                        .map_or(s, |(_, v)| v)
-                        .trim_start_matches('<')
-                        .trim_end_matches(['>', ')', ',', '.', ';', '!', '?'])
-                })
-                .filter(|v| allowed(v))
-                .enumerate()
-            {
+            for (i, url) in addresses(text).enumerate() {
                 let address = url.to_owned();
                 let copy = address.clone();
                 d = d
@@ -1525,7 +1574,9 @@ impl Salve {
         }
         let editable = editable_text(m).is_some();
         if editable {
-            d = d.child(self.menu("pencil", edit_label(m, t), Self::edit_message(m)));
+            d = d.when(!self.recording_here(), |d| {
+                d.child(self.menu("pencil", edit_label(m, t), Self::edit_message(m)))
+            });
             if let Body::Image(v) | Body::Video(v) | Body::File(v) = &m.body
                 && v.caption.is_some()
             {
@@ -1736,9 +1787,29 @@ mod tests {
     }
 
     #[test]
-    fn code_fences_preserve_urls() {
-        let source = "~~~sh\ncurl https://matrix.org\n~~~\n```\nhttps://matrix.org\n```";
+    fn code_preserves_urls() {
+        for source in [
+            "~~~sh\ncurl https://matrix.org\n~~~\n```\nhttps://matrix.org\n```",
+            "run `curl https://matrix.org -v` or `curl https://example.org`",
+            "> ```\n> curl https://matrix.org\n> ```",
+            "    curl https://matrix.org",
+        ] {
+            assert_eq!(markdown(source), source);
+        }
+        assert_eq!(markdown("`a` https://matrix.org `b`"), "`a` <https://matrix.org> `b`");
+    }
+    #[test]
+    fn text_the_parser_panics_on_stays_as_written() {
+        let source = "a:\n===\n---\nb\n===";
         assert_eq!(markdown(source), source);
+    }
+    #[test]
+    fn urls_keep_only_the_brackets_they_open() {
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        assert_eq!(markdown("(see https://example.org/page)"), "(see <https://example.org/page>)");
+        assert_eq!(markdown(wiki), format!("<{wiki}>"));
+        let source = format!("see {wiki}, [a]({wiki}) <{wiki}> or https://example.org/page).");
+        assert!(addresses(&source).eq([wiki, wiki, wiki, "https://example.org/page"]));
     }
     #[test]
     fn each_new_echo_replaces_one_preview_before_finished() {
@@ -2013,6 +2084,14 @@ mod tests {
             can_edit: false,
             can_delete: false,
         }
+    }
+    #[test]
+    fn a_pending_message_shows_its_header_after_a_thread_reply() {
+        let mut msg = example();
+        msg.mine = true;
+        assert!(continues_header(&TimelineItem::Message(Arc::new(msg.clone())), 100));
+        msg.thread = Some(ThreadRelation::Reply { root: EventId::new("$root") });
+        assert!(!continues_header(&TimelineItem::Message(Arc::new(msg)), 100));
     }
     #[test]
     fn grouping_respects_sender_time_and_read_marker() {

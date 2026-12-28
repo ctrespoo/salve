@@ -5,7 +5,7 @@ use crate::{
     auth::Login,
     calls::Calls,
     error::Result,
-    people, runtime, security,
+    people, security,
     session::{self, Session, StoreRef},
 };
 use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -179,8 +179,9 @@ pub(crate) async fn run(
 
     #[cfg(target_family = "wasm")]
     let locked_out = {
+        use crate::runtime::browser;
         let name = format!("salve-account-{}", ctx.config.data_dir.display());
-        let got = runtime::browser::resolve(runtime::browser::acquire_tab_lock(&name)).await;
+        let got = browser::resolve(browser::acquire_tab_lock(&name)).await;
         got.and_then(|value| value.as_bool()) == Some(false)
     };
     #[cfg(not(target_family = "wasm"))]
@@ -261,7 +262,7 @@ pub(crate) async fn run(
 }
 
 fn tab_locked() -> Failure {
-    Failure::new(FailureKind::Storage, runtime::TAB_LOCKED)
+    Failure::new(FailureKind::OpenInAnotherTab, "Another tab holds the account lock")
 }
 
 async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {

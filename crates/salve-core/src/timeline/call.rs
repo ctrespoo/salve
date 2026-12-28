@@ -69,7 +69,11 @@ fn resolve<'a>(
         match signal {
             Signal::Ring => break,
             Signal::Joined(true) if sender != ring.caller => return started,
-            Signal::Joined(false) if sender == ring.caller => gave_up = true,
+            // The ring ends when the caller leaves. Later joins and declines belong to a call back.
+            Signal::Joined(false) if sender == ring.caller => {
+                gave_up = true;
+                break;
+            }
             Signal::Declined if sender != ring.caller => declined = true,
             Signal::Joined(_) | Signal::Declined | Signal::Other => {}
         }
@@ -174,4 +178,21 @@ pub(crate) async fn calls(room: &SdkRoom, me: &UserId, since_ms: i64, now_ms: i6
         }
     }
     calls
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_call_back_does_not_answer_the_missed_ring() {
+        let content = serde_json::json!({ "notification_type": "ring" });
+        for declined in [false, true] {
+            let ring = Ring { caller: "@a:x", content: &content, sent_ms: 0, declined };
+            let later =
+                [("@a:x", Signal::Joined(false)), ("@b:x", Signal::Joined(true)), ("@b:x", Signal::Ring)];
+            let expected = if declined { CallOutcome::Declined } else { CallOutcome::Missed };
+            assert_eq!(resolve(ring, later.into_iter(), 60_000), (expected, None));
+        }
+    }
 }

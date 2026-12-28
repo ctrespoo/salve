@@ -208,12 +208,13 @@ async fn run(
                     let (mut built, expires) = build(&session, room, &tree, &settings).await;
                     calls::mark_sharing(&sharing, &mut built);
                     // A call notification can become the last event without providing a preview. Retain the
-                    // last message to preserve the chat's position and content.
+                    // last message to preserve the chat's position and content. A pending one that is gone
+                    // was discarded.
                     if built.latest.is_none()
                         && built.membership == Membership::Joined
                         && let Some(cached) = cached
                     {
-                        built.latest.clone_from(&cached.latest);
+                        built.latest = cached.latest.clone().filter(|latest| !latest.pending);
                     }
                     built.active_ms = match (&built.latest, cached) {
                         (Some(latest), _) => latest.timestamp_ms,

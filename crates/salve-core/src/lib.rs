@@ -46,7 +46,7 @@ mod timeline;
 mod typing;
 
 pub use config::{CallEngineHandle, CallSetup, Config, OAuthRedirect};
-pub use runtime::{OAUTH_CHANNEL, TAB_LOCKED, start};
+pub use runtime::{OAUTH_CHANNEL, start};
 #[cfg(not(target_family = "wasm"))]
 pub use runtime::{Shutdown, start_with_shutdown};
 #[cfg(target_family = "wasm")]

@@ -120,12 +120,18 @@ impl Notifier {
 
     pub fn clear(&self) {
         self.selected.store(0, Ordering::Release);
-        let Some(identity) = self.aumid.get() else { return };
-        let notifier = ToastNotificationManager::CreateToastNotifierWithId(identity);
+        let identity = HSTRING::from(IDENTITY);
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(&identity);
         for toast in self.shown.borrow_mut().drain(..) {
             if let Ok(handle) = &notifier {
                 let _ = handle.Hide(&toast.notification);
             }
+        }
+        // Toasts from earlier runs can only be reached through the history.
+        if let Err(error) =
+            ToastNotificationManager::History().and_then(|history| history.ClearWithId(&identity))
+        {
+            log::warn!(error:? = error; "Could not clear old notifications");
         }
     }
 
@@ -174,10 +180,9 @@ mod tests {
     #[test]
     fn windows_activation_wakes_the_window_and_exposes_the_clicked_id_once() -> windows::core::Result<()> {
         let (activate, mut activated) = futures_channel::mpsc::unbounded();
-        // Deliberately skip user registration and OS delivery in this test.
+        // Deliberately skip user registration and OS delivery in this test. `clear` would also wipe the
+        // notifications of an installed Salve.
         let notifier = Notifier::new(Path::new(""), activate);
-        notifier.clear();
-        assert!(notifier.aumid.get().is_none());
         let xml = XmlDocument::new()?;
         xml.LoadXml(&HSTRING::from(toast_xml("Bia <3", "Olá \u{fffe}\u{ffff} & ☕")))?;
         let notification = ToastNotification::CreateToastNotification(&xml)?;

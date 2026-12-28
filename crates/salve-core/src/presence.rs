@@ -168,7 +168,8 @@ pub(crate) async fn prepare(client: &Client, mode: Availability) -> Result<()> {
     client.set_presence(state(mode), None, false).await.map_err(error::sdk)
 }
 
-async fn read(client: &Client, user: &UserId) -> Result<Snapshot> {
+/// Presence with the status message exactly as the provider stores it.
+async fn fetch(client: &Client, user: &UserId) -> Result<(Presence, Option<String>)> {
     let response = client.fetch_presence(user).await.map_err(error::sdk)?;
     let presence = match response.presence {
         PresenceState::Online => Presence::Online,
@@ -176,13 +177,18 @@ async fn read(client: &Client, user: &UserId) -> Result<Snapshot> {
         PresenceState::Offline => Presence::Offline,
         _ => Presence::Unknown,
     };
-    let message = response
-        .status_msg
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && Availability::Online.valid_status(s))
-        .map(Into::into);
-    Ok((presence, message))
+    Ok((presence, response.status_msg.filter(|s| !s.is_empty())))
+}
+
+/// The part of a status message Salve can show.
+fn displayable(status: &str) -> Option<Arc<str>> {
+    let status = status.trim();
+    (!status.is_empty() && Availability::Online.valid_status(status)).then(|| status.into())
+}
+
+async fn read(client: &Client, user: &UserId) -> Result<Snapshot> {
+    let (presence, status) = fetch(client, user).await?;
+    Ok((presence, status.as_deref().and_then(displayable)))
 }
 
 fn report(session: &Session, mode: Availability, reported: Snapshot) {
@@ -215,11 +221,11 @@ async fn publish(session: &Session, mode: Availability, status: Option<&str>) ->
         }
         send().await.map_err(error::sdk)?;
     }
-    let actual = read(client, me).await?;
+    let (observed, stored) = fetch(client, me).await?;
     // Some providers accept every update but always report offline.
-    session.presence.observe(actual.0);
-    let confirmed = actual.0 == mode.requested() && status == actual.1.as_deref();
-    report(session, mode, actual);
+    session.presence.observe(observed);
+    let confirmed = observed == mode.requested() && status == stored.as_deref();
+    report(session, mode, (observed, stored.as_deref().and_then(displayable)));
     if !confirmed {
         return Err(Failure::new(
             FailureKind::PresenceUnconfirmed,
@@ -256,7 +262,8 @@ async fn announce(ctx: Rc<Ctx>, session: Rc<Session>, mut changes: UnboundedRece
             let status = if mode == Availability::Invisible {
                 Ok(None)
             } else {
-                read(&session.client, me).await.map(|(_, status)| status)
+                // Send it back unfiltered, or the heartbeat would erase what Salve cannot show.
+                fetch(&session.client, me).await.map(|(_, status)| status)
             };
             match status {
                 Ok(status) => {

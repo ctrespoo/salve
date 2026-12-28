@@ -8,12 +8,16 @@ use crate::{
 };
 use matrix_sdk::{
     Room, RoomState,
+    room::reply::{EnforceThread, Reply},
     ruma::{
         UInt,
         events::{
             MessageLikeEventType,
-            relation::{InReplyTo, Reply},
-            room::{ImageInfo, image_pack::ImagePackImage, message::Relation},
+            room::{
+                ImageInfo,
+                image_pack::ImagePackImage,
+                message::{AddMentions, Relation, RoomMessageEventContentWithoutRelation},
+            },
             sticker::{StickerEventContent, StickerMediaSource},
         },
     },
@@ -187,13 +191,32 @@ impl Session {
             }
             StickerSource::Pack { pack, item } => self.pack_content(&room, &pack, &item).await?,
         };
-        if let Some(event) = reply {
-            content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(event))));
+        // The typed sticker content has no `m.mentions`.
+        let mut extra = serde_json::Map::new();
+        if let Some(event_id) = reply {
+            // Reply as a text message does: stay in the thread and mention the sender.
+            let reply = Reply {
+                event_id,
+                enforce_thread: EnforceThread::MaybeThreaded,
+                add_mentions: AddMentions::Yes,
+            };
+            let text = RoomMessageEventContentWithoutRelation::text_plain("");
+            let message = room.make_reply_event(text, reply).await.map_err(error::unexpected)?;
+            content.relates_to = match message.relates_to {
+                Some(Relation::Reply(reply)) => Some(Relation::Reply(reply)),
+                Some(Relation::Thread(thread)) => Some(Relation::Thread(thread)),
+                _ => None,
+            };
+            if let Some(mentions) = message.mentions {
+                let mentions = serde_json::to_value(mentions).map_err(error::unexpected)?;
+                extra.insert("m.mentions".into(), mentions);
+            }
         }
         let room = self.writable_room(id)?;
         self.show_latest(ctx, id).await?;
         let shown = self.shown(id)?;
-        room.send_queue().send(content.into()).await.map_err(error::unexpected)?;
+        let queue = room.send_queue();
+        queue.send(content.into()).with_extra_content(extra).await.map_err(error::unexpected)?;
         shown.wait().await;
         Ok(Outcome::Done)
     }

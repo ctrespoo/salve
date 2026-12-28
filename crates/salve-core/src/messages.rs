@@ -488,6 +488,10 @@ impl Session {
             (reaction::plain(other) == plain && by.contains_key(me)).then(|| other.clone())
         });
         let Some(event) = item.event_id() else {
+            // Removing stays allowed where adding is not.
+            if existing.is_none() {
+                self.writable_room(id)?;
+            }
             let key = existing.unwrap_or_else(|| reaction::styled(key));
             let timeline = self.open(id).await?;
             timeline.toggle_reaction(&item.identifier(), &key).await.map_err(error::unexpected)?;
@@ -526,6 +530,7 @@ impl Session {
                     }
                 }
                 None => {
+                    self.writable_room(id)?;
                     let annotation = Annotation::new(event.to_owned(), reaction::styled(key));
                     let content = ReactionEventContent::new(annotation);
                     let handle = room.send_queue().send(content.into()).await.map_err(error::unexpected)?;

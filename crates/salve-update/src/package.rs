@@ -11,6 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const LOCK_FILE: &str = "salve-download.lock";
+
 pub(crate) fn path(root: &Path, release: &Release) -> Result<PathBuf, UpdateError> {
     if !is_package_file_name(&release.file) || !(1..=MAX_PACKAGE_BYTES).contains(&release.size) {
         return Err(UpdateError::Rejected(format!("rejected package: '{}'", release.file)));
@@ -34,6 +36,10 @@ pub(crate) fn obtain(
     download: impl FnOnce(&Path) -> Result<(), UpdateError>,
 ) -> Result<(), UpdateError> {
     let file = path(root, release)?;
+    // Processes with another `SALVE_HOME` share this installation. Wait for their download instead of
+    // clearing it. Closing the file releases the lock.
+    let lock = File::options().create(true).truncate(false).write(true).open(root.join(LOCK_FILE))?;
+    lock.lock()?;
     match verify(&file, release) {
         Ok(()) => return Ok(()),
         Err(UpdateError::Storage(error)) if error.kind() == io::ErrorKind::NotFound => {}
@@ -60,18 +66,39 @@ pub(crate) fn obtain(
 mod tests {
     use super::*;
     use semver::Version;
+    use std::{thread, time::Duration};
 
-    #[test]
-    fn reuses_only_intact_downloads() {
-        let root = tempfile::tempdir().unwrap();
-        let root = root.path();
-        let mut release = Release {
+    fn hello_release() -> Release {
+        Release {
             version: Version::new(1, 1, 0),
             file: "Salve-1.1.0-win-x64.tar.zst".into(),
             size: 5,
             sha256: sha256(&b"hello"[..]).unwrap(),
             notes: String::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn waits_for_a_download_in_progress() {
+        let root = tempfile::tempdir().unwrap();
+        let (root, release) = (root.path(), &hello_release());
+        thread::scope(|scope| {
+            obtain(root, release, |partial| {
+                fs::write(partial, "hel")?;
+                scope.spawn(move || obtain(root, release, |_| panic!("downloaded again")).unwrap());
+                // Time for the other download to reach the package directory.
+                thread::sleep(Duration::from_millis(200));
+                Ok(fs::write(partial, "hello")?)
+            })
+            .unwrap();
+        });
+    }
+
+    #[test]
+    fn reuses_only_intact_downloads() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let mut release = hello_release();
         let file = path(root, &release).unwrap();
         let write = |bytes: &'static [u8]| move |path: &Path| Ok(fs::write(path, bytes)?);
         let unused = |_: &Path| -> Result<(), UpdateError> { panic!("downloaded again") };

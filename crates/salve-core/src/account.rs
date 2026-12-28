@@ -64,17 +64,20 @@ pub(crate) async fn sign_out_device(
     }
     let auth = match password {
         Some(secret) => {
+            // Keep the challenge until the provider answers so a failed request can be retried.
             let challenge = session
                 .device_challenge
-                .borrow_mut()
-                .take_if(|auth| &auth.device == device)
+                .borrow()
+                .as_ref()
+                .filter(|auth| &auth.device == device)
+                .map(|auth| auth.session.clone())
                 .ok_or_else(|| error::not_found("No matching device sign-out request"))?;
             let me = session.own_user()?;
             let mut answer = Password::new(
                 UserIdentifier::Matrix(MatrixUserIdentifier::new(me.to_string())),
                 secret.expose().to_owned(),
             );
-            answer.session = challenge.session;
+            answer.session = challenge;
             Some(AuthData::Password(answer))
         }
         None => {
@@ -93,6 +96,7 @@ pub(crate) async fn sign_out_device(
     let target = OwnedDeviceId::from(device.as_str());
     match client.delete_devices(&[target], auth).await {
         Ok(_) => {
+            session.device_challenge.borrow_mut().take_if(|auth| &auth.device == device);
             let _ = session.security_dirty.unbounded_send(());
             Ok(Outcome::Done)
         }

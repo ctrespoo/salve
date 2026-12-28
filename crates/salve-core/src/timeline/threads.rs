@@ -205,6 +205,11 @@ impl Session {
         Ok(Outcome::Threads(ThreadPage { items: items.into(), next }))
     }
 
+    /// The thread shown beside a room, which can hold replies the main timeline lacks.
+    pub(crate) fn thread_timeline(&self, room: &matrix_sdk::ruma::RoomId) -> Option<Rc<Timeline>> {
+        self.timelines.threads.borrow().get(room).map(|open| Rc::clone(&open.timeline))
+    }
+
     fn active_thread(&self, id: &ThreadId) -> Result<Rc<Open>> {
         let room = parse_room(&id.room)?;
         let root = parse_event(&id.root)?;

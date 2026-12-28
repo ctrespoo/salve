@@ -389,19 +389,19 @@ cmov v0.5.4 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/cmov/cmov-0.5.4.crate
 Authors: RustCrypto Developers
-Notices: 56, 57
+Notices: 1, 56
 
 codespan-reporting v0.13.1 (Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/codespan-reporting/codespan-reporting-0.13.1.crate
 Authors: Brendan Zabarauskas
-Notices: 56
+Notices: 1
 
 color_quant v1.1.0 (Windows, Web)
 License: MIT
 Source: https://static.crates.io/crates/color_quant/color_quant-1.1.0.crate
 Authors: nwin
-Notices: 58
+Notices: 57
 
 compression-codecs v0.4.50 (Windows)
 License: MIT OR Apache-2.0
@@ -425,99 +425,99 @@ console_error_panic_hook v0.1.7 (Web)
 License: Apache-2.0/MIT
 Source: https://static.crates.io/crates/console_error_panic_hook/console_error_panic_hook-0.1.7.crate
 Authors: Nick Fitzgerald
-Notices: 59, 60
+Notices: 58, 59
 
 const-oid v0.10.3 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/const-oid/const-oid-0.10.3.crate
 Authors: RustCrypto Developers
-Notices: 7, 61
+Notices: 7, 60
 
 const_panic v0.2.17 (Windows, Web)
 License: Zlib
 Source: https://static.crates.io/crates/const_panic/const_panic-0.2.17.crate
 Authors: rodrimati1992
-Notices: 62
+Notices: 61
 
 constant_time_eq v0.6.2 (Windows, Web)
 License: CC0-1.0 OR MIT-0 OR Apache-2.0
 Source: https://static.crates.io/crates/constant_time_eq/constant_time_eq-0.6.2.crate
 Authors: Cesar Eduardo Barros
-Notices: 13, 43, 63
+Notices: 13, 43, 62
 
 core_detect v1.0.0 (Windows)
 License: MIT/Apache-2.0
 Source: https://static.crates.io/crates/core_detect/core_detect-1.0.0.crate
 Authors: Thom Chiovoloni
-Notices: 2, 64
+Notices: 2, 63
 
 core_maths v0.1.1 (Windows, Web)
 License: MIT
 Source: https://static.crates.io/crates/core_maths/core_maths-0.1.1.crate
 Authors: Robert Bastian <me@robertbastian.dev
-Notices: 65
+Notices: 64
 
 cosmic-text v0.19.0 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/cosmic-text/cosmic-text-0.19.0.crate
 Authors: Jeremy Soller
-Notices: 66, 67
+Notices: 65, 66
 
 cpal v0.17.3 (Windows)
 License: Apache-2.0
 Source: https://static.crates.io/crates/cpal/cpal-0.17.3.crate
-Notices: 56
+Notices: 1
 
 cpubits v0.1.1 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/cpubits/cpubits-0.1.1.crate
 Authors: RustCrypto Developers
-Notices: 7, 68
+Notices: 7, 67
 
 cpufeatures v0.2.17 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/cpufeatures/cpufeatures-0.2.17.crate
 Authors: RustCrypto Developers
-Notices: 7, 69
+Notices: 7, 68
 
 cpufeatures v0.3.2 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/cpufeatures/cpufeatures-0.3.2.crate
 Authors: RustCrypto Developers
-Notices: 7, 61
+Notices: 7, 60
 
 crc32fast v1.5.6 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/crc32fast/crc32fast-1.5.6.crate
 Authors: Sam Rijs, Alex Crichton
-Notices: 38, 70
+Notices: 38, 69
 
 crossbeam-deque v0.8.8 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/crossbeam-deque/crossbeam-deque-0.8.8.crate
-Notices: 2, 71
+Notices: 2, 70
 
 crossbeam-epoch v0.9.21 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/crossbeam-epoch/crossbeam-epoch-0.9.21.crate
-Notices: 2, 71
+Notices: 2, 70
 
 crossbeam-utils v0.8.23 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/crossbeam-utils/crossbeam-utils-0.8.23.crate
-Notices: 2, 71
+Notices: 2, 70
 
 crypto-common v0.1.7 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/crypto-common/crypto-common-0.1.7.crate
 Authors: RustCrypto Developers
-Notices: 7, 72
+Notices: 7, 71
 
 crypto-common v0.2.2 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/crypto-common/crypto-common-0.2.2.crate
 Authors: RustCrypto Developers
-Notices: 7, 73
+Notices: 7, 72
 
 ctr v0.10.1 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -529,13 +529,13 @@ ctutils v0.4.9 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/ctutils/ctutils-0.4.9.crate
 Authors: RustCrypto Developers
-Notices: 56, 74
+Notices: 1, 73
 
 curve25519-dalek v5.1.0 (Windows, Web)
 License: BSD-3-Clause
 Source: https://static.crates.io/crates/curve25519-dalek/curve25519-dalek-5.1.0.crate
 Authors: Isis Lovecruft, Henry de Valence
-Notices: 75
+Notices: 74
 
 cxx v1.0.206 (Windows)
 License: MIT OR Apache-2.0
@@ -552,61 +552,61 @@ Notices: 1
 data-encoding v2.11.1 (Windows)
 License: MIT
 Source: https://static.crates.io/crates/data-encoding/data-encoding-2.11.1.crate
-Notices: 76
+Notices: 75
 
 data-url v0.3.2 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/data-url/data-url-0.3.2.crate
 Authors: Simon Sapin
-Notices: 2, 77
+Notices: 2, 76
 
 date_header v1.0.5 (Windows, Web)
 License: MIT/Apache-2.0
 Source: https://static.crates.io/crates/date_header/date_header-1.0.5.crate
 Authors: Jayshua Nelson
-Notices: 78, 79
+Notices: 77, 78
 
 deadpool v0.13.1 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/deadpool/deadpool-0.13.1.crate
 Authors: Michael P. Jung
-Notices: 80, 81
+Notices: 79, 80
 
 deadpool-runtime v0.3.1 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/deadpool-runtime/deadpool-runtime-0.3.1.crate
 Authors: Michael P. Jung
-Notices: 80, 81
+Notices: 79, 80
 
 deadpool-sync v0.2.0 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/deadpool-sync/deadpool-sync-0.2.0.crate
 Authors: Michael P. Jung
-Notices: 80, 81
+Notices: 79, 80
 
 decancer v4.0.0 (Windows, Web)
 License: MIT
 Source: https://static.crates.io/crates/decancer/decancer-4.0.0.crate
 Authors: null (https://github.com/null8626)
-Notices: 82
+Notices: 81
 
 deranged v0.5.9 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/deranged/deranged-0.5.9.crate
 Authors: Jacob Pratt
-Notices: 83, 84
+Notices: 82, 83
 
 derive_more v1.0.0 (Web)
 License: MIT
 Source: https://static.crates.io/crates/derive_more/derive_more-1.0.0.crate
 Authors: Jelte Fennema
-Notices: 85
+Notices: 84
 
 derive_more v2.1.1 (Windows, Web)
 License: MIT
 Source: https://static.crates.io/crates/derive_more/derive_more-2.1.1.crate
 Authors: Jelte Fennema
-Notices: 85
+Notices: 84
 
 device-info v0.1.1 (Windows)
 License: Apache-2.0
@@ -617,13 +617,13 @@ digest v0.10.7 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/digest/digest-0.10.7.crate
 Authors: RustCrypto Developers
-Notices: 7, 86
+Notices: 7, 85
 
 digest v0.11.3 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/digest/digest-0.11.3.crate
 Authors: RustCrypto Developers
-Notices: 7, 87
+Notices: 7, 86
 
 dunce v1.0.5 (Windows)
 License: CC0-1.0 OR MIT-0 OR Apache-2.0
@@ -641,59 +641,59 @@ ed25519 v3.0.0 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/ed25519/ed25519-3.0.0.crate
 Authors: RustCrypto Developers
-Notices: 88, 89
+Notices: 87, 88
 
 ed25519-dalek v3.0.0 (Windows, Web)
 License: BSD-3-Clause
 Source: https://static.crates.io/crates/ed25519-dalek/ed25519-dalek-3.0.0.crate
 Authors: isis lovecruft, Tony Arcieri, Michael Rosenberg
-Notices: 90
+Notices: 89
 
 either v1.19.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/either/either-1.19.0.crate
-Notices: 2, 91
+Notices: 2, 90
 
 emojis v0.9.1 (Windows, Web)
 License: (MIT OR Apache-2.0) AND Unicode-3.0
 Source: https://static.crates.io/crates/emojis/emojis-0.9.1.crate
 Authors: Ross MacArthur
-Notices: 56, 92, 93
+Notices: 1, 91, 92
 
 encoding_rs v0.8.44 (Windows)
 License: (Apache-2.0 OR MIT) AND BSD-3-Clause
 Source: https://static.crates.io/crates/encoding_rs/encoding_rs-0.8.44.crate
 Authors: Henri Sivonen
-Notices: 94, 56, 95, 96
+Notices: 93, 1, 94, 95
 
 enum-iterator v2.3.0 (Windows, Web)
 License: 0BSD
 Source: https://static.crates.io/crates/enum-iterator/enum-iterator-2.3.0.crate
 Authors: Stephane Raux
-Notices: 97
+Notices: 96
 
 equivalent v1.0.3 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/equivalent/equivalent-1.0.3.crate
-Notices: 2, 98
+Notices: 2, 97
 
 errno v0.3.15 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/errno/errno-0.3.15.crate
 Authors: Chris Wong, Dan Gohman
-Notices: 2, 99
+Notices: 2, 98
 
 etagere v0.2.15 (Windows, Web)
 License: MIT/Apache-2.0
 Source: https://static.crates.io/crates/etagere/etagere-0.2.15.crate
 Authors: Nicolas Silva
-Notices: 100, 101
+Notices: 99, 100
 
 euclid v0.22.14 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/euclid/euclid-0.22.14.crate
 Authors: The Servo Project Developers
-Notices: 102, 2, 103
+Notices: 101, 2, 102
 
 event-listener v5.4.2 (Windows, Web)
 License: Apache-2.0 OR MIT
@@ -711,13 +711,13 @@ exr v1.74.3 (Windows, Web)
 License: BSD-3-Clause
 Source: https://static.crates.io/crates/exr/exr-1.74.3.crate
 Authors: johannesvollmer
-Notices: 104
+Notices: 103
 
 extended v0.1.0 (Windows)
 License: MIT
 Source: https://static.crates.io/crates/extended/extended-0.1.0.crate
 Authors: Dietrich Epp
-Notices: 105
+Notices: 104
 
 eyeball v0.8.8 (Windows, Web)
 License: MPL-2.0
@@ -738,13 +738,13 @@ fallible-iterator v0.3.0 (Windows)
 License: MIT/Apache-2.0
 Source: https://static.crates.io/crates/fallible-iterator/fallible-iterator-0.3.0.crate
 Authors: Steven Fackler
-Notices: 38, 106
+Notices: 38, 105
 
 fallible-streaming-iterator v0.1.9 (Windows)
 License: MIT/Apache-2.0
 Source: https://static.crates.io/crates/fallible-streaming-iterator/fallible-streaming-iterator-0.1.9.crate
 Authors: Steven Fackler
-Notices: 38, 107
+Notices: 38, 106
 
 fastrand v2.5.0 (Windows, Web)
 License: Apache-2.0 OR MIT
@@ -756,13 +756,13 @@ fax v0.2.7 (Windows, Web)
 License: MIT
 Source: https://static.crates.io/crates/fax/fax-0.2.7.crate
 Authors: Sebastian K
-Notices: 108
+Notices: 107
 
 fdeflate v0.3.7 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/fdeflate/fdeflate-0.3.7.crate
 Authors: The image-rs Developers
-Notices: 109, 110
+Notices: 108, 109
 
 filetime v0.2.30 (Windows)
 License: MIT/Apache-2.0
@@ -774,83 +774,83 @@ flate2 v1.1.11 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/flate2/flate2-1.1.11.crate
 Authors: Alex Crichton, Josh Triplett
-Notices: 2, 111
+Notices: 2, 110
 
 float-cmp v0.9.0 (Windows, Web)
 License: MIT
 Source: https://static.crates.io/crates/float-cmp/float-cmp-0.9.0.crate
 Authors: Mike Dilger
-Notices: 112
+Notices: 111
 
 fluent-uri v0.1.4 (Windows, Web)
 License: MIT
 Source: https://static.crates.io/crates/fluent-uri/fluent-uri-0.1.4.crate
 Authors: Scallop Ye
-Notices: 113
+Notices: 112
 
 flume v0.11.1 (Windows)
 License: Apache-2.0/MIT
 Source: https://static.crates.io/crates/flume/flume-0.11.1.crate
 Authors: Joshua Barretto
-Notices: 56, 6
+Notices: 1, 6
 
 flume v0.12.0 (Windows, Web)
 License: Apache-2.0/MIT
 Source: https://static.crates.io/crates/flume/flume-0.12.0.crate
 Authors: Joshua Barretto
-Notices: 56, 6
+Notices: 1, 6
 
 fnv v1.0.7 (Windows)
 License: Apache-2.0 / MIT
 Source: https://static.crates.io/crates/fnv/fnv-1.0.7.crate
 Authors: Alex Crichton
-Notices: 2, 114
+Notices: 2, 113
 
 foldhash v0.1.5 (Windows)
 License: Zlib
 Source: https://static.crates.io/crates/foldhash/foldhash-0.1.5.crate
 Authors: Orson Peters
-Notices: 115
+Notices: 114
 
 foldhash v0.2.0 (Windows, Web)
 License: Zlib
 Source: https://static.crates.io/crates/foldhash/foldhash-0.2.0.crate
 Authors: Orson Peters
-Notices: 115
+Notices: 114
 
 font-types v0.11.3 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/font-types/font-types-0.11.3.crate
-Notices: 116, 117
+Notices: 115, 116
 
 font-types v0.12.7 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/font-types/font-types-0.12.7.crate
-Notices: 118, 119
+Notices: 117, 118
 
 fontdb v0.23.0 (Web)
 License: MIT
 Source: https://static.crates.io/crates/fontdb/fontdb-0.23.0.crate
 Authors: Yevhenii Reizner
-Notices: 120
+Notices: 119
 
 fontdb v0.24.0 (Windows, Web)
 License: MIT
 Source: https://static.crates.io/crates/fontdb/fontdb-0.24.0.crate
 Authors: Yevhenii Reizner
-Notices: 120
+Notices: 119
 
 fontdue v0.9.5 (Windows)
 License: MIT OR Apache-2.0 OR Zlib
 Source: https://static.crates.io/crates/fontdue/fontdue-0.9.5.crate
 Authors: Joe Cumbo
-Notices: 109, 121, 122
+Notices: 108, 120, 121
 
 form_urlencoded v1.2.3 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/form_urlencoded/form_urlencoded-1.2.3.crate
 Authors: The rust-url developers
-Notices: 2, 123
+Notices: 2, 122
 
 from_variants v1.0.2 (Windows)
 License: MIT/Apache-2.0
@@ -862,38 +862,38 @@ fs4 v1.1.1 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/fs4/fs4-1.1.1.crate
 Authors: Dan Burkert, Al Liu
-Notices: 2, 124
+Notices: 2, 123
 
 futf v0.1.5 (Windows, Web)
 License: MIT / Apache-2.0
 Source: https://static.crates.io/crates/futf/futf-0.1.5.crate
 Authors: Keegan McAllister
-Notices: 2, 125
+Notices: 2, 124
 
 futures v0.3.34 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/futures/futures-0.3.34.crate
-Notices: 126, 127
+Notices: 125, 126
 
 futures-channel v0.3.34 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/futures-channel/futures-channel-0.3.34.crate
-Notices: 126, 127
+Notices: 125, 126
 
 futures-core v0.3.34 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/futures-core/futures-core-0.3.34.crate
-Notices: 126, 127
+Notices: 125, 126
 
 futures-executor v0.3.34 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/futures-executor/futures-executor-0.3.34.crate
-Notices: 126, 127
+Notices: 125, 126
 
 futures-io v0.3.34 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/futures-io/futures-io-0.3.34.crate
-Notices: 126, 127
+Notices: 125, 126
 
 futures-lite v2.7.0 (Windows)
 License: Apache-2.0 OR MIT
@@ -904,58 +904,58 @@ Notices: 2, 6, 24
 futures-sink v0.3.34 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/futures-sink/futures-sink-0.3.34.crate
-Notices: 126, 127
+Notices: 125, 126
 
 futures-task v0.3.34 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/futures-task/futures-task-0.3.34.crate
-Notices: 126, 127
+Notices: 125, 126
 
 futures-util v0.3.34 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/futures-util/futures-util-0.3.34.crate
-Notices: 126, 127
+Notices: 125, 126
 
 fuzzy-matcher v0.3.7 (Windows, Web)
 License: MIT
 Source: https://static.crates.io/crates/fuzzy-matcher/fuzzy-matcher-0.3.7.crate
 Authors: Jinzhou Zhang
-Notices: 128
+Notices: 127
 
 generic-array v0.14.7 (Windows, Web)
 License: MIT
 Source: https://static.crates.io/crates/generic-array/generic-array-0.14.7.crate
 Authors: Bartłomiej Kamiński, Aaron Trent
-Notices: 129
+Notices: 128
 
 getrandom v0.2.17 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/getrandom/getrandom-0.2.17.crate
 Authors: The Rand Project Developers
-Notices: 130, 131
+Notices: 129, 130
 
 getrandom v0.3.4 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/getrandom/getrandom-0.3.4.crate
 Authors: The Rand Project Developers
-Notices: 130, 132
+Notices: 129, 131
 
 getrandom v0.4.4 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/getrandom/getrandom-0.4.4.crate
 Authors: The Rand Project Developers
-Notices: 130, 133
+Notices: 129, 132
 
 gif v0.14.2 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/gif/gif-0.14.2.crate
 Authors: The image-rs Developers
-Notices: 2, 134
+Notices: 2, 133
 
 gimli v0.34.1 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/gimli/gimli-0.34.1.crate
-Notices: 2, 124
+Notices: 2, 123
 
 gloo-timers v0.4.1 (Web)
 License: MIT OR Apache-2.0
@@ -973,12 +973,12 @@ glow v0.18.0 (Web)
 License: MIT OR Apache-2.0 OR Zlib
 Source: https://static.crates.io/crates/glow/glow-0.18.0.crate
 Authors: Joshua Groves, Dzmitry Malyshau
-Notices: 2, 6, 135
+Notices: 2, 6, 134
 
 gpui v0.3.0 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui/gpui-0.3.0.crate
-Notices: 1
+Notices: 135
 
 gpui-base v1.1.0 (Windows, Web)
 License: Apache-2.0
@@ -1003,57 +1003,57 @@ Notices: 137
 gpui_http_client v0.3.0 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui_http_client/gpui_http_client-0.3.0.crate
-Notices: 1
+Notices: 135
 
 gpui_platform v0.3.0 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui_platform/gpui_platform-0.3.0.crate
-Notices: 1
+Notices: 135
 
 gpui_platform_web v0.3.0 (Web)
 License: Apache-2.0
 Source: https://github.com/ctrespoo/salve/tree/HEAD/vendor/gpui_platform_web
-Notices: 1
+Notices: 135
 
 gpui_platform_windows v0.3.0 (Windows)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui_platform_windows/gpui_platform_windows-0.3.0.crate
-Notices: 1
+Notices: 135
 
 gpui_refineable v0.3.0 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui_refineable/gpui_refineable-0.3.0.crate
-Notices: 1
+Notices: 135
 
 gpui_renderer_d3d11 v0.3.0 (Windows)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui_renderer_d3d11/gpui_renderer_d3d11-0.3.0.crate
-Notices: 1
+Notices: 135
 
 gpui_renderer_wgpu v0.3.0 (Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui_renderer_wgpu/gpui_renderer_wgpu-0.3.0.crate
-Notices: 1
+Notices: 135
 
 gpui_scheduler v0.3.0 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui_scheduler/gpui_scheduler-0.3.0.crate
-Notices: 1
+Notices: 135
 
 gpui_shared_string v0.3.0 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui_shared_string/gpui_shared_string-0.3.0.crate
-Notices: 1
+Notices: 135
 
 gpui_sum_tree v0.3.0 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui_sum_tree/gpui_sum_tree-0.3.0.crate
-Notices: 1
+Notices: 135
 
 gpui_util v0.3.0 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/gpui_util/gpui_util-0.3.0.crate
-Notices: 1
+Notices: 135
 
 growable-bloom-filter v2.1.1 (Windows, Web)
 License: MIT
@@ -1071,7 +1071,7 @@ half v2.7.1 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/half/half-2.7.1.crate
 Authors: Kathryn Long
-Notices: 109, 140
+Notices: 108, 140
 
 harfrust v0.12.0 (Windows, Web)
 License: MIT
@@ -1133,7 +1133,7 @@ hmac v0.13.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/hmac/hmac-0.13.0.crate
 Authors: RustCrypto Developers
-Notices: 7, 86
+Notices: 7, 85
 
 hpke v0.15.3 (Windows, Web)
 License: MIT/Apache-2.0
@@ -1181,13 +1181,13 @@ httpdate v1.0.4 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/httpdate/httpdate-1.0.4.crate
 Authors: Pyfisch
-Notices: 78, 79
+Notices: 77, 78
 
 hybrid-array v0.4.16 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/hybrid-array/hybrid-array-0.4.16.crate
 Authors: RustCrypto Developers
-Notices: 7, 57
+Notices: 7, 56
 
 hyper v1.13.1 (Windows)
 License: MIT
@@ -1276,7 +1276,7 @@ idna v1.1.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/idna/idna-1.1.0.crate
 Authors: The rust-url developers
-Notices: 2, 77
+Notices: 2, 76
 
 idna_adapter v1.2.2 (Windows, Web)
 License: Apache-2.0 OR MIT
@@ -1288,12 +1288,12 @@ image v0.25.10 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/image/image-0.25.10.crate
 Authors: The image-rs Developers
-Notices: 109, 110
+Notices: 108, 109
 
 image-webp v0.2.5 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/image-webp/image-webp-0.2.5.crate
-Notices: 109, 110
+Notices: 108, 109
 
 imagesize v0.15.0 (Windows, Web)
 License: MIT
@@ -1340,13 +1340,13 @@ itertools v0.14.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/itertools/itertools-0.14.0.crate
 Authors: bluss
-Notices: 2, 91
+Notices: 2, 90
 
 itertools v0.15.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/itertools/itertools-0.15.0.crate
 Authors: bluss
-Notices: 2, 91
+Notices: 2, 90
 
 itoa v1.0.19 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -1423,12 +1423,12 @@ konst v0.4.3 (Windows, Web)
 License: Zlib
 Source: https://static.crates.io/crates/konst/konst-0.4.3.crate
 Authors: rodrimati1992
-Notices: 62
+Notices: 61
 
 kurbo v0.13.2 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/kurbo/kurbo-0.13.2.crate
-Notices: 56, 170
+Notices: 1, 170
 
 language-tags v0.3.2 (Windows, Web)
 License: MIT/Apache-2.0
@@ -1479,7 +1479,7 @@ Notices: 1
 linebender_resource_handle v0.1.1 (Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/linebender_resource_handle/linebender_resource_handle-0.1.1.crate
-Notices: 109, 140
+Notices: 108, 140
 
 link-cplusplus v1.0.12 (Windows)
 License: MIT OR Apache-2.0
@@ -1584,7 +1584,7 @@ maplit v1.0.2 (Windows, Web)
 License: MIT/Apache-2.0
 Source: https://static.crates.io/crates/maplit/maplit-1.0.2.crate
 Authors: bluss
-Notices: 2, 91
+Notices: 2, 90
 
 markdown v1.0.0 (Windows, Web)
 License: MIT
@@ -1711,13 +1711,13 @@ miniz_oxide v0.8.9 (Windows, Web)
 License: MIT OR Zlib OR Apache-2.0
 Source: https://static.crates.io/crates/miniz_oxide/miniz_oxide-0.8.9.crate
 Authors: Frommi, oyvindln, Rich Geldreich richgel99@gmail.com
-Notices: 193, 109, 194, 195
+Notices: 193, 108, 194, 195
 
 miniz_oxide v0.9.1 (Windows, Web)
 License: MIT OR Zlib OR Apache-2.0
 Source: https://static.crates.io/crates/miniz_oxide/miniz_oxide-0.9.1.crate
 Authors: Frommi, oyvindln, Rich Geldreich richgel99@gmail.com
-Notices: 193, 109, 194, 195
+Notices: 193, 108, 194, 195
 
 mio v1.2.6 (Windows)
 License: MIT
@@ -1735,17 +1735,17 @@ multiversion v0.8.1 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/multiversion/multiversion-0.8.1.crate
 Authors: Caleb Zulawski
-Notices: 56, 199
+Notices: 1, 199
 
 naga v31.0.1 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/naga/naga-31.0.1.crate
-Notices: 109, 200
+Notices: 108, 200
 
 naga-types v31.0.1 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/naga-types/naga-types-31.0.1.crate
-Notices: 109, 200
+Notices: 108, 200
 
 nanorand v0.7.0 (Windows)
 License: Zlib
@@ -1763,7 +1763,7 @@ nokhwa v0.10.11 (Windows)
 License: Apache-2.0
 Source: https://static.crates.io/crates/nokhwa/nokhwa-0.10.11.crate
 Authors: l1npengtul
-Notices: 56
+Notices: 1
 
 nokhwa-bindings-linux v0.1.4 (Windows)
 License: Apache-2.0
@@ -1822,7 +1822,7 @@ num-conv v0.2.2 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/num-conv/num-conv-0.2.2.crate
 Authors: Jacob Pratt
-Notices: 109, 207
+Notices: 108, 207
 
 num-integer v0.1.47 (Windows)
 License: MIT OR Apache-2.0
@@ -1921,7 +1921,7 @@ percent-encoding v2.3.2 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/percent-encoding/percent-encoding-2.3.2.crate
 Authors: The rust-url developers
-Notices: 2, 77
+Notices: 2, 76
 
 phf v0.11.3 (Windows, Web)
 License: MIT
@@ -1956,12 +1956,12 @@ Notices: 216
 pin-project v1.2.0 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/pin-project/pin-project-1.2.0.crate
-Notices: 109, 6
+Notices: 108, 6
 
 pin-project-lite v0.2.19 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/pin-project-lite/pin-project-lite-0.2.19.crate
-Notices: 109, 6
+Notices: 108, 6
 
 piper v0.2.5 (Windows)
 License: MIT OR Apache-2.0
@@ -1996,7 +1996,7 @@ Notices: 7, 219
 polycool v0.4.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/polycool/polycool-0.4.0.crate
-Notices: 56, 170
+Notices: 1, 170
 
 potential_utf v0.1.6 (Windows, Web)
 License: Unicode-3.0
@@ -2092,7 +2092,7 @@ rand_chacha v0.3.1 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/rand_chacha/rand_chacha-0.3.1.crate
 Authors: The Rand Project Developers, The Rust Project Developers, The CryptoCorrosion Contributors
-Notices: 232, 130, 231
+Notices: 232, 129, 231
 
 rand_chacha v0.9.0 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -2134,7 +2134,7 @@ raw-window-handle v0.6.2 (Windows, Web)
 License: MIT OR Apache-2.0 OR Zlib
 Source: https://static.crates.io/crates/raw-window-handle/raw-window-handle-0.6.2.crate
 Authors: Osspial
-Notices: 109, 239, 240
+Notices: 108, 239, 240
 
 rayon v1.12.0 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -2149,17 +2149,17 @@ Notices: 2, 241
 read-fonts v0.37.0 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/read-fonts/read-fonts-0.37.0.crate
-Notices: 116, 117
+Notices: 115, 116
 
 read-fonts v0.41.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/read-fonts/read-fonts-0.41.0.crate
-Notices: 118, 119
+Notices: 117, 118
 
 read-fonts v0.47.0 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/read-fonts/read-fonts-0.47.0.crate
-Notices: 118, 119
+Notices: 117, 118
 
 readlock v0.1.11 (Windows, Web)
 License: MPL-2.0
@@ -2210,7 +2210,7 @@ Notices: 242, 244
 resvg v0.49.0 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/resvg/resvg-0.49.0.crate
-Notices: 109, 245
+Notices: 108, 245
 
 rfd v0.18.0 (Windows)
 License: MIT
@@ -2244,7 +2244,7 @@ Notices: 251
 rodio v0.22.2 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/rodio/rodio-0.22.2.crate
-Notices: 109, 252
+Notices: 108, 252
 
 ropey v2.0.0-beta.1 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -2353,7 +2353,7 @@ Notices: 262, 263
 rustls-platform-verifier v0.7.1 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/rustls-platform-verifier/rustls-platform-verifier-0.7.1.crate
-Notices: 56, 264
+Notices: 1, 264
 
 rustls-webpki v0.103.17 (Windows)
 License: ISC
@@ -2406,7 +2406,7 @@ self_cell v1.3.0 (Web)
 License: Apache-2.0 OR GPL-2.0-only
 Source: https://static.crates.io/crates/self_cell/self_cell-1.3.0.crate
 Authors: Lukas Bergdoll
-Notices: 56, 273
+Notices: 1, 273
 
 semver v1.0.28 (Windows)
 License: MIT OR Apache-2.0
@@ -2464,7 +2464,7 @@ serdect v0.4.3 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/serdect/serdect-0.4.3.crate
 Authors: RustCrypto Developers
-Notices: 56, 276
+Notices: 1, 276
 
 sha1 v0.10.7 (Windows)
 License: MIT OR Apache-2.0
@@ -2500,7 +2500,7 @@ signature v3.0.0 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/signature/signature-3.0.0.crate
 Authors: RustCrypto Developers
-Notices: 7, 89
+Notices: 7, 88
 
 simd-adler32 v0.3.10 (Windows, Web)
 License: MIT
@@ -2512,7 +2512,7 @@ simdutf8 v0.1.5 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/simdutf8/simdutf8-0.1.5.crate
 Authors: Hans Kratz
-Notices: 109, 140
+Notices: 108, 140
 
 similar v2.7.0 (Windows, Web)
 License: Apache-2.0
@@ -2529,22 +2529,22 @@ siphasher v1.0.6 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/siphasher/siphasher-1.0.6.crate
 Authors: Frank Denis
-Notices: 283, 56, 92
+Notices: 283, 1, 91
 
 skrifa v0.40.0 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/skrifa/skrifa-0.40.0.crate
-Notices: 116, 117
+Notices: 115, 116
 
 skrifa v0.44.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/skrifa/skrifa-0.44.0.crate
-Notices: 118, 119
+Notices: 117, 118
 
 skrifa v0.50.0 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/skrifa/skrifa-0.50.0.crate
-Notices: 118, 119
+Notices: 117, 118
 
 slab v0.4.12 (Windows, Web)
 License: MIT
@@ -2604,7 +2604,7 @@ static_assertions v1.1.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/static_assertions/static_assertions-1.1.0.crate
 Authors: Nikolai Vazquez
-Notices: 56, 289
+Notices: 1, 289
 
 str_indices v0.4.4 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -2622,13 +2622,13 @@ string_cache v0.8.9 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/string_cache/string_cache-0.8.9.crate
 Authors: The Servo Project Developers
-Notices: 2, 103
+Notices: 2, 102
 
 string_cache v0.9.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/string_cache/string_cache-0.9.0.crate
 Authors: The Servo Project Developers
-Notices: 2, 103
+Notices: 2, 102
 
 strum v0.28.0 (Windows, Web)
 License: MIT
@@ -2735,13 +2735,13 @@ sync_wrapper v1.0.3 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/sync_wrapper/sync_wrapper-1.0.3.crate
 Authors: Actyx AG
-Notices: 109
+Notices: 108
 
 sys-locale v0.3.2 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/sys-locale/sys-locale-0.3.2.crate
 Authors: 1Password
-Notices: 56, 295
+Notices: 1, 295
 
 taffy v0.16.1 (Windows, Web)
 License: MIT
@@ -2758,7 +2758,7 @@ target-features v0.1.6 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/target-features/target-features-0.1.6.crate
 Authors: Caleb Zulawski
-Notices: 56, 298
+Notices: 1, 298
 
 tempfile v3.27.0 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -2770,13 +2770,13 @@ tendril v0.4.3 (Windows, Web)
 License: MIT/Apache-2.0
 Source: https://static.crates.io/crates/tendril/tendril-0.4.3.crate
 Authors: Keegan McAllister, Simon Sapin, Chris Morgan
-Notices: 2, 125
+Notices: 2, 124
 
 tendril v0.5.1 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/tendril/tendril-0.5.1.crate
 Authors: Keegan McAllister, Simon Sapin, Chris Morgan
-Notices: 2, 125
+Notices: 2, 124
 
 thiserror v1.0.69 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -2806,13 +2806,13 @@ time v0.3.55 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/time/time-0.3.55.crate
 Authors: Jacob Pratt, Time contributors
-Notices: 109, 301
+Notices: 108, 301
 
 time-core v0.1.9 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/time-core/time-core-0.1.9.crate
 Authors: Jacob Pratt, Time contributors
-Notices: 109, 301
+Notices: 108, 301
 
 tiny-skia v0.12.0 (Windows, Web)
 License: BSD-3-Clause
@@ -2836,7 +2836,7 @@ tinyvec v1.13.3 (Windows, Web)
 License: Zlib OR Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/tinyvec/tinyvec-1.13.3.crate
 Authors: Lokathor
-Notices: 56, 303, 50
+Notices: 1, 303, 50
 
 tokio v1.55.0 (Windows, Web)
 License: MIT
@@ -2960,37 +2960,37 @@ unicode-bidi v0.3.18 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/unicode-bidi/unicode-bidi-0.3.18.crate
 Authors: The Servo Project Developers
-Notices: 319, 2, 124
+Notices: 319, 2, 123
 
 unicode-id v0.3.7 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/unicode-id/unicode-id-0.3.7.crate
 Authors: Boshen, erick.tryzelaar, kwantam, Manish Goregaokar
-Notices: 320, 2, 124
+Notices: 320, 2, 123
 
 unicode-ident v1.0.27 (Web)
 License: (MIT OR Apache-2.0) AND Unicode-3.0
 Source: https://static.crates.io/crates/unicode-ident/unicode-ident-1.0.27.crate
 Authors: David Tolnay
-Notices: 13, 6, 93
+Notices: 13, 6, 92
 
 unicode-linebreak v0.1.5 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/unicode-linebreak/unicode-linebreak-0.1.5.crate
 Authors: Axel Forsman
-Notices: 56
+Notices: 1
 
 unicode-normalization v0.1.26 (Windows, Web)
 License: (MIT OR Apache-2.0) AND Unicode-3.0
 Source: https://static.crates.io/crates/unicode-normalization/unicode-normalization-0.1.26.crate
 Authors: kwantam, Manish Goregaokar
-Notices: 320, 2, 124, 93
+Notices: 320, 2, 123, 92
 
 unicode-properties v0.1.3 (Web)
 License: MIT/Apache-2.0
 Source: https://static.crates.io/crates/unicode-properties/unicode-properties-0.1.3.crate
 Authors: Charles Lew, Manish Goregaokar
-Notices: 320, 2, 124
+Notices: 320, 2, 123
 
 unicode-script v0.5.9 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -3002,7 +3002,7 @@ unicode-segmentation v1.14.0 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/unicode-segmentation/unicode-segmentation-1.14.0.crate
 Authors: kwantam, Manish Goregaokar
-Notices: 320, 2, 124
+Notices: 320, 2, 123
 
 unicode-vo v0.1.0 (Windows, Web)
 License: MIT/Apache-2.0
@@ -3014,7 +3014,7 @@ unicode-width v0.2.3 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/unicode-width/unicode-width-0.2.3.crate
 Authors: kwantam, Manish Goregaokar
-Notices: 320, 2, 124
+Notices: 320, 2, 123
 
 universal-hash v0.6.1 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -3038,24 +3038,24 @@ ureq v3.6.0 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/ureq/ureq-3.6.0.crate
 Authors: Martin Algesten, Jacob Hoffman-Andrews
-Notices: 56, 325
+Notices: 1, 325
 
 ureq-proto v0.7.2 (Windows)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/ureq-proto/ureq-proto-0.7.2.crate
 Authors: Martin Algesten
-Notices: 56, 326
+Notices: 1, 326
 
 url v2.5.9 (Windows, Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/url/url-2.5.9.crate
 Authors: The rust-url developers
-Notices: 2, 77
+Notices: 2, 76
 
 usvg v0.49.0 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/usvg/usvg-0.49.0.crate
-Notices: 109, 245
+Notices: 108, 245
 
 utf-8 v0.7.6 (Windows, Web)
 License: MIT OR Apache-2.0
@@ -3073,13 +3073,13 @@ utf8_iter v1.1.0 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/utf8_iter/utf8_iter-1.1.0.crate
 Authors: Henri Sivonen
-Notices: 327, 56, 95
+Notices: 327, 1, 94
 
 utf_types v1.0.0 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/utf_types/utf_types-1.0.0.crate
 Authors: Henri Sivonen
-Notices: 328, 56, 95
+Notices: 328, 1, 94
 
 uuid v1.30.0 (Windows, Web)
 License: Apache-2.0 OR MIT
@@ -3096,7 +3096,7 @@ vodozemac v0.12.0 (Windows, Web)
 License: Apache-2.0
 Source: https://static.crates.io/crates/vodozemac/vodozemac-0.12.0.crate
 Authors: Damir Jelić, Denis Kasak
-Notices: 109
+Notices: 108
 
 waker-fn v1.2.0 (Windows, Web)
 License: Apache-2.0 OR MIT
@@ -3188,37 +3188,37 @@ Notices: 2, 337
 wgpu v31.0.1 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/wgpu/wgpu-31.0.1.crate
-Notices: 109, 200
+Notices: 108, 200
 
 wgpu-core v31.0.1 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/wgpu-core/wgpu-core-31.0.1.crate
-Notices: 109, 200
+Notices: 108, 200
 
 wgpu-core-deps-wasm v31.0.1 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/wgpu-core-deps-wasm/wgpu-core-deps-wasm-31.0.1.crate
-Notices: 109, 200
+Notices: 108, 200
 
 wgpu-hal v31.0.1 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/wgpu-hal/wgpu-hal-31.0.1.crate
-Notices: 109, 200
+Notices: 108, 200
 
 wgpu-naga-bridge v31.0.1 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/wgpu-naga-bridge/wgpu-naga-bridge-31.0.1.crate
-Notices: 109, 200
+Notices: 108, 200
 
 wgpu-sync v31.0.1 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/wgpu-sync/wgpu-sync-31.0.1.crate
-Notices: 109, 200
+Notices: 108, 200
 
 wgpu-types v31.0.1 (Web)
 License: MIT OR Apache-2.0
 Source: https://static.crates.io/crates/wgpu-types/wgpu-types-31.0.1.crate
-Notices: 109, 200
+Notices: 108, 200
 
 which v8.0.7 (Windows)
 License: MIT
@@ -3402,7 +3402,7 @@ zeroize v1.9.2 (Windows, Web)
 License: Apache-2.0 OR MIT
 Source: https://static.crates.io/crates/zeroize/zeroize-1.9.2.crate
 Authors: The RustCrypto Project Developers
-Notices: 56, 350
+Notices: 1, 350
 
 zerotrie v0.2.5 (Windows, Web)
 License: Unicode-3.0
@@ -3443,58 +3443,33 @@ Notices: 351, 352, 353
 zune-core v0.5.6 (Windows, Web)
 License: MIT OR Apache-2.0 OR Zlib
 Source: https://static.crates.io/crates/zune-core/zune-core-0.5.6.crate
-Notices: 56, 354, 355
+Notices: 1, 354, 355
 
 zune-inflate v0.2.56 (Windows, Web)
 License: MIT OR Apache-2.0 OR Zlib
 Source: https://static.crates.io/crates/zune-inflate/zune-inflate-0.2.56.crate
-Notices: 56, 354, 355
+Notices: 1, 354, 355
 
 zune-jpeg v0.5.19 (Windows, Web)
 License: MIT OR Apache-2.0 OR Zlib
 Source: https://static.crates.io/crates/zune-jpeg/zune-jpeg-0.5.19.crate
 Authors: caleb
-Notices: 56, 354, 355
+Notices: 1, 354, 355
 
 ===== Notice 1 =====
-Copyright 2022 - 2025 Zed Industries, Inc.
-
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-
-
-
 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
 
-
    TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
-
    1. Definitions.
-
 
       "License" shall mean the terms and conditions for use, reproduction,
       and distribution as defined by Sections 1 through 9 of this document.
 
-
       "Licensor" shall mean the copyright owner or entity authorized by
       the copyright owner that is granting the License.
-
 
       "Legal Entity" shall mean the union of the acting entity and all
       other entities that control, are controlled by, or are under common
@@ -3504,27 +3479,22 @@ Apache License
       otherwise, or (ii) ownership of fifty percent (50%) or more of the
       outstanding shares, or (iii) beneficial ownership of such entity.
 
-
       "You" (or "Your") shall mean an individual or Legal Entity
       exercising permissions granted by this License.
-
 
       "Source" form shall mean the preferred form for making modifications,
       including but not limited to software source code, documentation
       source, and configuration files.
-
 
       "Object" form shall mean any form resulting from mechanical
       transformation or translation of a Source form, including but
       not limited to compiled object code, generated documentation,
       and conversions to other media types.
 
-
       "Work" shall mean the work of authorship, whether in Source or
       Object form, made available under the License, as indicated by a
       copyright notice that is included in or attached to the work
       (an example is provided in the Appendix below).
-
 
       "Derivative Works" shall mean any work, whether in Source or Object
       form, that is based on (or derived from) the Work and for which the
@@ -3533,7 +3503,6 @@ Apache License
       of this License, Derivative Works shall not include works that remain
       separable from, or merely link (or bind by name) to the interfaces of,
       the Work and Derivative Works thereof.
-
 
       "Contribution" shall mean any work of authorship, including
       the original version of the Work and any modifications or additions
@@ -3549,11 +3518,9 @@ Apache License
       excluding communication that is conspicuously marked or otherwise
       designated in writing by the copyright owner as "Not a Contribution."
 
-
       "Contributor" shall mean Licensor and any individual or Legal Entity
       on behalf of whom a Contribution has been received by Licensor and
       subsequently incorporated within the Work.
-
 
    2. Grant of Copyright License. Subject to the terms and conditions of
       this License, each Contributor hereby grants to You a perpetual,
@@ -3561,7 +3528,6 @@ Apache License
       copyright license to reproduce, prepare Derivative Works of,
       publicly display, publicly perform, sublicense, and distribute the
       Work and such Derivative Works in Source or Object form.
-
 
    3. Grant of Patent License. Subject to the terms and conditions of
       this License, each Contributor hereby grants to You a perpetual,
@@ -3579,27 +3545,22 @@ Apache License
       granted to You under this License for that Work shall terminate
       as of the date such litigation is filed.
 
-
    4. Redistribution. You may reproduce and distribute copies of the
       Work or Derivative Works thereof in any medium, with or without
       modifications, and in Source or Object form, provided that You
       meet the following conditions:
 
-
       (a) You must give any other recipients of the Work or
           Derivative Works a copy of this License; and
 
-
       (b) You must cause any modified files to carry prominent notices
           stating that You changed the files; and
-
 
       (c) You must retain, in the Source form of any Derivative Works
           that You distribute, all copyright, patent, trademark, and
           attribution notices from the Source form of the Work,
           excluding those notices that do not pertain to any part of
           the Derivative Works; and
-
 
       (d) If the Work includes a "NOTICE" text file as part of its
           distribution, then any Derivative Works that You distribute must
@@ -3618,14 +3579,12 @@ Apache License
           that such additional attribution notices cannot be construed
           as modifying the License.
 
-
       You may add Your own copyright statement to Your modifications and
       may provide additional or different license terms and conditions
       for use, reproduction, or distribution of Your modifications, or
       for any such Derivative Works as a whole, provided Your use,
       reproduction, and distribution of the Work otherwise complies with
       the conditions stated in this License.
-
 
    5. Submission of Contributions. Unless You explicitly state otherwise,
       any Contribution intentionally submitted for inclusion in the Work
@@ -3635,12 +3594,10 @@ Apache License
       the terms of any separate license agreement you may have executed
       with Licensor regarding such Contributions.
 
-
    6. Trademarks. This License does not grant permission to use the trade
       names, trademarks, service marks, or product names of the Licensor,
       except as required for reasonable and customary use in describing the
       origin of the Work and reproducing the content of the NOTICE file.
-
 
    7. Disclaimer of Warranty. Unless required by applicable law or
       agreed to in writing, Licensor provides the Work (and each
@@ -3651,7 +3608,6 @@ Apache License
       PARTICULAR PURPOSE. You are solely responsible for determining the
       appropriateness of using or redistributing the Work and assume any
       risks associated with Your exercise of permissions under this License.
-
 
    8. Limitation of Liability. In no event and under no legal theory,
       whether in tort (including negligence), contract, or otherwise,
@@ -3665,7 +3621,6 @@ Apache License
       other commercial damages or losses), even if such Contributor
       has been advised of the possibility of such damages.
 
-
    9. Accepting Warranty or Additional Liability. While redistributing
       the Work or Derivative Works thereof, You may choose to offer,
       and charge a fee for, acceptance of support, warranty, indemnity,
@@ -3677,8 +3632,32 @@ Apache License
       incurred by, or claims asserted against, such Contributor by reason
       of your accepting any such warranty or additional liability.
 
-
    END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
 
 ===== Notice 2 =====
 Apache License
@@ -7774,209 +7753,6 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ===== Notice 56 =====
-Apache License
-                           Version 2.0, January 2004
-                        http://www.apache.org/licenses/
-
-   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
-
-   1. Definitions.
-
-      "License" shall mean the terms and conditions for use, reproduction,
-      and distribution as defined by Sections 1 through 9 of this document.
-
-      "Licensor" shall mean the copyright owner or entity authorized by
-      the copyright owner that is granting the License.
-
-      "Legal Entity" shall mean the union of the acting entity and all
-      other entities that control, are controlled by, or are under common
-      control with that entity. For the purposes of this definition,
-      "control" means (i) the power, direct or indirect, to cause the
-      direction or management of such entity, whether by contract or
-      otherwise, or (ii) ownership of fifty percent (50%) or more of the
-      outstanding shares, or (iii) beneficial ownership of such entity.
-
-      "You" (or "Your") shall mean an individual or Legal Entity
-      exercising permissions granted by this License.
-
-      "Source" form shall mean the preferred form for making modifications,
-      including but not limited to software source code, documentation
-      source, and configuration files.
-
-      "Object" form shall mean any form resulting from mechanical
-      transformation or translation of a Source form, including but
-      not limited to compiled object code, generated documentation,
-      and conversions to other media types.
-
-      "Work" shall mean the work of authorship, whether in Source or
-      Object form, made available under the License, as indicated by a
-      copyright notice that is included in or attached to the work
-      (an example is provided in the Appendix below).
-
-      "Derivative Works" shall mean any work, whether in Source or Object
-      form, that is based on (or derived from) the Work and for which the
-      editorial revisions, annotations, elaborations, or other modifications
-      represent, as a whole, an original work of authorship. For the purposes
-      of this License, Derivative Works shall not include works that remain
-      separable from, or merely link (or bind by name) to the interfaces of,
-      the Work and Derivative Works thereof.
-
-      "Contribution" shall mean any work of authorship, including
-      the original version of the Work and any modifications or additions
-      to that Work or Derivative Works thereof, that is intentionally
-      submitted to Licensor for inclusion in the Work by the copyright owner
-      or by an individual or Legal Entity authorized to submit on behalf of
-      the copyright owner. For the purposes of this definition, "submitted"
-      means any form of electronic, verbal, or written communication sent
-      to the Licensor or its representatives, including but not limited to
-      communication on electronic mailing lists, source code control systems,
-      and issue tracking systems that are managed by, or on behalf of, the
-      Licensor for the purpose of discussing and improving the Work, but
-      excluding communication that is conspicuously marked or otherwise
-      designated in writing by the copyright owner as "Not a Contribution."
-
-      "Contributor" shall mean Licensor and any individual or Legal Entity
-      on behalf of whom a Contribution has been received by Licensor and
-      subsequently incorporated within the Work.
-
-   2. Grant of Copyright License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      copyright license to reproduce, prepare Derivative Works of,
-      publicly display, publicly perform, sublicense, and distribute the
-      Work and such Derivative Works in Source or Object form.
-
-   3. Grant of Patent License. Subject to the terms and conditions of
-      this License, each Contributor hereby grants to You a perpetual,
-      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
-      (except as stated in this section) patent license to make, have made,
-      use, offer to sell, sell, import, and otherwise transfer the Work,
-      where such license applies only to those patent claims licensable
-      by such Contributor that are necessarily infringed by their
-      Contribution(s) alone or by combination of their Contribution(s)
-      with the Work to which such Contribution(s) was submitted. If You
-      institute patent litigation against any entity (including a
-      cross-claim or counterclaim in a lawsuit) alleging that the Work
-      or a Contribution incorporated within the Work constitutes direct
-      or contributory patent infringement, then any patent licenses
-      granted to You under this License for that Work shall terminate
-      as of the date such litigation is filed.
-
-   4. Redistribution. You may reproduce and distribute copies of the
-      Work or Derivative Works thereof in any medium, with or without
-      modifications, and in Source or Object form, provided that You
-      meet the following conditions:
-
-      (a) You must give any other recipients of the Work or
-          Derivative Works a copy of this License; and
-
-      (b) You must cause any modified files to carry prominent notices
-          stating that You changed the files; and
-
-      (c) You must retain, in the Source form of any Derivative Works
-          that You distribute, all copyright, patent, trademark, and
-          attribution notices from the Source form of the Work,
-          excluding those notices that do not pertain to any part of
-          the Derivative Works; and
-
-      (d) If the Work includes a "NOTICE" text file as part of its
-          distribution, then any Derivative Works that You distribute must
-          include a readable copy of the attribution notices contained
-          within such NOTICE file, excluding those notices that do not
-          pertain to any part of the Derivative Works, in at least one
-          of the following places: within a NOTICE text file distributed
-          as part of the Derivative Works; within the Source form or
-          documentation, if provided along with the Derivative Works; or,
-          within a display generated by the Derivative Works, if and
-          wherever such third-party notices normally appear. The contents
-          of the NOTICE file are for informational purposes only and
-          do not modify the License. You may add Your own attribution
-          notices within Derivative Works that You distribute, alongside
-          or as an addendum to the NOTICE text from the Work, provided
-          that such additional attribution notices cannot be construed
-          as modifying the License.
-
-      You may add Your own copyright statement to Your modifications and
-      may provide additional or different license terms and conditions
-      for use, reproduction, or distribution of Your modifications, or
-      for any such Derivative Works as a whole, provided Your use,
-      reproduction, and distribution of the Work otherwise complies with
-      the conditions stated in this License.
-
-   5. Submission of Contributions. Unless You explicitly state otherwise,
-      any Contribution intentionally submitted for inclusion in the Work
-      by You to the Licensor shall be under the terms and conditions of
-      this License, without any additional terms or conditions.
-      Notwithstanding the above, nothing herein shall supersede or modify
-      the terms of any separate license agreement you may have executed
-      with Licensor regarding such Contributions.
-
-   6. Trademarks. This License does not grant permission to use the trade
-      names, trademarks, service marks, or product names of the Licensor,
-      except as required for reasonable and customary use in describing the
-      origin of the Work and reproducing the content of the NOTICE file.
-
-   7. Disclaimer of Warranty. Unless required by applicable law or
-      agreed to in writing, Licensor provides the Work (and each
-      Contributor provides its Contributions) on an "AS IS" BASIS,
-      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
-      implied, including, without limitation, any warranties or conditions
-      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
-      PARTICULAR PURPOSE. You are solely responsible for determining the
-      appropriateness of using or redistributing the Work and assume any
-      risks associated with Your exercise of permissions under this License.
-
-   8. Limitation of Liability. In no event and under no legal theory,
-      whether in tort (including negligence), contract, or otherwise,
-      unless required by applicable law (such as deliberate and grossly
-      negligent acts) or agreed to in writing, shall any Contributor be
-      liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
-      result of this License or out of the use or inability to use the
-      Work (including but not limited to damages for loss of goodwill,
-      work stoppage, computer failure or malfunction, or any and all
-      other commercial damages or losses), even if such Contributor
-      has been advised of the possibility of such damages.
-
-   9. Accepting Warranty or Additional Liability. While redistributing
-      the Work or Derivative Works thereof, You may choose to offer,
-      and charge a fee for, acceptance of support, warranty, indemnity,
-      or other liability obligations and/or rights consistent with this
-      License. However, in accepting such obligations, You may act only
-      on Your own behalf and on Your sole responsibility, not on behalf
-      of any other Contributor, and only if You agree to indemnify,
-      defend, and hold each Contributor harmless for any liability
-      incurred by, or claims asserted against, such Contributor by reason
-      of your accepting any such warranty or additional liability.
-
-   END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "[]"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright [yyyy] [name of copyright owner]
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.
-
-===== Notice 57 =====
 Copyright (c) 2022-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -8003,7 +7779,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 58 =====
+===== Notice 57 =====
 The MIT License (MIT)
 
 Copyright (c) 2016 PistonDevelopers
@@ -8026,7 +7802,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 59 =====
+===== Notice 58 =====
 Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -8229,7 +8005,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-===== Notice 60 =====
+===== Notice 59 =====
 Copyright (c) 2018 Nick Fitzgerald
 
 Permission is hereby granted, free of charge, to any
@@ -8256,7 +8032,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 61 =====
+===== Notice 60 =====
 Copyright (c) 2020-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -8283,7 +8059,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 62 =====
+===== Notice 61 =====
 Copyright (c) 2021 Matias Rodriguez.
 
 This software is provided 'as-is', without any express or implied
@@ -8302,7 +8078,7 @@ freely, subject to the following restrictions:
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
 
-===== Notice 63 =====
+===== Notice 62 =====
 Permission is hereby granted, free of charge, to any person obtaining a
 copy of this software and associated documentation files (the
 "Software"), to deal in the Software without restriction, including
@@ -8318,7 +8094,7 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
 TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-===== Notice 64 =====
+===== Notice 63 =====
 Copyright (c) 2017-2020 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -8345,7 +8121,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 65 =====
+===== Notice 64 =====
 MIT License
 
 Copyright (c) 2024 Robert Bastian
@@ -8368,7 +8144,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 66 =====
+===== Notice 65 =====
 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -8571,7 +8347,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
-===== Notice 67 =====
+===== Notice 66 =====
 The MIT License (MIT)
 
 Copyright (c) 2022 System76
@@ -8594,7 +8370,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 68 =====
+===== Notice 67 =====
 Copyright (c) 2023-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -8621,7 +8397,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 69 =====
+===== Notice 68 =====
 Copyright (c) 2020-2025 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -8648,7 +8424,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 70 =====
+===== Notice 69 =====
 MIT License
 
 Copyright (c) 2018 Sam Rijs, Alex Crichton and contributors
@@ -8671,7 +8447,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 71 =====
+===== Notice 70 =====
 The MIT License (MIT)
 
 Copyright (c) 2019 The Crossbeam Project Developers
@@ -8700,7 +8476,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 72 =====
+===== Notice 71 =====
 Copyright (c) 2021 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
@@ -8727,7 +8503,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 73 =====
+===== Notice 72 =====
 Copyright (c) 2021-2026 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
@@ -8754,7 +8530,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 74 =====
+===== Notice 73 =====
 Copyright (c) 2025-2026 The RustCrypto Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -8781,7 +8557,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 75 =====
+===== Notice 74 =====
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
 Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
@@ -8813,7 +8589,7 @@ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-===== Notice 76 =====
+===== Notice 75 =====
 The MIT License (MIT)
 
 Copyright (c) 2015-2020 Julien Cretin
@@ -8837,7 +8613,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 77 =====
+===== Notice 76 =====
 Copyright (c) 2013-2025 The rust-url developers
 
 Permission is hereby granted, free of charge, to any
@@ -8864,7 +8640,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 78 =====
+===== Notice 77 =====
 Apache License
 Version 2.0, January 2004
 http://www.apache.org/licenses/
@@ -9067,7 +8843,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-===== Notice 79 =====
+===== Notice 78 =====
 Copyright (c) 2016 Pyfisch
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -9088,7 +8864,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-===== Notice 80 =====
+===== Notice 79 =====
 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -9291,7 +9067,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
-===== Notice 81 =====
+===== Notice 80 =====
 The MIT License (MIT)
 
 Copyright (c) 2019 Michael P. Jung
@@ -9313,7 +9089,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-===== Notice 82 =====
+===== Notice 81 =====
 https://github.com/null8626/decancer/blob/46af8e3538b1ac28110278c47abd6be443fa85d0/LICENSE
 
 MIT License
@@ -9338,7 +9114,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 83 =====
+===== Notice 82 =====
 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -9541,7 +9317,7 @@ Apache License
    See the License for the specific language governing permissions and
    limitations under the License.
 
-===== Notice 84 =====
+===== Notice 83 =====
 Copyright (c) 2024 Jacob Pratt et al.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -9562,7 +9338,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 85 =====
+===== Notice 84 =====
 The MIT License (MIT)
 
 Copyright (c) 2016 Jelte Fennema
@@ -9585,7 +9361,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 86 =====
+===== Notice 85 =====
 Copyright (c) 2017 Artyom Pavlov
 
 Permission is hereby granted, free of charge, to any
@@ -9612,7 +9388,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 87 =====
+===== Notice 86 =====
 Copyright (c) 2017-2025 RustCrypto Developers
 Copyright (c) 2017 Artyom Pavlov
 
@@ -9640,7 +9416,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 88 =====
+===== Notice 87 =====
 Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -9843,7 +9619,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-===== Notice 89 =====
+===== Notice 88 =====
 Copyright (c) 2018-2026 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
@@ -9870,7 +9646,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 90 =====
+===== Notice 89 =====
 Copyright (c) 2017-2019 isis agora lovecruft. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
@@ -9900,7 +9676,7 @@ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-===== Notice 91 =====
+===== Notice 90 =====
 Copyright (c) 2015
 
 Permission is hereby granted, free of charge, to any
@@ -9927,7 +9703,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 92 =====
+===== Notice 91 =====
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
 in the Software without restriction, including without limitation the rights
@@ -9946,7 +9722,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 93 =====
+===== Notice 92 =====
 UNICODE LICENSE V3
 
 COPYRIGHT AND PERMISSION NOTICE
@@ -9987,7 +9763,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
-===== Notice 94 =====
+===== Notice 93 =====
 encoding_rs is copyright Mozilla Foundation.
 
 Licensed under the Apache License, Version 2.0
@@ -10006,7 +9782,7 @@ source code, are licensed under the BSD 3-Clause License
 Test code within encoding_rs is dedicated to the Public Domain when so
 designated (see the individual files for PD/CC0-dedicated sections).
 
-===== Notice 95 =====
+===== Notice 94 =====
 Copyright Mozilla Foundation
 
 Permission is hereby granted, free of charge, to any
@@ -10033,7 +9809,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 96 =====
+===== Notice 95 =====
 Copyright © WHATWG (Apple, Google, Mozilla, Microsoft).
 
 Redistribution and use in source and binary forms, with or without
@@ -10061,7 +9837,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-===== Notice 97 =====
+===== Notice 96 =====
 BSD Zero Clause License
 
 Copyright (c) 2018 Stephane Raux
@@ -10077,7 +9853,7 @@ LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
 OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 
-===== Notice 98 =====
+===== Notice 97 =====
 Copyright (c) 2016--2023
 
 Permission is hereby granted, free of charge, to any
@@ -10104,7 +9880,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 99 =====
+===== Notice 98 =====
 Copyright (c) 2014 Chris Wong
 
 Permission is hereby granted, free of charge, to any
@@ -10131,7 +9907,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 100 =====
+===== Notice 99 =====
 Copyright 2020 Nicolas Silva
 
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -10146,7 +9922,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-===== Notice 101 =====
+===== Notice 100 =====
 The MIT License (MIT)
 
 Copyright (c) 2020 Nicolas Silva
@@ -10168,14 +9944,14 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-===== Notice 102 =====
+===== Notice 101 =====
 Licensed under the Apache License, Version 2.0 <LICENSE-APACHE or
 http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 option. All files in the project carrying such notice may not be
 copied, modified, or distributed except according to those terms.
 
-===== Notice 103 =====
+===== Notice 102 =====
 Copyright (c) 2012-2013 Mozilla Foundation
 
 Permission is hereby granted, free of charge, to any
@@ -10202,7 +9978,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 104 =====
+===== Notice 103 =====
 # Licenses
 
 This Rust implementation of the OpenEXR image format
@@ -10237,7 +10013,7 @@ Redistribution and use in source and binary forms, with or without modification,
 
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-===== Notice 105 =====
+===== Notice 104 =====
 Copyright 2022 Dietrich Epp
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
@@ -10258,7 +10034,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 106 =====
+===== Notice 105 =====
 Copyright (c) 2015 The rust-openssl-verify Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -10279,7 +10055,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 107 =====
+===== Notice 106 =====
 Copyright (c) 2016 The fallible-streaming-iterator Developers
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -10300,7 +10076,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 108 =====
+===== Notice 107 =====
 Copyright © 2021 The pdf-rs contributers.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
@@ -10309,7 +10085,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-===== Notice 109 =====
+===== Notice 108 =====
 Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/
@@ -10487,7 +10263,7 @@ Apache License
 
    END OF TERMS AND CONDITIONS
 
-===== Notice 110 =====
+===== Notice 109 =====
 MIT License
 
 Permission is hereby granted, free of charge, to any
@@ -10514,7 +10290,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 111 =====
+===== Notice 110 =====
 Copyright (c) 2014-2026 Alex Crichton
 
 Permission is hereby granted, free of charge, to any
@@ -10541,7 +10317,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 112 =====
+===== Notice 111 =====
 Copyright (c) 2014-2020 Optimal Computing (NZ) Ltd
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of
@@ -10562,7 +10338,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
 
-===== Notice 113 =====
+===== Notice 112 =====
 MIT License
 
 Copyright (c) 2021 Scallop Ye
@@ -10585,7 +10361,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 114 =====
+===== Notice 113 =====
 Copyright (c) 2017 Contributors
 
 Permission is hereby granted, free of charge, to any
@@ -10612,7 +10388,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 115 =====
+===== Notice 114 =====
 Copyright (c) 2024 Orson Peters
 
 This software is provided 'as-is', without any express or implied warranty. In
@@ -10633,7 +10409,7 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
-===== Notice 116 =====
+===== Notice 115 =====
 Apache License
 
 Version 2.0, January 2004
@@ -10702,7 +10478,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-===== Notice 117 =====
+===== Notice 116 =====
 Copyright (c) 2019 Colin Rothfels
 
 Permission is hereby granted, free of charge, to any
@@ -10729,7 +10505,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 118 =====
+===== Notice 117 =====
 Apache License
 
 Version 2.0, January 2004
@@ -10798,7 +10574,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-===== Notice 119 =====
+===== Notice 118 =====
 Copyright (c) 2019 Fontations Developers
 
 Permission is hereby granted, free of charge, to any
@@ -10825,7 +10601,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 120 =====
+===== Notice 119 =====
 The MIT License (MIT)
 
 Copyright (c) 2020 Yevhenii Reizner
@@ -10848,7 +10624,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 121 =====
+===== Notice 120 =====
 MIT License
 
 Copyright (c) 2019 Joe C (mooman219)
@@ -10871,7 +10647,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 122 =====
+===== Notice 121 =====
 Zlib License
 
 Copyright (c) 2019 Joe C (mooman219)
@@ -10894,7 +10670,7 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
-===== Notice 123 =====
+===== Notice 122 =====
 Copyright (c) 2013-2016 The rust-url developers
 
 Permission is hereby granted, free of charge, to any
@@ -10921,7 +10697,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 124 =====
+===== Notice 123 =====
 Copyright (c) 2015 The Rust Project Developers
 
 Permission is hereby granted, free of charge, to any
@@ -10948,7 +10724,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 125 =====
+===== Notice 124 =====
 Copyright (c) 2015 Keegan McAllister
 
 Permission is hereby granted, free of charge, to any
@@ -10975,7 +10751,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 126 =====
+===== Notice 125 =====
 Apache License
                         Version 2.0, January 2004
                      http://www.apache.org/licenses/
@@ -11179,7 +10955,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-===== Notice 127 =====
+===== Notice 126 =====
 Copyright (c) 2016 Alex Crichton
 Copyright (c) 2017 The Tokio Authors
 
@@ -11207,7 +10983,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 128 =====
+===== Notice 127 =====
 The MIT License (MIT)
 
 Copyright (c) 2019 Jinzhou Zhang
@@ -11230,7 +11006,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 129 =====
+===== Notice 128 =====
 The MIT License (MIT)
 
 Copyright (c) 2015 Bartłomiej Kamiński
@@ -11253,7 +11029,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 130 =====
+===== Notice 129 =====
 Apache License
                         Version 2.0, January 2004
                      https://www.apache.org/licenses/
@@ -11456,7 +11232,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-===== Notice 131 =====
+===== Notice 130 =====
 Copyright (c) 2018-2024 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
@@ -11484,7 +11260,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 132 =====
+===== Notice 131 =====
 Copyright (c) 2018-2025 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
@@ -11512,7 +11288,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 133 =====
+===== Notice 132 =====
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
 
@@ -11540,7 +11316,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-===== Notice 134 =====
+===== Notice 133 =====
 The MIT License (MIT)
 
 Copyright (c) 2015 nwin
@@ -11563,7 +11339,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-===== Notice 135 =====
+===== Notice 134 =====
 This software is provided 'as-is', without any express or implied
 warranty.  In no event will the authors be held liable for any damages
 arising from the use of this software.
@@ -11579,6 +11355,230 @@ freely, subject to the following restrictions:
 2. Altered source versions must be plainly marked as such, and must not be
    misrepresented as being the original software.
 3. This notice may not be removed or altered from any source distribution.
+
+===== Notice 135 =====
+Copyright 2022 - 2025 Zed Industries, Inc.
+
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+
+
+
+
+Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+
+   1. Definitions.
+
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+
+   END OF TERMS AND CONDITIONS
 
 ===== Notice 136 =====
 Copyright 2024 - 2026 Longbridge <https://longbridge.com>

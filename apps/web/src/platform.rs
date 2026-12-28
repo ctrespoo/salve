@@ -353,9 +353,14 @@ impl Platform for Web {
 
     fn start_recording(
         &self,
+        microphone: Option<&MediaDeviceId>,
         processing: salve_api::MicrophoneProcessing,
     ) -> LocalFuture<Result<Box<dyn Recorder>, Failure>> {
-        let starting = js::start_recording(processing.echo_cancellation, processing.noise_suppression);
+        let starting = js::start_recording(
+            processing.echo_cancellation,
+            processing.noise_suppression,
+            microphone.map_or("", MediaDeviceId::as_str),
+        );
         Box::pin(async move {
             let session =
                 JsFuture::from(starting.map_err(microphone_failure)?).await.map_err(microphone_failure)?;

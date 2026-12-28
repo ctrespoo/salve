@@ -354,7 +354,7 @@ impl Salve {
         if pane == Pane::Members {
             panel = panel.child(div().px_3().py_2().child(self.field(Field::MemberQuery, "search", "")));
             let Some(all) = self.members.clone() else { return panel.child(self.members_wait()) };
-            let q = self.value(Field::MemberQuery, cx).to_lowercase();
+            let q = picker::fold(&self.value(Field::MemberQuery, cx));
             let mut rows = Vec::new();
             for (i, name) in [t.admin, t.mod_role, t.online, t.absent, t.pending_members, t.requests_title]
                 .into_iter()
@@ -373,9 +373,7 @@ impl Salve {
                         },
                         MemberState::Requesting | MemberState::Banned => continue,
                     };
-                    if i == group
-                        && (m.person.name.to_lowercase().contains(&q) || m.person.id.as_str().contains(&q))
-                    {
+                    if i == group && people::person_matches(&m.person, &q) {
                         rows.push((Some(j), String::new()))
                     }
                 }

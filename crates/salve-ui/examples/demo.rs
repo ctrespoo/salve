@@ -8,7 +8,7 @@ use futures_channel::mpsc::{UnboundedSender, unbounded};
 use salve_api::*;
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::Cursor,
     rc::Rc,
     sync::Arc,
@@ -278,6 +278,7 @@ impl Platform for Desktop {
     }
     fn start_recording(
         &self,
+        _microphone: Option<&MediaDeviceId>,
         _processing: salve_api::MicrophoneProcessing,
     ) -> LocalFuture<Result<Box<dyn Recorder>, Failure>> {
         ready(Box::new(Mic(Instant::now(), Cell::default(), Cell::default())))

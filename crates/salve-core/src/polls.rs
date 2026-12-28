@@ -4,7 +4,7 @@
 use crate::{
     actor::Ctx,
     error::{self, Result},
-    manage::parse_event,
+    manage::{parse_event, parse_room},
     queue,
     session::Session,
 };
@@ -104,8 +104,13 @@ impl Session {
 
     async fn active_poll(&self, room: &RoomId, event: &EventId) -> Result<(OwnedEventId, Poll, bool)> {
         let event = parse_event(event)?;
-        let timeline = self.open(room).await?;
-        let item = timeline.item_by_event_id(&event).await.ok_or_else(|| error::not_found(&event))?;
+        let mut item = self.open(room).await?.item_by_event_id(&event).await;
+        if item.is_none()
+            && let Some(thread) = self.thread_timeline(&parse_room(room)?)
+        {
+            item = thread.item_by_event_id(&event).await;
+        }
+        let item = item.ok_or_else(|| error::not_found(&event))?;
         let poll = item
             .content()
             .as_poll()

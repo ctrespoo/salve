@@ -14,7 +14,7 @@ use matrix_sdk::{
     ruma::{
         EventId as SdkEventId, Int, MatrixToUri, MatrixUri, MilliSecondsSinceUnixEpoch, OwnedEventId,
         OwnedRoomId, OwnedServerName, OwnedUserId, RoomAliasId, RoomId as SdkRoomId, RoomOrAliasId,
-        UserId as SdkUserId,
+        RoomVersionId, UserId as SdkUserId,
         api::client::room::{
             Visibility,
             create_room::{self, v3::CreationContent, v3::RoomPreset},
@@ -26,6 +26,7 @@ use matrix_sdk::{
                 encryption::RoomEncryptionEventContent,
                 history_visibility::{HistoryVisibility, RoomHistoryVisibilityEventContent},
                 join_rules::{AllowRule, JoinRule, RoomJoinRulesEventContent},
+                member::MembershipState,
                 power_levels::UserPowerLevel,
             },
             space::{child::SpaceChildEventContent, parent::SpaceParentEventContent},
@@ -46,6 +47,8 @@ use tokio::sync::broadcast::error::RecvError;
 
 const ADMIN: i64 = 100;
 const MODERATOR: i64 = 50;
+/// Out of reach of admins where creators are privileged.
+const CREATORS_ONLY: i64 = 150;
 
 pub(crate) fn parse_room(id: &RoomId) -> Result<OwnedRoomId> {
     SdkRoomId::parse(id.as_str()).map_err(error::not_found)
@@ -67,11 +70,23 @@ where
 }
 
 /// Allow all members to join calls. Keep the remaining default permissions.
-pub(crate) fn power_levels<T>(users: &[(OwnedUserId, i64)], announcements: bool) -> Result<Raw<T>> {
+pub(crate) fn power_levels<T>(
+    users: &[(OwnedUserId, i64)],
+    announcements: bool,
+    privileged_creator: bool,
+) -> Result<Raw<T>> {
     let users: serde_json::Map<String, serde_json::Value> =
         users.iter().map(|(user, level)| (user.to_string(), json!(level))).collect();
     let mut content = json!({
+        // The server replaces its whole default map with this one. Repeat the defaults that are stricter
+        // than `state_default`.
         "events": {
+            "m.room.power_levels": ADMIN,
+            "m.room.history_visibility": ADMIN,
+            // An upgrade makes its author the creator of the replacement room.
+            "m.room.tombstone": if privileged_creator { CREATORS_ONLY } else { ADMIN },
+            "m.room.server_acl": ADMIN,
+            "m.room.encryption": ADMIN,
             "org.matrix.msc3401.call.member": 0,
             "org.matrix.msc4143.rtc.member": 0,
             "m.reaction": 0,
@@ -95,6 +110,18 @@ impl Session {
 
     fn server_name(&self) -> Result<OwnedServerName> {
         Ok(self.own_user()?.server_name().to_owned())
+    }
+
+    /// Ask for the server's default room version and return whether it privileges creators. Power levels
+    /// built for one version can be rejected or too weak in another, and the cached default can be stale.
+    pub(crate) async fn pin_room_version(&self, request: &mut create_room::v3::Request) -> Result<bool> {
+        let versions = self.client.homeserver_capabilities().room_versions().await.map_err(error::sdk)?;
+        let version = versions.default;
+        let privileged_creator =
+            version.rules().is_some_and(|rules| rules.authorization.explicitly_privilege_room_creators);
+        // A server that omits the capability reads as version 1. Leave the choice to it.
+        request.room_version = (version != RoomVersionId::V1).then_some(version);
+        Ok(privileged_creator)
     }
 
     async fn create(&self, request: create_room::v3::Request) -> Result<OwnedRoomId> {
@@ -214,7 +241,9 @@ impl Session {
         request.preset = Some(RoomPreset::PrivateChat);
         request.initial_state =
             vec![self.parent_state(community.room_id())?, state(restricted_to(community.room_id()))];
-        request.power_level_content_override = Some(power_levels(&self.staff(&community).await?, false)?);
+        let privileged_creator = self.pin_room_version(&mut request).await?;
+        request.power_level_content_override =
+            Some(self.staff_power_levels(&community, false, privileged_creator).await?);
         let id = self.create(request).await?;
         if let Err(failure) = self.add_child(&community, &id, false, now_order()).await {
             if let Some(category) = self.client.get_room(&id)
@@ -228,25 +257,24 @@ impl Session {
     }
 
     /// Copy community roles into new rooms. Each room retains its own roles afterwards.
-    async fn staff(&self, community: &SdkRoom) -> Result<Vec<(OwnedUserId, i64)>> {
+    async fn staff_power_levels<T>(
+        &self,
+        community: &SdkRoom,
+        announcements: bool,
+        privileged_creator: bool,
+    ) -> Result<Raw<T>> {
         self.await_sync(community.room_id()).await;
         let creators = community
             .creators()
             .ok_or_else(|| Failure::new(FailureKind::Unexpected, "The community has not synced yet"))?;
         let levels = rooms::power_levels(community).await;
-        let mut users: Vec<(OwnedUserId, i64)> =
-            levels.users.iter().map(|(user, level)| (user.clone(), i64::from(*level))).collect();
-        if let Ok(me) = self.own_user()
-            && !users.iter().any(|(user, _)| user == me)
-        {
-            users.push((me.to_owned(), ADMIN));
-        }
-        // Room creators already have full power in room versions 12 and later and must be omitted from this
-        // list.
-        users.retain(|(user, _)| {
-            !creators.contains(user) || levels.for_user(user) != UserPowerLevel::Infinite
-        });
-        Ok(users)
+        let users =
+            levels.users.iter().map(|(user, level)| (user.clone(), i64::from(*level))).collect::<Vec<_>>();
+        // Creators with full power are missing from the community's explicit list.
+        let full_power =
+            creators.into_iter().filter(|user| levels.for_user(user) == UserPowerLevel::Infinite);
+        let users = new_room_users(users, full_power, self.own_user()?, privileged_creator);
+        power_levels(&users, announcements, privileged_creator)
     }
 
     pub(crate) async fn create_channel(
@@ -301,11 +329,12 @@ impl Session {
         if matches!(access, Access::InviteOnly | Access::Request) {
             request.initial_state.push(state(RoomEncryptionEventContent::with_recommended_defaults()));
         }
+        let privileged_creator = self.pin_room_version(&mut request).await?;
+        let announcements = kind == ChannelKind::Announcements;
         request.power_level_content_override =
-            Some(power_levels(&self.staff(&community).await?, kind == ChannelKind::Announcements)?);
+            Some(self.staff_power_levels(&community, announcements, privileged_creator).await?);
         let room = self.client.create_room(request).await.map_err(error::sdk)?;
         let id = room.room_id().to_owned();
-        let announcements = kind == ChannelKind::Announcements;
         if let Err(failure) = self.add_child(&parent, &id, announcements, order).await {
             // A channel unattached to its community would appear as an unexpected standalone chat.
             if let Err(error) = room.leave().await {
@@ -723,11 +752,19 @@ impl Session {
     ) -> Result<Outcome> {
         let user = parse_user(user)?;
         let targets = self.with_descendants(self.room(id)?).await;
+        let mut failed = None;
         for (index, room) in targets.iter().enumerate() {
-            if index > 0 {
-                let member = room.get_member_no_sync(&user).await.ok().flatten();
-                if member.is_none() {
-                    continue;
+            // A ban also covers rooms the person never joined. A kick or unban needs a membership to
+            // change, and lazy sync may not have loaded it yet.
+            if index > 0 && !matches!(action, Moderation::Ban) {
+                match room.get_member(&user).await {
+                    Ok(member) if member.as_ref().is_some_and(|m| action.changes(m.membership())) => {}
+                    Ok(_) => continue,
+                    Err(error) => {
+                        log::warn!(error:? = error; "Could not check membership in one room");
+                        failed.get_or_insert(error::sdk(error));
+                        continue;
+                    }
                 }
             }
             let result = match action {
@@ -738,10 +775,17 @@ impl Session {
             match result {
                 Ok(()) => {}
                 Err(error) if index == 0 => return Err(error::sdk(error)),
-                Err(error) => log::warn!(error:? = error; "Moderation failed in one room"),
+                Err(error) => {
+                    log::warn!(error:? = error; "Moderation failed in one room");
+                    let failure = error::sdk(error);
+                    // The action only covers the channels this account can manage.
+                    if failure.kind != FailureKind::PermissionDenied {
+                        failed.get_or_insert(failure);
+                    }
+                }
             }
         }
-        Ok(Outcome::Done)
+        failed.map_or(Ok(Outcome::Done), Err)
     }
 
     pub(crate) async fn kick(&self, room: &RoomId, user: &UserId, reason: Option<&str>) -> Result<Outcome> {
@@ -863,6 +907,35 @@ enum Moderation {
     Unban,
 }
 
+impl Moderation {
+    fn changes(self, membership: &MembershipState) -> bool {
+        match self {
+            Self::Kick => {
+                matches!(membership, MembershipState::Join | MembershipState::Invite | MembershipState::Knock)
+            }
+            Self::Ban => true,
+            Self::Unban => *membership == MembershipState::Ban,
+        }
+    }
+}
+
+/// Explicit power levels for a community room that `me` is about to create.
+fn new_room_users(
+    mut users: Vec<(OwnedUserId, i64)>,
+    full_power: impl IntoIterator<Item = OwnedUserId>,
+    me: &SdkUserId,
+    privileged_creator: bool,
+) -> Vec<(OwnedUserId, i64)> {
+    users.extend(full_power.into_iter().map(|user| (user, ADMIN)));
+    users.retain(|(user, _)| user != me);
+    // Room versions 12 and later give the creator full power and reject it in this list. Earlier
+    // versions need it here to send the initial state.
+    if !privileged_creator {
+        users.push((me.to_owned(), ADMIN));
+    }
+    users
+}
+
 fn restricted_to(space: &SdkRoomId) -> RoomJoinRulesEventContent {
     RoomJoinRulesEventContent::restricted(vec![AllowRule::room_membership(space.to_owned())])
 }
@@ -889,5 +962,31 @@ async fn publish_members(session: &Session, room: &SdkRoom) {
             },
             _ = presence.recv().fuse() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overriding_event_levels_keeps_the_protected_defaults() {
+        for (privileged_creator, tombstone) in [(false, ADMIN), (true, CREATORS_ONLY)] {
+            let raw: Raw<serde_json::Value> = power_levels(&[], false, privileged_creator).unwrap();
+            let content: serde_json::Value = serde_json::from_str(raw.json().get()).unwrap();
+            for kind in ["power_levels", "history_visibility", "server_acl", "encryption"] {
+                assert_eq!(content["events"][format!("m.room.{kind}")], ADMIN, "{kind}");
+            }
+            assert_eq!(content["events"]["m.room.tombstone"], tombstone);
+        }
+    }
+
+    #[test]
+    fn a_new_room_lists_its_creator_only_before_version_12() {
+        let alice = SdkUserId::parse("@alice:example.org").unwrap();
+        let bob = SdkUserId::parse("@bob:example.org").unwrap();
+        let levels = vec![(bob.clone(), MODERATOR)];
+        assert_eq!(new_room_users(levels.clone(), [alice.clone()], &bob, true), [(alice.clone(), ADMIN)]);
+        assert_eq!(new_room_users(levels, [alice.clone()], &bob, false), [(alice, ADMIN), (bob, ADMIN)]);
     }
 }

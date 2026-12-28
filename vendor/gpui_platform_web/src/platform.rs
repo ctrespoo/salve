@@ -346,6 +346,10 @@ impl Platform for WebPlatform {
                     window_lifecycle.set(WebWindowLifecycle::Unavailable);
                     log::error!("Failed to initialize browser graphics: {error:#}");
                     show_graphics_unavailable_message(&browser_window, &error);
+                    // Salve: the loading screen covers that message, so tell the page to report it.
+                    if let Ok(event) = web_sys::Event::new("salve-graphics-failed") {
+                        browser_window.dispatch_event(&event).ok();
+                    }
                 }
             }
         });
@@ -650,6 +654,9 @@ impl Platform for WebPlatform {
                     if mime_type == "text/plain" {
                         match read_clipboard_item_text(&item, &mime_type).await {
                             Ok(text) if !text.is_empty() => {
+                                // Salve: the mirror textarea keeps only LF, so a CR in the
+                                // document would shift the offsets that IME edits are applied at.
+                                let text = text.replace("\r\n", "\n").replace('\r', "\n");
                                 entries.push(ClipboardEntry::String(ClipboardString::new(text)));
                             }
                             Ok(_) => {}

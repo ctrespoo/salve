@@ -6,10 +6,10 @@ use crate::{
     session::{self, Auth, Record, Server, StoreRef, build_client},
 };
 use matrix_sdk::{
-    Client,
+    Client, HttpError,
     authentication::oauth::{
         ClientRegistrationData, OAuthAuthorizationData, OAuthError,
-        error::OAuthAuthorizationCodeError,
+        error::{OAuthAuthorizationCodeError, OAuthDiscoveryError},
         registration::{ApplicationType, ClientMetadata, Localized, OAuthGrantType},
     },
     ruma::{
@@ -73,13 +73,21 @@ pub(crate) async fn discover(ctx: &Ctx, server: &str) -> Result<Provider> {
     let client = build_client(ctx, Server::Typed(server), None).await?;
     let password = match client.matrix_auth().get_login_types().await {
         Ok(types) => types.flows.iter().any(|flow| matches!(flow, LoginType::Password(_))),
+        Err(error) if transient(&error) => return Err(error::http(error)),
         // OAuth-only providers may lack `/login`.
         Err(error) => {
             log::debug!("No legacy login methods: {error}");
             false
         }
     };
-    let oauth = client.oauth().server_metadata().await.ok();
+    let oauth = match client.oauth().server_metadata().await {
+        Ok(metadata) => Some(metadata),
+        Err(OAuthDiscoveryError::Http(error)) if transient(&error) => return Err(error::http(error)),
+        Err(error) => {
+            log::debug!("No OAuth metadata: {error}");
+            None
+        }
+    };
     let registration = match &oauth {
         Some(metadata) if metadata.prompt_values_supported.contains(&Prompt::Create) => Registration::Browser,
         Some(_) => Registration::Unavailable,
@@ -98,6 +106,14 @@ pub(crate) async fn discover(ctx: &Ctx, server: &str) -> Result<Provider> {
         browser: oauth.is_some(),
         registration,
     })
+}
+
+/// Whether a discovery request may succeed on retry. Any other failure is the provider's answer.
+fn transient(error: &HttpError) -> bool {
+    match error.as_client_api_error() {
+        Some(response) => matches!(response.status_code.as_u16(), 429 | 500 | 502..),
+        None => matches!(error, HttpError::Reqwest(_)),
+    }
 }
 
 async fn probe_registration(client: &Client) -> Result<Registration> {

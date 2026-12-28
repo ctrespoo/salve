@@ -1527,8 +1527,8 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
       await eventually('message link opens its original chat', () => reads.has(followUp));
       assert.deepEqual(writes, [{users:[peer.id]}, {users:[]}]);
       assert.deepEqual(await me.api(dataPath), {users:[]});
-      console.log('Profile link, contact sync, private filtering, directory, link confirmation and room entry passed.');
       assert.deepEqual(issues, []);
+      console.log('Profile link, contact sync, private filtering, directory, link confirmation and room entry passed.');
       return;
     }
     if (scenario === 'selection') {

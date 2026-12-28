@@ -70,11 +70,17 @@ async fn local(room: &Room) -> Result<BookmarksEventContent> {
     Ok(bookmarks)
 }
 
+/// Saved references in this room, newest choice first.
+pub(crate) async fn saved(room: &Room) -> Result<Arc<[EventId]>> {
+    Ok(local(room).await?.events.iter().map(|event| EventId::new(event.as_str())).collect())
+}
+
+/// [`saved`] for the chat list, which stays usable when the bookmarks cannot be read.
 pub(crate) async fn snapshot(room: &Room) -> Arc<[EventId]> {
-    match local(room).await {
-        Ok(bookmarks) => bookmarks.events.iter().map(|event| EventId::new(event.as_str())).collect(),
-        Err(_) => Arc::default(),
-    }
+    saved(room).await.unwrap_or_else(|failure| {
+        log::warn!(error:? = failure; "Could not read saved messages");
+        Arc::default()
+    })
 }
 
 impl Session {

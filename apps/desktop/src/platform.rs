@@ -188,10 +188,12 @@ impl Platform for Desktop {
 
     fn start_recording(
         &self,
+        microphone: Option<&MediaDeviceId>,
         processing: salve_api::MicrophoneProcessing,
     ) -> LocalFuture<Result<Box<dyn Recorder>, Failure>> {
-        let recorder = MicRecorder::start(processing.noise_suppression)
-            .map(|recorder| Box::new(recorder) as Box<dyn Recorder>);
+        let recorder =
+            MicRecorder::start(microphone.map(MediaDeviceId::as_str), processing.noise_suppression)
+                .map(|recorder| Box::new(recorder) as Box<dyn Recorder>);
         Box::pin(std::future::ready(recorder))
     }
 

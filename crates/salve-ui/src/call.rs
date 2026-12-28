@@ -832,10 +832,9 @@ impl Salve {
             .child(self.microphone(c).id("summary-mic").size(px(32.)))
             .child(self.headset(c).id("summary-ear").size(px(32.)))
             .child(
-                self.tool("phone-off", self.t.leave, Self::leave_voice)
+                self.tinted_tool("phone-off", self.t.leave, p.bad, Self::leave_voice)
                     .id("summary-leave")
-                    .bg(rgb(p.risk))
-                    .text_color(rgb(p.bad)),
+                    .bg(rgb(p.risk)),
             )
     }
     /// The user's own badge is informational.
@@ -857,7 +856,7 @@ impl Salve {
                         s.send(Command::Watch(share.track.clone()));
                         s.preview = false;
                     }
-                } else if s.call.is_none() && s.room(&id).is_some_and(|r| r.permissions.join_call) {
+                } else if s.room(&id).is_some_and(|r| r.permissions.join_call) {
                     s.watch_user = Some((id.clone(), user.clone()));
                 }
                 s.join_voice(id.clone(), w, cx)

@@ -194,8 +194,10 @@ pub trait Platform {
 
     /// Play one received voice message or video at a time.
     fn player(&self) -> Rc<dyn Player>;
+    /// Record from `microphone`. `None`, or a device that is gone, means the system default.
     fn start_recording(
         &self,
+        microphone: Option<&MediaDeviceId>,
         processing: crate::MicrophoneProcessing,
     ) -> LocalFuture<Result<Box<dyn Recorder>, Failure>>;
     /// Invalidate an outstanding permission prompt. A late grant must not start a capture.

@@ -773,6 +773,9 @@ impl Salve {
                             self.error = Some(f.kind)
                         }
                         Pending::JoinCall(room) => {
+                            if self.watch_user.as_ref().is_some_and(|(wanted, _)| *wanted == room) {
+                                self.watch_user = None;
+                            }
                             if self.desk.leaving.is_some() {
                                 return;
                             }
@@ -792,7 +795,10 @@ impl Salve {
                                 && matches!(&self.desk.jump,Some(Jump::Requested(id)) if *id==event)
                             {
                                 self.desk.jump = None;
-                                self.error = Some(f.kind)
+                                // Sending or navigating cancels a pending jump.
+                                if f.kind != FailureKind::Cancelled {
+                                    self.error = Some(f.kind)
+                                }
                             }
                         }
                         Pending::Voice(room, rec, reply) => {
@@ -973,6 +979,10 @@ impl Salve {
                     && self.chat.as_ref() == Some(&room)
                     && n == self.desk.query_id
                 {
+                    // Pins arrive as the whole set, replacing what a reload left on screen.
+                    if self.desk.pane == Some(Pane::Pins) {
+                        self.desk.results.clear();
+                    }
                     let start = self.desk.results.len();
                     self.desk.results.extend(found.items.iter().cloned());
                     if let Some(t) = self.timeline.as_ref().filter(|t| t.room == room) {
@@ -1046,7 +1056,6 @@ impl Salve {
                     }
                     self.desk.notice = Some((ActionNotice::ContactQueued, self.platform.now_ms() + 2000));
                 }
-                Pending::Recovery if matches!(self.dialog, Some(Dialog::Recover)) => self.close(w, cx),
                 Pending::Pin(id) if self.chat.as_ref() == Some(&id) && self.desk.pane == Some(Pane::Pins) => {
                     self.load_pins(id)
                 }
@@ -1241,6 +1250,7 @@ impl Salve {
             ShareLost => t.share_lost,
             ConnectionLost => t.lost,
             OpenedElsewhere => t.moved_detail,
+            OpenInAnotherTab => t.other_tab,
             ServerUnavailable => t.server_down,
             Storage => t.storage,
             Unexpected => t.unexpected,

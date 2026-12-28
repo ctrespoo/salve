@@ -456,7 +456,7 @@ impl Salve {
                 self.toggle_pane(Pane::Search, w, cx)
             }
             "e" if k.modifiers.control && self.chat_visible() => self.show(Dialog::Emoji, w, cx),
-            "up" if self.edit_last(w, cx) => {}
+            "up" if k.modifiers == Default::default() && self.edit_last(w, cx) => {}
             "end" if k.modifiers.control && self.chat_visible() => self.latest(),
             "tab" if self.dialog.is_some() => {
                 if k.modifiers.shift {

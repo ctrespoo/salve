@@ -267,7 +267,7 @@ mod smoke {
                     })
                     .await?;
                 match reason {
-                    Some(failure) if &*failure.detail == salve_core::TAB_LOCKED => {
+                    Some(failure) if failure.kind == FailureKind::OpenInAnotherTab => {
                         Ok("second tab refused".into())
                     }
                     other => Err(format!("expected the lock, got {other:?}")),

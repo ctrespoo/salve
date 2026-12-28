@@ -122,13 +122,13 @@ pub(crate) fn verify(mut args: Args) -> Result<()> {
     let signature = fs::read_to_string(&signature_path).with_context(|| format!("read {signature_path}"))?;
     let release = feed::verify_feed(&bytes, &signature, &public, &app)?;
     let package = Path::new(&feed_path).with_file_name(&release.file);
-    if package.try_exists()? {
-        let digest = salve_package::sha256(fs::File::open(&package)?)?;
-        if package.metadata()?.len() != release.size || !digest.eq_ignore_ascii_case(&release.sha256) {
-            bail!("{} does not match the signed feed", package.display());
-        }
-        println!("verified: {}", package.display());
+    let file = fs::File::open(&package)
+        .with_context(|| format!("read {}, the package must be next to the feed", package.display()))?;
+    let size = file.metadata()?.len();
+    if size != release.size || !salve_package::sha256(file)?.eq_ignore_ascii_case(&release.sha256) {
+        bail!("{} does not match the signed feed", package.display());
     }
+    println!("verified: {}", package.display());
     println!("verified: {feed_path}");
     Ok(())
 }
@@ -159,6 +159,26 @@ mod tests {
         assert!(feed::verify_feed(altered.as_bytes(), &signature, &public, "SalveE2E").is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn verify_requires_the_signed_package() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        generate(dir.path(), None)?;
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let digest = salve_package::sha256(&b"hello"[..])?;
+        let feed = format!(r#"{{"version":"1.0.0","file":"a.tar.zst","size":5,"sha256":"{digest}"}}"#);
+        fs::write(path("update.win.json"), &feed)?;
+        let secret = load_secret(&path("update.key"), None)?;
+        fs::write(path("update.win.json.minisig"), signature_for(&secret, feed.as_bytes(), "SalveE2E")?)?;
+        let run = || -> Result<()> {
+            let (feed, public) = (path("update.win.json"), path("update.pub"));
+            let args = ["--feed", &feed, "--pubkey", &public, "--app", "SalveE2E"].map(str::to_owned);
+            verify(Args::parse(args.into_iter())?)
+        };
+        assert!(run().is_err(), "a missing package looked verified");
+        fs::write(path("a.tar.zst"), "hello")?;
+        run()
     }
 
     #[test]

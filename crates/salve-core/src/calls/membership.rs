@@ -12,7 +12,7 @@ use matrix_sdk::{
         api::client::delayed_events::{
             DelayParameters, delayed_state_event, update_delayed_event::UpdateAction,
         },
-        events::{StateEventType, call::member::CallMemberEventContent},
+        events::{StateEventType, call::member::CallMemberEventContent, room::member::MembershipState},
     },
 };
 use serde::Deserialize;
@@ -65,8 +65,30 @@ pub(super) fn publishing_focus<'a>(member: &'a Member, members: &'a [Member]) ->
 }
 
 /// Required focus when the call follows the earliest device.
-pub(super) fn forced_focus(members: &[Member]) -> Option<&str> {
+fn forced_focus(members: &[Member]) -> Option<&str> {
     members.first().filter(|oldest| oldest.follows_oldest)?.focus.as_deref()
+}
+
+/// Choose the publishing service, awaiting the account's `own` one only when needed. A participant's loopback
+/// URL needs a local service of our own. Otherwise an untrusted room member could redirect a token to an
+/// arbitrary local service.
+pub(super) async fn join_focus(
+    members: &[Member],
+    own: impl Future<Output = Result<String>>,
+) -> Result<String> {
+    match forced_focus(members) {
+        Some(service) if !transport::is_local(service) => Ok(service.to_owned()),
+        forced => match own.await {
+            Ok(own) => Ok(forced.filter(|_| transport::is_local(&own)).map_or(own, str::to_owned)),
+            // This account's provider has no service. Try one advertised by a participant.
+            Err(failure) => members
+                .first()
+                .and_then(|oldest| publishing_focus(oldest, members))
+                .filter(|service| !transport::is_local(service))
+                .map(str::to_owned)
+                .ok_or(failure),
+        },
+    }
 }
 
 #[derive(Deserialize)]
@@ -115,7 +137,7 @@ fn parse(event: StateEvent, now: i64) -> Option<Member> {
     Some(Member { user: sender, device, joined_ts, expires_at, focus, follows_oldest })
 }
 
-/// Valid room memberships from earliest to latest.
+/// Valid memberships of users still in the room, from earliest to latest.
 pub(super) async fn read(room: &Room) -> Result<Vec<Member>> {
     let events = room.get_state_events(StateEventType::CallMember).await.map_err(error::storage)?;
     let now = now_ms();
@@ -131,7 +153,21 @@ pub(super) async fn read(room: &Room) -> Result<Vec<Member>> {
     // Count devices appearing under two state keys only once.
     let mut seen = HashSet::new();
     members.retain(|member| seen.insert((member.user.clone(), member.device.clone())));
-    Ok(members)
+    // Remove anyone who left the room even if their call membership has yet to expire.
+    let mut joined = Vec::with_capacity(members.len());
+    for member in members {
+        let known = room.get_member_no_sync(&member.user).await.ok().flatten();
+        if known.is_none_or(|known| *known.membership() == MembershipState::Join) {
+            joined.push(member);
+        }
+    }
+    Ok(joined)
+}
+
+/// `expires` counts from `created_ts`, which follows the server's clock. Ours may be `lag_ms` behind it.
+fn expires_after(now: i64, lag_ms: i64, joined_ts: Option<i64>, lifetime: i64) -> i64 {
+    let server_now = now.saturating_add(lag_ms);
+    server_now.saturating_sub(joined_ts.unwrap_or(server_now)).max(0) + lifetime
 }
 
 /// Write this device's membership to the server.
@@ -222,10 +258,10 @@ impl Own {
     }
 
     /// Send membership state. `leaves` indicates that a delayed leave protects against a lost connection.
-    async fn publish(&self, joined_ts: Option<i64>, leaves: bool) -> Result<Published> {
+    async fn publish(&self, joined_ts: Option<i64>, lag_ms: i64, leaves: bool) -> Result<Published> {
         let now = now_ms();
         let lifetime = if leaves { EXPIRES_MS } else { SHORT_EXPIRES_MS };
-        let expires = now.saturating_sub(joined_ts.unwrap_or(now)).max(0) + lifetime;
+        let expires = expires_after(now, lag_ms, joined_ts, lifetime);
         let content = self.content(joined_ts, expires);
         let sent = self
             .room
@@ -293,14 +329,26 @@ pub(super) struct Announcement {
     pub(super) sent: bool,
     /// Stop publishing after leaving.
     pub(super) left: bool,
+    /// Local send time of a fresh join that the server has yet to date.
+    joined_at: Option<i64>,
+    /// How far the server clock is ahead of ours.
+    pub(super) lag_ms: i64,
 }
 
 pub(super) type Announced = Rc<RefCell<Announcement>>;
 
 impl Announcement {
     pub(super) fn new(own: Own) -> Announced {
-        let new = Self { own, published: None, lease: None, sent: false, left: false };
+        let new =
+            Self { own, published: None, lease: None, sent: false, left: false, joined_at: None, lag_ms: 0 };
         Rc::new(RefCell::new(new))
+    }
+
+    /// Measure the clock difference from the server's date for our latest fresh join.
+    pub(super) fn observe(&mut self, joined_ts: i64) {
+        if let Some(sent_at) = self.joined_at.take() {
+            self.lag_ms = self.lag_ms.max(joined_ts.saturating_sub(sent_at));
+        }
     }
 
     /// Membership is confirmed and unexpired, and the delayed leave cannot yet have fired.
@@ -329,16 +377,20 @@ pub(super) async fn write(announced: &Announced, joined_ts: Option<i64>) -> Resu
     if announced.borrow().lease.is_none() {
         arm(announced).await;
     }
-    let (own, leaves) = {
+    let (own, leaves, lag_ms) = {
         let mut current = announced.borrow_mut();
         if current.left {
             return Ok(());
         }
         current.sent = true;
-        (current.own.clone(), current.lease.is_some())
+        (current.own.clone(), current.lease.is_some(), current.lag_ms)
     };
-    let published = own.publish(joined_ts, leaves).await?;
+    let sent_at = now_ms();
+    let published = own.publish(joined_ts, lag_ms, leaves).await?;
     let mut current = announced.borrow_mut();
+    if joined_ts.is_none() {
+        current.joined_at = Some(sent_at);
+    }
     // A delayed leave that fired in transit may have cleared the membership. Send it again.
     if !leaves || current.lease.is_some() {
         current.published = Some(published);
@@ -363,6 +415,8 @@ pub(super) async fn withdraw(announced: &Announced) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::FutureExt;
+    use std::future::ready;
 
     fn event(sender: &str, state_key: &str, content: Value) -> StateEvent {
         let value = json!({
@@ -406,5 +460,29 @@ mod tests {
         let members = [oldest, newer];
         assert_eq!(forced_focus(&members), Some("https://old.example"));
         assert_eq!(publishing_focus(&members[1], &members), Some("https://sfu.example"));
+    }
+
+    #[test]
+    fn a_participant_cannot_point_a_remote_account_at_this_machine() {
+        let mut oldest =
+            parse(event("@a:x", "_@a:x_DEV_m.call", content("oldest_membership")), 2_000).expect("valid");
+        oldest.focus = Some("http://127.0.0.1:9999".into());
+        let members = [oldest];
+        let choose = |own| join_focus(&members, ready(own)).now_or_never().expect("ready");
+        let remote = choose(Ok("https://own.example".into())).expect("focus");
+        assert_eq!(remote, "https://own.example");
+        let local = choose(Ok("http://localhost:18070".into())).expect("focus");
+        assert_eq!(local, "http://127.0.0.1:9999");
+        let none = salve_api::Failure::new(salve_api::FailureKind::CallsUnavailable, "No service");
+        assert!(choose(Err(none)).is_err());
+    }
+
+    #[test]
+    fn renewal_outlasts_a_slow_local_clock() {
+        // Our clock is three minutes behind the server, and the renewal comes three minutes after joining.
+        let (joined_ts, lag) = (1_000_000, 180_000);
+        let now = joined_ts - lag + 180_000;
+        let expires = expires_after(now, lag, Some(joined_ts), SHORT_EXPIRES_MS);
+        assert_eq!(joined_ts + expires, now + lag + SHORT_EXPIRES_MS);
     }
 }

@@ -57,7 +57,7 @@ pub(crate) async fn load_profile(session: &Session, user: &UserId) -> Result<Out
         style,
         presence,
         status,
-        ignored: session.client.is_user_ignored(&user).await,
+        ignored: session.is_ignored(&user),
         verified: identity.ok().flatten().is_some_and(|identity| identity.is_verified()),
         shared_rooms: shared.into(),
     }))
@@ -150,11 +150,12 @@ pub(crate) async fn find(session: &Session, query: &str) -> Result<Outcome> {
 }
 
 /// Shared settings for direct and group chats. Enable encryption and allow anyone in the room to call.
-fn private_room(invite: Vec<OwnedUserId>) -> Result<create_room::v3::Request> {
+async fn private_room(session: &Session, invite: Vec<OwnedUserId>) -> Result<create_room::v3::Request> {
     let mut request = create_room::v3::Request::new();
     request.invite = invite;
     request.initial_state = vec![manage::state(RoomEncryptionEventContent::with_recommended_defaults())];
-    request.power_level_content_override = Some(manage::power_levels(&[], false)?);
+    let privileged_creator = session.pin_room_version(&mut request).await?;
+    request.power_level_content_override = Some(manage::power_levels(&[], false, privileged_creator)?);
     Ok(request)
 }
 
@@ -167,7 +168,7 @@ pub(crate) async fn start_direct(session: &Session, user: &UserId) -> Result<Out
     if let Some(room) = existing_direct(session, &user, created.get(&user)).await? {
         return Ok(Outcome::Room(RoomId::new(room.as_str())));
     }
-    let mut request = private_room(vec![user.clone()])?;
+    let mut request = private_room(session, vec![user.clone()]).await?;
     request.is_direct = true;
     // Give both participants equal power levels.
     request.preset = Some(RoomPreset::TrustedPrivateChat);
@@ -230,7 +231,7 @@ pub(crate) async fn create_group(
     invite: &[UserId],
 ) -> Result<Outcome> {
     let invite = invite.iter().map(parse_user).collect::<Result<Vec<_>>>()?;
-    let mut request = private_room(invite)?;
+    let mut request = private_room(session, invite).await?;
     request.name = Some(name.to_owned());
     request.preset = Some(RoomPreset::PrivateChat);
     if let Some(avatar) = avatar {

@@ -1,7 +1,9 @@
 use crate::canvas_fallback::{CanvasFontFallback, classify_canvas_fallback};
 use crate::canvas_text::{self, CanvasTextMetrics};
 use crate::glyph_cache::{CanvasGlyph, GlyphCache};
-use crate::run_replacements::{Replacement, apply_replacements, collect_candidates};
+use crate::run_replacements::{
+    Replacement, apply_replacements, collect_candidates, in_visual_order,
+};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
     Bounds, DevicePixels, Font, FontId, FontMetrics, FontRun, FontStyle, GlyphId, Hsla, LineLayout,
@@ -413,7 +415,9 @@ impl PlatformTextSystem for WebTextSystem {
                 Cow::Borrowed(runs)
             };
         let mut layout = self.native.layout_line(text, font_size, &native_runs);
-        self.apply_fallback(text, &native_runs, &mut layout);
+        in_visual_order(&mut layout, |layout| {
+            self.apply_fallback(text, &native_runs, layout);
+        });
         let sink = self.state.read().missing_glyph_sink.clone();
         if let Some(sink) = sink {
             let missing_indices = layout

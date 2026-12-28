@@ -92,6 +92,8 @@ function crashed(error) {
   panel.append(paragraph, button);
   document.body.append(panel);
 }
+// The renderer starts after `init` resolves, so its failure arrives as an event instead of an exception.
+addEventListener('salve-graphics-failed', () => fail(text.graphics, true));
 addEventListener('error', (event) => crashed(event.error));
 addEventListener('unhandledrejection', (event) => crashed(event.reason));
 
