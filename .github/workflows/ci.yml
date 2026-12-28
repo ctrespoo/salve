@@ -27,6 +27,7 @@ on:
       - 'docs/update.pub'
       - 'LICENSE'
       - 'scripts/setup.ps1'
+      - 'scripts/test-ci.ps1'
       - 'scripts/release.ps1'
       - 'scripts/test-update.mjs'
   pull_request:
@@ -67,7 +68,7 @@ jobs:
             run: cargo clippy --config .github/ci.toml --locked --workspace --all-targets -- -D warnings
           - check: tests
             webrtc: true
-            run: cargo --config .github/ci.toml test --locked --workspace
+            run: ./scripts/test-ci.ps1
           - check: demo
             run: cargo --config .github/ci.toml test --locked --workspace --example demo --features salve-ui/driver
           - check: installer

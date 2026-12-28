@@ -89,7 +89,7 @@ Pushes to the default branch and pull requests run checks based on the files tha
 | New or translated locale | [Translations](../.github/workflows/translations.yml) |
 | Reference catalog or catalog generator | Translations, Windows and Web |
 
-Windows CI uses [a test-only profile override](../.github/ci.toml) to skip dependency optimizations and debug symbols. To reproduce it, run `cargo --config .github/ci.toml test --locked --workspace`. Normal local builds and release profiles keep their existing settings. The Windows checks run in parallel jobs, and each job caches its compiled dependencies separately. Only the default branch saves caches. Pull requests can restore them.
+Windows CI uses [a test-only profile override](../.github/ci.toml) to skip dependency optimizations and debug symbols. To reproduce its tests, run `./scripts/test-ci.ps1`. It skips linking the integration suites where every test needs the lab. Clippy still compiles them. Normal local builds and release profiles keep their existing settings. The Windows checks run in parallel jobs, and each job caches its compiled dependencies separately. Only the default branch saves caches. Pull requests can restore them.
 
 The Web job also keeps a tested copy of the public browser client. When the build inputs match, it assembles the current site and runs the browser tests again without recompiling Rust. Keep the input list in the Web workflow up to date with any new files the compiler or bundler reads. See [publishing](releases.md#publish-and-validate) before running the Web workflow manually.
 
