@@ -37,15 +37,15 @@ function setting(key) {
 }
 
 // Match the page and UI on a first visit, before loading the WebAssembly bundle.
-const language = setting('language') || navigator.language || 'pt-BR';
+const language = setting('language') || navigator.language || 'en';
 const pt = /^pt(?:-|$)/i.test(language);
 const text = pt ? TEXT['pt-BR'] : TEXT.en;
 const theme = setting('theme') ?? 'dark';
 const light = theme === 'light' || (theme === 'system' && matchMedia('(prefers-color-scheme: light)').matches);
 document.documentElement.lang = pt ? 'pt-BR' : 'en';
-if (!pt) {
-  document.querySelector('link[rel=manifest]').href = './manifest.en.webmanifest';
-  document.querySelector('meta[name=description]').content = 'Chats, communities and screen sharing with friends.';
+if (pt) {
+  document.querySelector('link[rel=manifest]').href = './manifest.webmanifest';
+  document.querySelector('meta[name=description]').content = 'Conversas, comunidades e tela compartilhada com os amigos.';
 }
 document.documentElement.dataset.theme = light ? 'light' : 'dark';
 document.querySelector('meta[name=theme-color]').content = light ? '#FFFFFF' : '#22232C';
@@ -56,6 +56,7 @@ const progress = document.getElementById('boot-progress');
 const percent = document.getElementById('boot-percent');
 const retry = document.getElementById('boot-retry');
 message.textContent = text.loading;
+progress.hidden = false;
 document.getElementById('boot-download').textContent = text.download;
 retry.textContent = text.retry;
 retry.addEventListener('click', () => location.reload());

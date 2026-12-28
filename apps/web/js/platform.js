@@ -3,16 +3,22 @@
 const SETTING = 'salve.setting.';
 
 export function read_setting(key) {
-  return localStorage.getItem(SETTING + key) ?? (key === 'language' ? navigator.language : undefined);
+  if (key !== 'language') return localStorage.getItem(SETTING + key) ?? undefined;
+  // Match the loading screen even when this tab cannot persist preferences.
+  try {
+    const saved = localStorage.getItem(SETTING + key);
+    if (saved) return saved;
+  } catch { /* The browser locale is still available. */ }
+  return navigator.language || 'en';
 }
 
 export function write_setting(key, value) {
-  localStorage.setItem(SETTING + key, value);
   if (key === 'language') {
     document.documentElement.lang = value;
     const manifest = document.querySelector('link[rel=manifest]');
     if (manifest) manifest.href = /^pt(?:-|$)/i.test(value) ? './manifest.webmanifest' : './manifest.en.webmanifest';
   }
+  localStorage.setItem(SETTING + key, value);
 }
 
 export function install_state() {

@@ -24,6 +24,8 @@ async function checkDensity(browser, width, height, density) {
       }, [w,h,density], {timeout:10000});
     };
     await check(width,height);
+    assert.equal(await page.locator('html').getAttribute('lang'), 'pt-BR');
+    assert.equal(await page.locator('link[rel=manifest]').getAttribute('href'), './manifest.webmanifest');
     if (process.env.SALVE_SCREENSHOTS) {
       await page.screenshot({path:'target/web-density-'+density+'.png',scale:'css'});
     }
@@ -55,6 +57,15 @@ try {
   assert.equal(await staticPage.locator('meta[property="og:title"]').getAttribute('content'), await staticPage.title());
   await staticPage.goto(base+'info.html');
   assert.equal(await staticPage.locator('h1').textContent(), 'Privacy');
+  await staticPage.goto(base+'web/');
+  assert.equal(await staticPage.locator('html').getAttribute('lang'), 'en');
+  assert.equal(await staticPage.locator('link[rel=manifest]').getAttribute('href'), './manifest.en.webmanifest');
+  const preview = await staticPage.locator('meta[name=description]').getAttribute('content');
+  assert.match(await staticPage.locator('#boot-message').innerText(), /Enable JavaScript/);
+  assert(!await staticPage.locator('#boot-progress').isVisible());
+  assert.equal(await staticPage.locator('#boot-download').innerText(), 'Download for Windows');
+  await staticPage.goto(base+'web/oauth.html');
+  assert.match(await staticPage.locator('#boot-message').innerText(), /sign in again/);
   await staticPage.close();
   const page = await browser.newPage({ locale:'pt-BR', reducedMotion:'reduce' });
   const errors = [];
@@ -176,6 +187,7 @@ try {
   const english = await (await page.request.get(base+'web/manifest.en.webmanifest')).json();
   assert.equal(manifest.lang, 'pt-BR');
   assert.equal(english.lang, 'en');
+  assert.equal(preview, english.description);
   assert.deepEqual({...manifest, lang:english.lang, description:english.description}, english);
   assert.equal(new URL(manifest.start_url, page.url()).href, base+'web/');
   for (const file of ['oauth.html','oauth.js','salve-e2ee-worker.mjs','install.js','offline-worker.js']) {
@@ -190,6 +202,7 @@ try {
     const home = page.locator('#return-to-salve');
     await home.waitFor({ state:'visible' });
     assert.equal(await home.textContent(),label);
+    assert.equal(await page.locator('html').getAttribute('lang'), locale);
     assert.equal(await home.evaluate(link => link.href),base+'web/');
     assert.equal(page.url(),base+'web/oauth.html');
     assert(!await page.locator('body').innerText().then(text => text.includes('dummy-marker')));

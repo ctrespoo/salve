@@ -10,7 +10,7 @@ const setting = (key) => {
     return null;
   }
 };
-const english = !/^pt(?:-|$)/i.test(setting('language') || navigator.language || 'pt-BR');
+const english = !/^pt(?:-|$)/i.test(setting('language') || navigator.language || 'en');
 document.documentElement.lang = english ? 'en' : 'pt-BR';
 document.documentElement.dataset.theme = setting('theme') === 'light' ? 'light' : 'dark';
 

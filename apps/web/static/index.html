@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pt-BR" data-theme="dark">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: blob: data: http://localhost:* ws://localhost:* http://127.0.0.1:* ws://127.0.0.1:* ws://salve-livekit.localhost:*; img-src 'self' data: blob:; media-src 'self' blob: data: mediastream:; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
@@ -7,7 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#22232C">
-  <meta name="description" content="Conversas, comunidades e tela compartilhada com os amigos.">
+  <meta name="description" content="Chats, communities and screen sharing with friends.">
   <!-- The Web build replaces this path with a content-addressed bundle. -->
   <meta name="salve-bundle" content="./pkg/salve_web.js">
   <meta name="referrer" content="no-referrer">
@@ -15,19 +15,18 @@
   <link rel="icon" href="./favicon.ico" sizes="48x48">
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="./icons/icon-180.png">
-  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="manifest" href="./manifest.en.webmanifest">
   <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <div id="boot" role="status" aria-live="polite">
     <img src="./favicon.svg" alt="Salve" width="88" height="88">
-    <p id="boot-message">Carregando o Salve…</p>
-    <div id="boot-progress" role="progressbar" aria-labelledby="boot-message"></div>
+    <p id="boot-message"><noscript>Enable JavaScript to open Salve in your browser.</noscript></p>
+    <div id="boot-progress" hidden role="progressbar" aria-labelledby="boot-message"></div>
     <span id="boot-percent" aria-hidden="true" hidden></span>
-    <button id="boot-retry" type="button" hidden>Tentar de novo</button>
-    <a id="boot-download" href="https://github.com/ctrespoo/salve/releases/latest/download/Salve-win-Setup.exe">Baixar para Windows</a>
+    <button id="boot-retry" type="button" hidden></button>
+    <a id="boot-download" href="https://github.com/ctrespoo/salve/releases/latest/download/Salve-win-Setup.exe">Download for Windows</a>
   </div>
-  <noscript><p class="noscript">Salve requires JavaScript.<br>O Salve precisa de JavaScript. Ative-o ou <a href="https://github.com/ctrespoo/salve/releases/latest/download/Salve-win-Setup.exe">baixe o aplicativo para Windows</a>.</p></noscript>
   <script type="module" src="./boot.js"></script>
 </body>
 </html>

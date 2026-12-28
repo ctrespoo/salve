@@ -110,22 +110,12 @@ body {
   cursor: pointer;
 }
 
-#boot a,
-.noscript a {
+#boot a {
   color: var(--accent);
 }
 
 #boot [hidden] {
   display: none;
-}
-
-.noscript {
-  position: fixed;
-  inset: auto 0 20%;
-  z-index: 11;
-  margin: 0;
-  padding: 0 24px;
-  text-align: center;
 }
 
 /* Received video opens above the client canvas. */
