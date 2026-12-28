@@ -1,6 +1,6 @@
 //! Processes, folders and other Windows services.
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use std::{
     ffi::OsString,
     os::windows::process::CommandExt as _,
@@ -95,13 +95,14 @@ pub(crate) struct Exclusive {
 }
 
 impl Exclusive {
-    /// `None` if another setup process keeps working past the limit.
-    pub(crate) fn acquire(id: &str, limit: Duration) -> Result<Option<Self>> {
+    /// Fails if another setup process keeps working past the limit.
+    pub(crate) fn acquire(id: &str, limit: Duration) -> Result<Self> {
         // SAFETY: The name is NUL-terminated and lives for the duration of the call.
         let mutex = unsafe { CreateMutexW(None, false, &HSTRING::from(format!("Local\\{id}.setup"))) }
             .context("create the setup lock")?;
         let mutex = Handle(mutex);
-        Ok(mutex.wait(limit).then(|| Self { _mutex: mutex }))
+        ensure!(mutex.wait(limit), "another installation is still running");
+        Ok(Self { _mutex: mutex })
     }
 }
 
@@ -251,9 +252,10 @@ mod tests {
     fn only_one_setup_changes_an_installation() {
         let id = format!("SetupTest{}", std::process::id());
         let first = Exclusive::acquire(&id, Duration::ZERO).unwrap();
-        assert!(first.is_some());
-        let other = std::thread::spawn(move || Exclusive::acquire(&id, Duration::ZERO).unwrap().is_some());
-        assert!(!other.join().unwrap());
+        let other = std::thread::spawn(move || {
+            Exclusive::acquire(&id, Duration::ZERO).err().map(|error| error.to_string())
+        });
+        assert_eq!(other.join().unwrap().as_deref(), Some("another installation is still running"));
         drop(first);
     }
 

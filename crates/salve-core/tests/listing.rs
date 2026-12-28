@@ -10,11 +10,8 @@ mod support;
 use proxy::Proxy;
 use salve_api::*;
 use serde_json::json;
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use support::{Device, PASSWORD, Raw, data_dir, server, step};
+use std::{sync::Arc, time::Duration};
+use support::{Device, Raw, data_dir, now_ms, register_on, server, step};
 
 const SLOW: Duration = Duration::from_millis(1500);
 
@@ -22,20 +19,8 @@ fn account(tag: &'static str) -> (Proxy, Device, String) {
     let proxy = Proxy::start(server().to_string());
     let stamp = std::time::UNIX_EPOCH.elapsed().expect("clock").as_millis();
     let user = format!("{tag}{stamp}");
-    let mut device = Device::start(tag, &data_dir(tag));
-    device.ok(Command::Register {
-        server: proxy.address.as_str().into(),
-        user: user.as_str().into(),
-        password: Secret::new(PASSWORD),
-        token: None,
-    });
-    device.signed_in();
-    device.online();
+    let (device, _) = register_on(proxy.address.as_str().into(), tag, &user, &data_dir(tag));
     (proxy, device, user)
-}
-
-fn now_ms() -> i64 {
-    i64::try_from(std::time::UNIX_EPOCH.elapsed().expect("clock").as_millis()).expect("data")
 }
 
 fn channel_kinds(history: &[Arc<[Arc<Room>]>]) {
@@ -52,19 +37,17 @@ fn channel_kinds(history: &[Arc<[Arc<Room>]>]) {
 #[test]
 #[ignore = "requires infra/dev"]
 fn channels_being_created_are_never_loose_rooms() {
-    let (proxy, mut device, _) = account("comunidade");
+    let (proxy, mut device, _) = account("community");
     proxy.delay("/createRoom", SLOW);
     proxy.delay("/state/", SLOW);
 
     step("community with initial channels and a 1.5 second delay");
-    let started = Instant::now();
     let create = |name: &str| Command::CreateCommunity {
         name: name.into(),
         avatar: None,
         default_channels: Some(Default::default()),
     };
-    let outcome = device.ok(create("Devagar"));
-    println!("created in {:?}", started.elapsed());
+    let outcome = device.ok(create("Slowly"));
     let Outcome::Community { id, missing } = outcome else { panic!("{outcome:?}") };
     assert!(missing.is_empty(), "{missing:?}");
     device.wait("three channels", |state| (state.rooms.len() == 3).then_some(()));
@@ -73,17 +56,17 @@ fn channels_being_created_are_never_loose_rooms() {
         .iter()
         .map(|c| &*c.name)
         .collect();
-    assert_eq!(names, ["geral", "avisos", "Sala de voz"]);
+    assert_eq!(names, ["general", "announcements", "Voice room"]);
 
     step("channel in a category");
-    let category = device.room(Command::CreateCategory { community: id.clone(), name: "Grupo".into() });
+    let category = device.room(Command::CreateCategory { community: id.clone(), name: "Group".into() });
     device.wait("category", |state| {
         state.community(&id)?.categories.iter().any(|c| c.id.as_ref() == Some(&category)).then_some(())
     });
     let channel = device.room(Command::CreateChannel {
         community: id.clone(),
         category: Some(category),
-        name: "trilhas".into(),
+        name: "trails".into(),
         kind: ChannelKind::Text,
         access: Access::Community,
     });
@@ -92,10 +75,10 @@ fn channels_being_created_are_never_loose_rooms() {
     proxy.clear();
 
     step("missing includes any channel the provider failed to create");
-    proxy.fail(r#""name":"avisos""#, 500);
-    let outcome = device.ok(create("Incompleta"));
+    proxy.fail(r#""name":"announcements""#, 500);
+    let outcome = device.ok(create("Incomplete"));
     let Outcome::Community { id, missing } = outcome else { panic!("{outcome:?}") };
-    assert_eq!(missing.iter().map(|name| &**name).collect::<Vec<_>>(), ["avisos"]);
+    assert_eq!(missing.iter().map(|name| &**name).collect::<Vec<_>>(), ["announcements"]);
     device.wait("two channels", |state| {
         let channels = state.community(&id)?.categories.first()?.channels.len();
         (channels == 2 && state.rooms.len() == 6).then_some(())
@@ -125,6 +108,7 @@ fn direct_conversations_never_look_like_groups() {
     bia.ok(Command::Join(room.clone()));
     bia.wait("joined", |state| (state.room(&room)?.membership == Membership::Joined).then_some(()));
     std::thread::sleep(Duration::from_secs(3));
+    ana.wait("events", |_| Some(()));
     bia.wait("events", |_| Some(()));
     for device in [&ana, &bia] {
         for rooms in &device.state.room_history {
@@ -138,11 +122,10 @@ fn direct_conversations_never_look_like_groups() {
 #[test]
 #[ignore = "requires infra/dev"]
 fn missed_calls_count_until_the_room_is_read() {
-    let (_, mut ana, ana_user) = account("liga");
-    let (_, mut bia, _) = account("atende");
+    let (_, mut ana, ana_user) = account("call");
+    let (_, mut bia, _) = account("answer");
     let bia_id = bia.signed_in().user_id;
-    let room =
-        ana.room(Command::CreateGroup { name: "Ligações".into(), avatar: None, invite: vec![bia_id] });
+    let room = ana.room(Command::CreateGroup { name: "Calls".into(), avatar: None, invite: vec![bia_id] });
     bia.wait("invitation", |state| state.room(&room).map(|_| ()));
     bia.ok(Command::Join(room.clone()));
     bia.wait("joined", |state| (state.room(&room)?.membership == Membership::Joined).then_some(()));
@@ -172,7 +155,8 @@ fn missed_calls_count_until_the_room_is_read() {
     std::thread::sleep(Duration::from_secs(2));
     bia.wait("events", |_| Some(()));
     assert_eq!(bia.state.room(&room).expect("room").unread, 1, "counted once");
-    assert_eq!(ana.state.room(&room).map_or(0, |found| found.unread), 0, "the caller did not miss a call");
+    ana.wait("events", |_| Some(()));
+    assert_eq!(ana.state.room(&room).expect("room").unread, 0, "the caller did not miss a call");
 
     step("reading resets the count and the next message increments it");
     bia.ok(Command::OpenTimeline(room.clone()));

@@ -114,10 +114,6 @@ body {
   color: var(--accent);
 }
 
-#boot [hidden] {
-  display: none;
-}
-
 /* Received video opens above the client canvas. */
 #salve-video {
   box-sizing: border-box;

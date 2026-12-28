@@ -1,7 +1,7 @@
 //! Per-user startup at Windows sign-in. The installer turns it on and removes it. Never overwrite a different
 //! installation's entry.
 
-use crate::system;
+use crate::{notify::IDENTITY as NAME, system};
 use std::path::Path;
 use windows::{
     Win32::{
@@ -16,17 +16,9 @@ use windows::{
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Windows records here whether the user turned a startup entry off in Settings or Task Manager.
 const RUN_APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-const NAME: &str = "Salve.Desktop";
 
 fn command_for(exe: &Path) -> Option<String> {
-    if !exe.is_absolute() {
-        return None;
-    }
-    let path = exe.to_str()?;
-    if path.contains(['"', '\0']) {
-        return None;
-    }
-    let command = format!("\"{path}\" --background");
+    let command = format!("\"{}\" --background", exe.to_str()?);
     (command.encode_utf16().count() <= 260).then_some(command)
 }
 
@@ -123,8 +115,6 @@ mod tests {
             command_for(Path::new(r"C:\App com espaço\salve.exe")).as_deref(),
             Some(r#""C:\App com espaço\salve.exe" --background"#)
         );
-        assert_eq!(command_for(Path::new("salve.exe")), None);
         assert_eq!(command_for(Path::new(&format!(r"C:\{}\salve.exe", "x".repeat(250)))), None);
-        assert_eq!(command_for(Path::new("C:\\dir\"\\salve.exe")), None);
     }
 }

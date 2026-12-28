@@ -5,7 +5,7 @@ mod support;
 use salve_api::*;
 use serde_json::json;
 use std::{io::Cursor, sync::Arc};
-use support::{Device, Raw, register, request, say, see};
+use support::{Device, Raw, join_and_open, register, request, say, see};
 
 fn picture() -> StickerSource {
     let mut bytes = Cursor::new(Vec::new());
@@ -48,12 +48,7 @@ fn private_sticker_reply_encrypts_the_event_and_the_image() {
     let (mut owner, _) = register("sticker-1", &name);
     let (mut guest, other) = register("sticker-2", &format!("peers{tag}"));
     let room = owner.room(Command::StartDirect(other.user_id));
-    guest.wait("invite", |s| s.room(&room).map(|_| ()));
-    guest.ok(Command::Join(room.clone()));
-    for client in [&mut guest, &mut owner] {
-        client.wait("joined", |s| (s.room(&room)?.member_count == 2).then_some(()));
-        client.ok(Command::OpenTimeline(room.clone()));
-    }
+    join_and_open(&mut owner, &mut guest, &room);
     say(&mut guest, &room, "Morning!");
     let root = see(&mut owner, &room, "Morning!").event.unwrap();
     owner.ok(Command::SendSticker { room: room.clone(), source: picture(), reply_to: Some(root.clone()) });

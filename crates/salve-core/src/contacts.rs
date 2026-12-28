@@ -10,14 +10,12 @@ use crate::{
 use futures_util::StreamExt;
 use matrix_sdk::ruma::{
     OwnedUserId,
-    api::{client::config::get_global_account_data, error::ErrorKind},
     events::{GlobalAccountDataEvent, macros::EventContent},
 };
 use salve_api::{Event, Failure, FailureKind, Outcome, UserId};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, rc::Rc};
 
-const TYPE: &str = "io.github.ctrespoo.salve.contacts";
 const CAPACITY: usize = 200;
 
 #[derive(Clone, Default, Serialize, Deserialize, EventContent)]
@@ -82,13 +80,10 @@ impl Session {
         // Serialize changes here. Read the latest server copy even if our sync
         // is delayed. On invalid or newer schemas, leave the list untouched.
         let _turn = self.contact_updates.lock().await;
-        let request = get_global_account_data::v3::Request::new(me.to_owned(), TYPE.into());
-        let mut list: ContactsEventContent = match self.client.send(request).await {
-            Ok(response) => response.account_data.deserialize_as_unchecked().map_err(error::unexpected)?,
-            Err(error) if error.client_api_error_kind() == Some(&ErrorKind::NotFound) => {
-                ContactsEventContent::default()
-            }
-            Err(error) => return Err(error::http(error)),
+        let stored = self.client.account().fetch_account_data_static::<ContactsEventContent>().await;
+        let mut list = match stored.map_err(error::sdk)? {
+            Some(raw) => raw.deserialize().map_err(error::unexpected)?,
+            None => ContactsEventContent::default(),
         };
         if list.update(user, saved)? {
             self.client.account().set_account_data(list).await.map_err(error::sdk)?;

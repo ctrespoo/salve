@@ -10,7 +10,6 @@ use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use futures_util::{FutureExt, StreamExt, future::LocalBoxFuture, pin_mut, select, stream::FuturesUnordered};
 use matrix_sdk::{
     encryption::{
-        VerificationState,
         recovery::RecoveryState as SdkRecovery,
         verification::{SasState, SasVerification, VerificationRequest, VerificationRequestState},
     },
@@ -122,7 +121,6 @@ impl Progress<'_> {
             id: VerificationId::new(flow),
             user: UserId::new(self.request.other_user_id().as_str()),
             device_name: self.device_name.clone(),
-            own_device: self.request.is_self_verification(),
             step,
         })));
     }
@@ -313,8 +311,7 @@ async fn publish_security(session: Rc<Session>, mut changes: UnboundedReceiver<(
     let encryption = session.client.encryption();
     let states = encryption.verification_state().fuse();
     let recovery = encryption.recovery().state_stream().fuse();
-    let devices = encryption.devices_stream().await;
-    let devices = match devices {
+    let devices = match encryption.devices_stream().await {
         Ok(devices) => devices.left_stream(),
         Err(error) => {
             log::warn!(error:? = error; "Device notifications unavailable");
@@ -383,7 +380,6 @@ async fn snapshot(session: &Session, previous: Arc<[Device]>) -> Security {
         }
     };
     Security {
-        this_device_verified: encryption.verification_state().get() == VerificationState::Verified,
         recovery: match encryption.recovery().state() {
             SdkRecovery::Unknown => RecoveryState::Unknown,
             SdkRecovery::Enabled => RecoveryState::Enabled,

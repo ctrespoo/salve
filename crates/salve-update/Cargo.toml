@@ -23,7 +23,6 @@ salve-api.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
-log.workspace = true
 minisign.workspace = true
 tempfile = "3"
 

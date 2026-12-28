@@ -36,7 +36,7 @@ use salve_api::{
 };
 use salve_calls::{Connect, ConnectionId, EngineEvent, ParticipantId, TrackSource};
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -57,7 +57,7 @@ const MAX_VOLUME: u16 = 200;
 const MISSING_RETRY_MS: [i64; 2] = [5_000, 20_000];
 
 /// Task result. Discard stale results by checking the call `generation`.
-pub(super) enum Done {
+enum Done {
     Looked { generation: u64, result: Result<Box<Lookup>> },
     Prepared { generation: u64, result: Result<(String, Token)> },
     Token { generation: u64, service: String, result: Result<Token> },
@@ -104,7 +104,7 @@ struct Pending {
 }
 
 /// Room details needed to start a call.
-pub(super) struct Lookup {
+struct Lookup {
     session: Rc<Session>,
     room: matrix_sdk::Room,
     user: OwnedUserId,
@@ -210,7 +210,7 @@ impl Actor {
         }
         let snapshot = Arc::new(snapshot);
         call.published = Some(Arc::clone(&snapshot));
-        let _ = self.events.unbounded_send(Event::Call(Some(Arc::clone(&snapshot))));
+        self.emit(Event::Call(Some(Arc::clone(&snapshot))));
         let mut users = HashMap::new();
         for participant in snapshot.participants.iter() {
             let on = if participant.me {
@@ -329,13 +329,12 @@ impl Actor {
                 self.decline(&room);
                 Ok(())
             }
-            // Remember preferences until connected. Only open a device when it can publish.
             C::SetMicrophoneProcessing(options) => {
                 self.engine.set_microphone_processing(options);
                 Ok(())
             }
             C::SetMicrophone(on) => {
-                // A join may still be waiting for its focus and access token.
+                // A join may still be looking up its room.
                 // Apply mute there as well, before any device can be opened.
                 if let Some(pending) = &mut self.pending {
                     pending.microphone = on;
@@ -755,17 +754,12 @@ impl Actor {
             Ok(members) => members,
             Err(failure) => return log::warn!(error:? = failure; "Could not read call participants"),
         };
-        let mut new_people = Vec::new();
-        if let Some(call) = &self.call {
-            for member in &joined {
-                if !call.people.contains_key(&member.user) {
-                    new_people
-                        .push((member.user.clone(), rooms::person(&session, &room, &member.user).await));
-                }
+        let Some(call) = self.call.as_mut() else { return };
+        for member in &joined {
+            if let Entry::Vacant(entry) = call.people.entry(member.user.clone()) {
+                entry.insert(rooms::person(&session, &room, &member.user).await);
             }
         }
-        let Some(call) = self.call.as_mut() else { return };
-        call.people.extend(new_people);
         let own = joined.iter().position(|member| member.identity() == call.identity);
         let own = own.map(|index| joined.remove(index));
         let vanished = own.is_none() && call.joined_ts.is_some();
@@ -861,7 +855,7 @@ impl Actor {
         call.sending_keys = true;
         call.keys_retry_at = now_ms() + KEY_RETRY_MS;
         let client = session.client.clone();
-        let room = call.room_id();
+        let room = call.room.room_id().to_owned();
         let generation = call.generation;
         self.jobs.push(Box::pin(async move {
             let targets = pending.iter().map(|(user, device, _)| (user.clone(), device.clone())).collect();
@@ -920,11 +914,8 @@ impl Actor {
             call.links.remove(&service);
             call.sfus.remove(&service);
             forget_present(call, |connection, _| connection == service);
-            call.tracks.retain(|_, track| track.connection != service);
+            forget_tracks(call, &service);
             self.engine.disconnect(&ConnectionId(service.into()));
-        }
-        if call.watching.as_ref().is_some_and(|track| !call.tracks.contains_key(track)) {
-            call.watching = None;
         }
         let now = now_ms();
         for service in wanted {
@@ -1035,9 +1026,6 @@ impl Actor {
 
     async fn tick(&mut self) {
         self.check_ringing().await;
-        if self.call.is_none() {
-            return;
-        }
         let now = now_ms();
         self.restart_leave(now);
         let Some(call) = self.call.as_mut() else { return };
@@ -1111,10 +1099,7 @@ impl Actor {
                 }
             }
             EngineEvent::Disconnected { connection, failure, duplicate } => {
-                call.tracks.retain(|_, track| track.connection != *connection.0);
-                if call.watching.as_ref().is_some_and(|track| !call.tracks.contains_key(track)) {
-                    call.watching = None;
-                }
+                forget_tracks(call, &connection.0);
                 // A clean disconnect was requested locally.
                 let Some(failure) = failure else { return };
                 // The participants will announce themselves again when this device returns.
@@ -1275,7 +1260,7 @@ impl Actor {
 
     fn send_ring(&mut self) {
         let Some(call) = self.call.as_mut() else { return };
-        if !std::mem::take(&mut call.ring) || !call.members.is_empty() {
+        if !std::mem::take(&mut call.ring) {
             return;
         }
         let membership =
@@ -1320,9 +1305,12 @@ impl Actor {
         let expired = ring.expires_ms <= now_ms();
         // Allow a brief interval for membership events that arrive after the ring.
         let settled = now_ms() - ring.received_ms >= 5_000;
-        let members = membership::read(&ring.room).await.unwrap_or_default();
-        let answered = members.iter().any(|member| member.user == me);
-        let over = settled && !members.iter().any(|member| member.user != me);
+        let members = membership::read(&ring.room)
+            .await
+            .inspect_err(|failure| log::warn!(error:? = failure; "Could not read call participants"));
+        let answered = members.as_ref().is_ok_and(|members| members.iter().any(|member| member.user == me));
+        let over =
+            settled && members.as_ref().is_ok_and(|members| !members.iter().any(|member| member.user != me));
         if expired || answered || over {
             self.stop_ringing();
         }
@@ -1420,7 +1408,10 @@ impl Actor {
             return;
         }
         let client = session.client.clone();
-        let members = membership::read(room).await.unwrap_or_default();
+        let members = match membership::read(room).await {
+            Ok(members) => members,
+            Err(failure) => return log::warn!(error:? = failure; "Could not read call participants"),
+        };
         let left_over = members.iter().any(|member| {
             client.user_id() == Some(&*member.user) && client.device_id() == Some(&*member.device)
         });
@@ -1459,17 +1450,22 @@ fn forget_present(call: &mut Active, gone: impl Fn(&str, &str) -> bool) {
     }
 }
 
+/// Drop a connection's tracks, including the watched stream.
+fn forget_tracks(call: &mut Active, connection: &str) {
+    call.tracks.retain(|_, track| track.connection != connection);
+    if call.watching.as_ref().is_some_and(|track| !call.tracks.contains_key(track)) {
+        call.watching = None;
+    }
+}
+
 /// Close a connection that resolves to an SFU already in use.
 fn alias(call: &mut Active, engine: &CallEngineHandle, service: &str) {
     if let Some((link, _)) = call.links.get_mut(service) {
         log::info!("Reusing an existing media service under a different address");
         *link = Link::Alias;
     }
-    call.tracks.retain(|_, track| track.connection != service);
+    forget_tracks(call, service);
     call.present.retain(|(connection, _), _| connection != service);
-    if call.watching.as_ref().is_some_and(|track| !call.tracks.contains_key(track)) {
-        call.watching = None;
-    }
     engine.disconnect(&ConnectionId(service.into()));
 }
 
@@ -1485,7 +1481,6 @@ fn open_captures(call: &mut Active, engine: &CallEngineHandle) {
     }
 }
 
-/// Enabling the mic also undeafens. An explicit mute persists after undeafening.
 fn release_talk(call: &mut Active, engine: &CallEngineHandle) {
     if call.talk_until.take().is_some() {
         call.local_activity = Some(false);
@@ -1493,6 +1488,7 @@ fn release_talk(call: &mut Active, engine: &CallEngineHandle) {
     }
 }
 
+/// Enabling the mic also undeafens. An explicit mute persists after undeafening.
 fn set_microphone(call: &mut Active, engine: &CallEngineHandle, on: bool) {
     call.talk_until = None;
     if on && call.deafened {
@@ -1549,7 +1545,7 @@ async fn lookup(session: Rc<Session>, room: RoomId) -> Result<Lookup> {
     let user = session.own_user()?.to_owned();
     let device = session.client.device_id().ok_or_else(|| error::unexpected("Missing account device"))?;
     let device = device.to_owned();
-    if !rooms::power_levels(&room).await.user_can_send_state(&user, StateEventType::CallMember) {
+    if !room.power_levels_or_default().await.user_can_send_state(&user, StateEventType::CallMember) {
         return Err(Failure::new(
             FailureKind::PermissionDenied,
             "This account lacks permission to join calls",

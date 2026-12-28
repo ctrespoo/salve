@@ -32,17 +32,11 @@ fn discover_request_cancel_decline_approve_and_join() {
     let (mut host, _) = register("host", &username);
     let (mut guest, account) = register("guest", &format!("guest{tag}"));
     let raw = Raw::login(&username);
-    let name = format!("Quintal {tag}");
-    let response = request(
-        "POST",
-        "/createRoom",
-        &raw.token,
-        &json!({
-            "preset":"public_chat", "room_alias_name":format!("garden{tag}"), "room_version":"10",
-            "name":name, "topic":"A garden for the neighbourhood"
-        }),
-    );
-    let room = RoomId::new(response["room_id"].as_str().expect("public test room"));
+    let name = format!("Backyard {tag}");
+    let room = raw.create_room(&json!({
+        "preset":"public_chat", "room_alias_name":format!("garden{tag}"), "room_version":"10",
+        "name":name, "topic":"A garden for the neighbourhood"
+    }));
     host.wait("room visible", |s| s.room(&room).map(|_| ()));
     use DirectoryChange::*;
     let details = admin(&mut host, &room, Inspect);
@@ -119,6 +113,7 @@ fn discover_request_cancel_decline_approve_and_join() {
     host.wait("request once more", |s| (member(s) == Some(MemberState::Requesting)).then_some(()));
     host.ok(respond(false));
     host.wait("declined", |s| member(s).is_none().then_some(()));
+    guest.assert_one_reply_each();
     assert!(guest.state.room(&room).is_none());
     guest.ok(request_invite(true));
     host.wait("ready to invite", |s| (member(s) == Some(MemberState::Requesting)).then_some(()));
@@ -156,7 +151,7 @@ fn space_members_may_request_a_channel_but_never_auto_join_it() {
     let (mut owner, _) = register("owner", &format!("owns{tag}"));
     let (mut user, visitor) = register("member", &format!("member{tag}"));
     let space =
-        owner.room(Command::CreateCommunity { name: "Corrida".into(), avatar: None, default_channels: None });
+        owner.room(Command::CreateCommunity { name: "Race".into(), avatar: None, default_channels: None });
     owner.wait("space created", |s| s.community(&space).map(|_| ()));
     let channel = |name: &str, access| Command::CreateChannel {
         community: space.clone(),
@@ -165,8 +160,8 @@ fn space_members_may_request_a_channel_but_never_auto_join_it() {
         kind: ChannelKind::Text,
         access,
     };
-    let joined = owner.room(channel("geral", Access::Community));
-    let room = owner.room(channel("treinos", Access::Request));
+    let joined = owner.room(channel("general", Access::Community));
+    let room = owner.room(channel("practice", Access::Request));
     owner.wait("private channel ready", |s| {
         let r = s.room(&room)?;
         (r.encryption == Encryption::Encrypted && r.access == Some(Access::Request)).then_some(())
@@ -177,7 +172,7 @@ fn space_members_may_request_a_channel_but_never_auto_join_it() {
     user.wait("general channel autojoined", |s| {
         (s.room(&joined)?.membership == Membership::Joined).then_some(())
     });
-    let channel_access = |s: &support::State| s.channel(&space, "treinos").map(|c| c.access);
+    let channel_access = |s: &support::State| s.channel(&space, "practice").map(|c| c.access);
     user.wait("requestable channel", |s| {
         (channel_access(s) == Some(ChannelAccess::CanRequest)).then_some(())
     });

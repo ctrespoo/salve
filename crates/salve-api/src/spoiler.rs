@@ -77,7 +77,7 @@ mod tests {
         assert_eq!(display(text, false), "Olá! [Spoiler] e [Spoiler].");
         assert_eq!(display(text, true), "Olá! 🌿\nLia e vitória.");
         for plain in
-            ["||", "||||", "|| ||", "aba | grupo", "||incomplete", "`a || b || c`", "\\||sem segredo||"]
+            ["||", "||||", "|| ||", "tab | group", "||incomplete", "`a || b || c`", "\\||no secret||"]
         {
             assert!(matches!(display(plain, false), Cow::Borrowed(_)), "{plain}");
         }

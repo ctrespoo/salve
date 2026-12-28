@@ -40,9 +40,7 @@ impl Mixer {
     }
 
     pub(super) fn clear(&mut self) {
-        self.inputs.clear();
-        self.volumes.clear();
-        self.deafened = false;
+        *self = Self::default();
     }
 
     pub(super) fn set_volume(&mut self, participant: ParticipantId, kind: Kind, percent: u16) {
@@ -85,8 +83,8 @@ mod tests {
     fn filled() -> (Mixer, ParticipantId) {
         let mut mixer = Mixer::default();
         let ana = ParticipantId("ana".into());
-        mixer.add(TrackId::new("voz"), ana.clone(), Kind::Voice);
-        mixer.push(&TrackId::new("voz"), &[1000; PRIME]);
+        mixer.add(TrackId::new("voice"), ana.clone(), Kind::Voice);
+        mixer.push(&TrackId::new("voice"), &[1000; PRIME]);
         (mixer, ana)
     }
 
@@ -105,7 +103,7 @@ mod tests {
     #[test]
     fn queue_is_bounded() {
         let (mut mixer, _) = filled();
-        mixer.push(&TrackId::new("voz"), &vec![1; MAX_QUEUED * 2]);
-        assert_eq!(mixer.inputs[&TrackId::new("voz")].queue.len(), MAX_QUEUED);
+        mixer.push(&TrackId::new("voice"), &vec![1; MAX_QUEUED * 2]);
+        assert_eq!(mixer.inputs[&TrackId::new("voice")].queue.len(), MAX_QUEUED);
     }
 }

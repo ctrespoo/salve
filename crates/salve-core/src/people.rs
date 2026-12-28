@@ -70,7 +70,7 @@ pub(crate) async fn set_ignored(session: &Rc<Session>, user: &UserId, ignored: b
     }
     // The SDK's `ignore_user` reads a stored list that changes only after sync. Consecutive requests could
     // lose the first change.
-    let order = session.ignoring.lock().await;
+    let _order = session.ignoring.lock().await;
     let mut list = session.ignored.borrow().clone();
     if ignored {
         list.insert(user);
@@ -81,7 +81,6 @@ pub(crate) async fn set_ignored(session: &Rc<Session>, user: &UserId, ignored: b
     let content = IgnoredUserListEventContent::new(users);
     session.client.account().set_account_data(content).await.map_err(error::sdk)?;
     apply_ignored(session, list).await;
-    drop(order);
     Ok(Outcome::Done)
 }
 
@@ -99,11 +98,10 @@ async fn publish_ignored(session: &Session) {
     let users = session.ignored.borrow().clone();
     let mut people = Vec::with_capacity(users.len());
     for user in users {
-        let person = profile_of(session, &user).await.map(|(p, _)| p).unwrap_or_else(|_| Person {
-            id: UserId::new(user.as_str()),
-            name: user.localpart().into(),
-            avatar: None,
-        });
+        let person = profile_of(session, &user)
+            .await
+            .map(|(person, _)| person)
+            .unwrap_or_else(|_| rooms::person_from_member(session, &user, None));
         people.push(person);
     }
     session.emit(Event::Ignored(people.into()));

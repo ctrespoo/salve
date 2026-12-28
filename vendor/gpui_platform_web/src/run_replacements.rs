@@ -356,6 +356,28 @@ mod tests {
     }
 
     #[test]
+    fn candidates_join_the_letters_of_a_word() {
+        let words = |text: &str| {
+            let font_runs = [FontRun {
+                len: text.len(),
+                font_id: FontId(7),
+            }];
+            collect_candidates(text, &font_runs, &layout(&[]))
+                .into_iter()
+                .map(|candidate| text[candidate.source].to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words("سلام دنيا"), ["سلام", "دنيا"]);
+        assert_eq!(words("שם"), ["ש", "ם"]);
+
+        let long_word = "ب".repeat(MAX_JOINED_CHARS + 1);
+        assert_eq!(
+            words(&long_word),
+            ["ب".repeat(MAX_JOINED_CHARS), "ب".to_owned()]
+        );
+    }
+
+    #[test]
     fn candidates_handle_nonmonotonic_and_disjoint_source_indices() -> Result<()> {
         let mut layout = layout(&[3]);
         layout.width = px(50.0);

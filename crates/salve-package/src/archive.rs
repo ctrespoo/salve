@@ -1,6 +1,6 @@
 //! Package archives. Only plain files inside the package directory are accepted.
 
-use crate::{INFO, PackageError, PackageInfo};
+use crate::{INFO, PackageError, PackageInfo, bundle::MAX_INFO};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
@@ -76,7 +76,7 @@ pub fn peek(package: impl Read) -> Result<PackageInfo, PackageError> {
         return Err(missing());
     }
     let mut json = Vec::new();
-    entry.take(4096).read_to_end(&mut json)?;
+    entry.take(u64::from(MAX_INFO)).read_to_end(&mut json)?;
     PackageInfo::parse(&json)
 }
 
@@ -167,7 +167,7 @@ mod tests {
 
     #[test]
     fn rejects_links_and_names_outside_the_directory() {
-        for name in ["../a", "/a", "a/../../b", "C:/a", "a:stream", "a\\b", ""] {
+        for name in ["../a", "/a", "a/../../b", "C:/a", "a:stream", "dir/a:stream", "a\\b", ""] {
             assert!(!is_inside(Path::new(name)) || cfg!(windows) && name == "a\\b", "{name}");
         }
         assert!(is_inside(Path::new("licenses/Rust.txt")));

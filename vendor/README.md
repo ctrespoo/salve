@@ -14,4 +14,13 @@ Salve also keeps the browser layout in CSS pixels in [window.rs](gpui_platform_w
 
 When neither WebGPU nor WebGL2 starts, [platform.rs](gpui_platform_web/src/platform.rs) also dispatches a `salve-graphics-failed` event on the window. Graphics start after the WebAssembly module has loaded, and the loading screen covers the renderer's own message. [boot.js](../apps/web/static/boot.js) listens for the event and offers a retry.
 
+[Cargo.toml](gpui_platform_web/Cargo.toml) differs from the published manifest. It restores the `gpui` and `gpui_util` dev-dependencies that publishing strips, which the tests need on the host, and drops the `web-sys` features that only the removed device-pixel sizing used.
+
+`vendor` is outside the workspace, so `cargo test --workspace` skips these tests and the Windows CI job runs them in a separate step. After changing the copy, run them from the repository root. Copying the workspace lockfile first keeps the versions Salve ships.
+
+```sh
+cp Cargo.lock vendor/gpui_platform_web/
+cargo test --manifest-path vendor/gpui_platform_web/Cargo.toml --target-dir target/vendor --lib
+```
+
 When upgrading GPUI, check whether upstream supports equivalent fallback, shaping and viewport sizing. If so, remove the patch and the copy together. Otherwise reapply the documented changes to a clean upstream version and preserve the license and upstream notices.

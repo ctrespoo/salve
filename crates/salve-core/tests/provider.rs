@@ -1,6 +1,5 @@
 //! Provider failures against a minimal local HTTP server. Runs without `infra/dev`.
 #![cfg(windows)]
-#![allow(dead_code)]
 
 mod support;
 
@@ -77,7 +76,7 @@ fn a_cancelled_sign_in_leaves_no_local_database() {
     let pending = device.send(Command::SignInWithPassword {
         server,
         user: "ana".into(),
-        password: Secret::new("irrelevante"),
+        password: Secret::new("irrelevant"),
     });
     device.wait("joining", |state| matches!(state.session, Some(SessionState::SigningIn)).then_some(()));
     std::thread::sleep(std::time::Duration::from_secs(2));

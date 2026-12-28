@@ -8,7 +8,7 @@ use matrix_sdk::{
     config::RequestConfig,
     deserialized_responses::RawAnySyncOrStrippedState,
     ruma::{
-        MilliSecondsSinceUnixEpoch, OwnedDeviceId, OwnedUserId, UserId,
+        OwnedDeviceId, OwnedUserId, UserId,
         api::client::delayed_events::{
             DelayParameters, delayed_state_event, update_delayed_event::UpdateAction,
         },
@@ -19,6 +19,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
 
+pub(super) use crate::rooms::now_ms;
+
 pub(super) const EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
 
 /// Advertised lifetime when the server can remove stale memberships.
@@ -27,10 +29,6 @@ const EXPIRES_MS: i64 = 4 * 60 * 60 * 1000;
 const SHORT_EXPIRES_MS: i64 = 5 * 60 * 1000;
 /// Renew this long before expiry.
 const RENEW_MARGIN_MS: i64 = 2 * 60 * 1000;
-
-pub(super) fn now_ms() -> i64 {
-    i64::from(MilliSecondsSinceUnixEpoch::now().0)
-}
 
 /// Valid membership for one device.
 #[derive(Clone, Debug, PartialEq)]

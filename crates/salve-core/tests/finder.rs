@@ -25,13 +25,7 @@ fn scans_encrypted_conversations_with_edits_saves_cancellation_and_no_read_side_
     let secret = see(&mut user, &encrypted, "Ensaio de verão").event.unwrap();
     user.ok(Command::CloseTimeline(encrypted.clone()));
     let mut raw = Raw::login(&name);
-    let created = support::request(
-        "POST",
-        "/createRoom",
-        &raw.token,
-        &json!({"preset":"private_chat","name":"Rehearsal"}),
-    );
-    let room = RoomId::new(created["room_id"].as_str().unwrap());
+    let room = raw.create_room(&json!({"preset":"private_chat","name":"Rehearsal"}));
     let old = raw.text(&room, "Concert in March");
     let replaced = raw.text(&room, "Verão wrong address");
     for i in 0..67 {

@@ -284,7 +284,7 @@ pub(crate) fn preserve_unreadable(ctx: &Ctx) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str().filter(|name| name.starts_with("account-")) else { continue };
-            let kept = ctx.config.data_dir.join(format!("preservado-{name}"));
+            let kept = ctx.config.data_dir.join(format!("preserved-{name}"));
             if let Err(error) = std::fs::rename(entry.path(), kept) {
                 log::warn!(error:? = error; "Could not retain database");
             }

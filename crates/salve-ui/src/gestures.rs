@@ -103,9 +103,7 @@ impl Salve {
                 }
                 cx.stop_propagation();
                 if outcome == Step::Commit {
-                    s.cancel_compose(w, cx);
-                    s.compose = Compose::Reply(Arc::clone(&message));
-                    s.composer.update(cx, |i, cx| i.focus(w, cx));
+                    Self::reply_to(&message)(s, w, cx);
                 }
                 cx.notify();
             });

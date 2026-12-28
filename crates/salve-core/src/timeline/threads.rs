@@ -248,9 +248,6 @@ impl Session {
         let result = build.await.map_err(|_| Failure::new(FailureKind::Cancelled, "Thread closed"))?;
         loading.borrow_mut().remove(room.room_id());
         let (timeline, view) = result?;
-        if !timeline.is_threaded() {
-            return Err(error::unexpected("Thread view unavailable"));
-        }
         let open = self.install(ctx, room, timeline, view)?;
         self.first_page(ctx, open).await;
         Ok(Outcome::Done)

@@ -36,8 +36,8 @@ use matrix_sdk::{
 use matrix_sdk_ui::timeline::{LatestEventValue, RoomExt, TimelineItemContent};
 use salve_api::{
     Access, CallOutcome, Community, Delivery, Encryption, Event, EventId, HistoryAccess, Membership,
-    NotifyMode, Permissions, Person, Presence, Preview, PreviewContent, Room, RoomCall, RoomCallMember,
-    RoomId, RoomKind, UserId as PersonId,
+    NotifyMode, Permissions, Person, Preview, PreviewContent, Room, RoomCall, RoomCallMember, RoomId,
+    RoomKind, UserId as PersonId,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -308,9 +308,7 @@ async fn backfill_latest(room: SdkRoom, permits: &Semaphore, dirty: UnboundedSen
             let _ = dirty.unbounded_send(Some(room.room_id().to_owned()));
             return;
         }
-        let client = room.client();
-        let Some(cache) = client.event_cache() else { return };
-        let Ok((events, _handles)) = cache.room(room.room_id()).await else { return };
+        let Ok((events, _handles)) = queue::event_cache(&room).await else { return };
         match events.pagination().run_backwards_once(50).await {
             Ok(outcome) if !outcome.reached_start => {}
             Ok(_) => {
@@ -363,16 +361,11 @@ pub(crate) async fn room_name(room: &SdkRoom) -> Arc<str> {
     }
 }
 
-pub(crate) async fn power_levels(room: &SdkRoom) -> RoomPowerLevels {
-    room.power_levels_or_default().await
-}
-
 pub(crate) fn permissions(levels: &RoomPowerLevels, me: &UserId, space: bool) -> Permissions {
     let state = |kind| levels.user_can_send_state(me, kind);
     Permissions {
         send: levels.user_can_send_message(me, MessageLikeEventType::RoomMessage),
         invite: levels.user_can_invite(me),
-        redact_others: levels.user_can_redact_event_of_other(me),
         kick: levels.user_can_kick(me),
         ban: levels.user_can_ban(me),
         change_roles: state(StateEventType::RoomPowerLevels),
@@ -403,7 +396,7 @@ async fn build(
 ) -> (Room, Option<i64>) {
     let id = room.room_id();
     let joined = room.state() == RoomState::Joined;
-    let levels = power_levels(room).await;
+    let levels = room.power_levels_or_default().await;
     let me = session.client.user_id();
     let kind = kind(session, room, tree, &levels).await;
     let (since, nickname) = own_membership(room).await;
@@ -468,7 +461,6 @@ async fn build(
     {
         *outcome = latest;
     }
-    // Use the message timestamp when available.
     let active_ms = match &latest {
         Some(latest) => latest.timestamp_ms,
         None => since,
@@ -603,17 +595,14 @@ async fn kind(session: &Session, room: &SdkRoom, tree: &SpaceTree, levels: &Room
         RoomState::Invited => one_to_one(room) && room.is_direct().await.unwrap_or_default(),
         _ => direct_room(session, room),
     };
-    if direct && let Some(with) = direct_partner(session, room).await {
-        let (presence, status) = match matrix_sdk::ruma::UserId::parse(with.id.as_str()) {
-            Ok(user) => session.presence.snapshot(&user),
-            Err(_) => (Presence::Unknown, None),
-        };
+    if direct && let Some((with, user)) = direct_partner(session, room).await {
+        let (presence, status) = session.presence.snapshot(&user);
         return RoomKind::Direct { with, presence, status };
     }
     if call_room { RoomKind::Voice } else { RoomKind::Group }
 }
 
-async fn direct_partner(session: &Session, room: &SdkRoom) -> Option<Person> {
+async fn direct_partner(session: &Session, room: &SdkRoom) -> Option<(Person, OwnedUserId)> {
     let target = room.direct_targets().into_iter().find_map(|target| target.into_user_id());
     let target = target.or_else(|| session.direct_hints.borrow().get(room.room_id()).cloned());
     let target = match target {
@@ -632,7 +621,7 @@ async fn direct_partner(session: &Session, room: &SdkRoom) -> Option<Person> {
             return None;
         }
     }
-    Some(person_from_member(session, &target, member.as_ref()))
+    Some((person_from_member(session, &target, member.as_ref()), target))
 }
 
 /// Resolve names for mentions that contain only an identifier.
@@ -826,13 +815,13 @@ async fn active_call(session: &Session, room: &SdkRoom) -> Option<(RoomCall, i64
     if !room.has_active_room_call() {
         return None;
     }
-    let calls::Occupants { started_ms, expires_ms, users } = calls::occupants(room).await?;
+    let calls::Occupants { expires_ms, users } = calls::occupants(room).await?;
     let mut participants = Vec::with_capacity(users.len());
     for user in users {
         let person = person(session, room, &user).await;
         participants.push(RoomCallMember { person, sharing: None });
     }
-    Some((RoomCall { started_ms: Some(started_ms), participants: participants.into() }, expires_ms))
+    Some((RoomCall { participants: participants.into() }, expires_ms))
 }
 
 #[cfg(test)]

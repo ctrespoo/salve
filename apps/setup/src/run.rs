@@ -5,7 +5,7 @@ use crate::{
     screen::{self, Progress},
     shortcut, system,
 };
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use salve_package::{
     CURRENT, HELPER, PackageError, PackageInfo, UpdateRequest,
     bundle::{self, Bundle},
@@ -75,9 +75,7 @@ fn install(bundle: Bundle, silent: bool, desktop: bool, progress: &Progress) -> 
     let Bundle { info, size, package } = bundle;
     let root = root(&info.id)?;
     let current = root.join(CURRENT);
-    let Some(_lock) = system::Exclusive::acquire(&info.id, Duration::from_secs(60))? else {
-        bail!("another installation is still running");
-    };
+    let _lock = system::Exclusive::acquire(&info.id, Duration::from_secs(60))?;
     let (installed, used) = existing(&root, &info.exe)?;
     // An old installer from the downloads folder must not downgrade the application and its data.
     let newer = installed.as_ref().is_some_and(|installed| {
@@ -132,9 +130,7 @@ fn update(helper: &Path, request: UpdateRequest) -> Result<()> {
 
 fn replace(root: &Path, current: &Path, request: &UpdateRequest) -> Result<()> {
     let installed = PackageInfo::read(current).context("read the installed version")?;
-    let Some(_lock) = system::Exclusive::acquire(&installed.id, Duration::from_secs(30))? else {
-        bail!("another installation is still running");
-    };
+    let _lock = system::Exclusive::acquire(&installed.id, Duration::from_secs(30))?;
     // Check and extract the same bytes. The file could change between two reads.
     let package = std::fs::read(&request.package).context("read the update")?;
     ensure!(sha256(package.as_slice())?.eq_ignore_ascii_case(&request.sha256), "the update is damaged");
@@ -152,9 +148,7 @@ fn uninstall(helper: &Path) -> Result<()> {
     // This deletes a directory. A copy of the helper somewhere else must not delete that place.
     let registered = registry::location(id).is_some_and(|location| Path::new(&location) == root);
     ensure!(registered && self::root(id)? == root, "{} is not an installation", root.display());
-    let Some(_lock) = system::Exclusive::acquire(id, Duration::from_secs(30))? else {
-        bail!("another installation is still running");
-    };
+    let _lock = system::Exclusive::acquire(id, Duration::from_secs(30))?;
 
     system::stop_programs(&root.join(CURRENT))?;
     let _com = system::Com::new()?;

@@ -10,7 +10,7 @@ use std::{
 };
 
 const MAGIC: &[u8; 16] = b"SALVE-PACKAGE-01";
-const MAX_INFO: u32 = 4096;
+pub(crate) const MAX_INFO: u32 = 4096;
 
 /// An open package positioned at its first byte.
 pub struct Bundle {
@@ -52,9 +52,6 @@ pub fn attach(
 pub fn open(mut file: File) -> Result<Option<Bundle>, PackageError> {
     let Some(start) = image_end(&mut file)? else { return Ok(None) };
     let end = file.seek(SeekFrom::End(0))?;
-    if end <= start {
-        return Ok(None);
-    }
     file.seek(SeekFrom::Start(start))?;
     let mut magic = [0; 16];
     match file.read_exact(&mut magic) {

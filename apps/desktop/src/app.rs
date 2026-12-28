@@ -48,12 +48,8 @@ impl Folders {
 
 /// OAuth registration requires the application's public URL. Embed it at build time.
 fn client_uri() -> Option<Url> {
-    let site = option_env!("SALVE_PUBLIC_URL").map(str::to_owned).or_else(|| {
-        let feed = Url::parse(option_env!("SALVE_UPDATE_URL")?).ok()?;
-        Some(feed.origin().ascii_serialization())
-    });
     // Use a reserved domain in development builds.
-    Url::parse(site.as_deref().unwrap_or("https://salve.invalid/")).ok()
+    Url::parse(option_env!("SALVE_PUBLIC_URL").unwrap_or("https://salve.invalid/")).ok()
 }
 
 fn config(home: &Path, platform: &dyn salve_api::Platform) -> Option<Config> {
@@ -151,30 +147,24 @@ fn bring_forward(mut activations: UnboundedReceiver<()>, cx: &mut App) {
 pub fn run() {
     let folders = Folders::find();
     // Keep running if logging is unavailable. There is no other diagnostic sink yet.
-    let logging = logger::init(&folders.home.join("logs"));
+    let _ = logger::init(&folders.home.join("logs"));
     let updates = salve_update::bootstrap();
     crate::notify::set_identity();
     log::info!("Starting Salve");
-    if let Err(error) = logging {
-        log::warn!(error:? = error; "Could not open the log file");
-    }
 
     let (activate, activations) = mpsc::unbounded();
-    let _instance = match system::single_instance(&folders.instance, activate.clone()) {
-        Ok(Some(instance)) => Some(instance),
-        Ok(None) => return log::info!("Salve is already open"),
-        Err(error) => {
-            log::warn!(error:? = error; "Single-instance lock unavailable");
-            None
-        }
-    };
+    match system::single_instance(&folders.instance, activate.clone()) {
+        Ok(true) => {}
+        Ok(false) => return log::info!("Salve is already open"),
+        Err(error) => log::warn!(error:? = error; "Single-instance lock unavailable"),
+    }
 
     let shutdown = Rc::new(Cell::new(None::<Shutdown>));
     let quit = Rc::clone(&shutdown);
     gpui_kit::application().with_assets(salve_ui::Assets).run(move |cx| {
         let updater: Rc<dyn salve_api::Updater> = Rc::new(updates.clone());
         let platform: Rc<dyn Platform> =
-            Rc::new(Desktop::new(&folders.home, &folders.cache, activate, Some(updater)));
+            Rc::new(Desktop::new(&folders.home, &folders.cache, activate, updater));
         bring_forward(activations, cx);
         let hidden = background_start() && tray_wanted(&*platform);
         let main_window = Rc::clone(&platform);

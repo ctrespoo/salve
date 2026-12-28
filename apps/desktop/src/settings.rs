@@ -136,15 +136,15 @@ mod tests {
     fn survives_a_restart_and_a_corrupted_file() {
         let directory = std::env::temp_dir().join(format!("salve-settings-test-{}", std::process::id()));
         let path = directory.join("settings.json");
-        Settings::load(path.clone()).set("tema", "claro");
-        assert_eq!(Settings::load(path.clone()).get("tema").as_deref(), Some("claro"));
+        Settings::load(path.clone()).set("theme", "light");
+        assert_eq!(Settings::load(path.clone()).get("theme").as_deref(), Some("light"));
 
-        fs::write(&path, b"{quebrado").unwrap();
+        fs::write(&path, b"{broken").unwrap();
         let settings = Settings::load(path.clone());
-        assert_eq!(settings.get("tema"), None);
+        assert_eq!(settings.get("theme"), None);
         assert!(path.with_extension("json.bak").exists());
-        settings.set("tema", "escuro");
-        assert_eq!(Settings::load(path).get("tema").as_deref(), Some("escuro"));
+        settings.set("theme", "dark");
+        assert_eq!(Settings::load(path).get("theme").as_deref(), Some("dark"));
         fs::remove_dir_all(directory).unwrap();
     }
 }

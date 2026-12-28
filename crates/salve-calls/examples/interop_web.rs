@@ -2,11 +2,11 @@
 
 #[cfg(target_arch = "wasm32")]
 mod web {
-    use salve_api::{Rect, ShareAudio, ShareState, TrackId, VideoOutput};
+    use salve_api::{ShareAudio, TrackId};
     use salve_calls::{
         CallEngine, Connect, ConnectionId, Engine, EngineEvent, EngineEvents, ParticipantId, TrackSource,
     };
-    use std::{collections::BTreeMap, rc::Rc};
+    use std::collections::BTreeMap;
     use wasm_bindgen::prelude::*;
 
     fn key(identity: &str, index: u8) -> [u8; 32] {
@@ -21,7 +21,6 @@ mod web {
     pub struct Harness {
         engine: Engine,
         events: EngineEvents<EngineEvent>,
-        video: Rc<dyn VideoOutput>,
         videos: BTreeMap<String, TrackId>,
         identity: String,
     }
@@ -36,8 +35,7 @@ mod web {
             } else {
                 Engine::new()
             };
-            let video = engine.video();
-            Harness { engine, events, video, videos: BTreeMap::new(), identity }
+            Harness { engine, events, videos: BTreeMap::new(), identity }
         }
 
         pub fn connect(&self, url: String, token: String, encrypted: bool) {
@@ -61,24 +59,13 @@ mod web {
                 ["use", index] => engine.use_sender_key(index.parse().unwrap_or(0)),
                 ["mic", on] => engine.set_microphone(*on == "on"),
                 ["camera", on] => engine.set_camera(*on == "on"),
-                ["deafen", on] => engine.set_deafened(*on == "on"),
-                ["share", audio] => engine
-                    .start_share(None, if *audio == "none" { ShareAudio::None } else { ShareAudio::System }),
+                ["share", _] => engine.start_share(None, ShareAudio::System),
                 ["stopshare"] => engine.stop_share(),
-                ["devices"] => engine.refresh_devices(),
-                ["watch" | "unwatch", who] => {
+                ["watch", who] => {
                     if let Some(track) = self.videos.get(&format!("{who}:Screen")) {
-                        engine.set_watching(track, words[0] == "watch");
+                        engine.set_watching(track, true);
                     }
                 }
-                ["place", label] => {
-                    if let Some(track) = self.videos.get(*label) {
-                        let area = Rect { x: 10.0, y: 10.0, width: 320.0, height: 180.0 };
-                        let clip = Rect { x: 10.0, y: 10.0, width: 300.0, height: 180.0 };
-                        self.video.place(track, Some(area), clip, 12.0, &[]);
-                    }
-                }
-                ["leave"] => engine.leave(),
                 _ => {}
             }
         }
@@ -93,12 +80,6 @@ mod web {
                     {
                         self.videos.insert(format!("{}:{source:?}", participant.0), track.clone());
                     }
-                    EngineEvent::Camera(Some(track)) => {
-                        self.videos.insert("me:Camera".into(), track.clone());
-                    }
-                    EngineEvent::Share(ShareState::On { preview: Some(track), .. }) => {
-                        self.videos.insert("me:Screen".into(), track.clone());
-                    }
                     _ => {}
                 }
                 out.push_str(&format!("event {event:?}\n"));
@@ -106,14 +87,9 @@ mod web {
             out
         }
 
-        /// Return the track ID and video size for pixel inspection.
+        /// Return the track ID for pixel inspection.
         pub fn track(&self, label: &str) -> Option<String> {
             self.videos.get(label).map(|track| track.as_str().to_owned())
-        }
-
-        pub fn size(&self, label: &str) -> Option<String> {
-            let (width, height) = self.video.size(self.videos.get(label)?)?;
-            Some(format!("{width}x{height}"))
         }
     }
 }

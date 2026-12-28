@@ -117,19 +117,16 @@ impl Salve {
         )
     }
 
+    pub(super) fn reply_count(&self, n: u32) -> String {
+        if n == 1 { self.t.thread_one.into() } else { self.t.thread_count.replace("{}", &n.to_string()) }
+    }
+
     pub(super) fn discussion(&self, message: &Message) -> Option<(ThreadId, String)> {
         let room = self.current()?;
         let event = message.event.as_ref()?;
         let (root, label) = match &message.thread {
             Some(ThreadRelation::Reply { root }) => (root, self.t.thread_open.to_owned()),
-            Some(ThreadRelation::Root { replies }) => (
-                event,
-                if *replies == 1 {
-                    self.t.thread_one.into()
-                } else {
-                    self.t.thread_count.replace("{}", &replies.to_string())
-                },
-            ),
+            Some(ThreadRelation::Root { replies }) => (event, self.reply_count(*replies)),
             None if room.permissions.send
                 && matches!(room.kind, RoomKind::Group | RoomKind::Text | RoomKind::Announcements)
                 && message.reply_to.is_none()
@@ -155,12 +152,8 @@ impl Salve {
             return;
         }
         self.toggle_pane(Pane::Thread, w, cx);
-        let parent = self.timeline.as_ref().and_then(|t| {
-            t.items.iter().find_map(|item| match item {
-                TimelineItem::Message(m) if m.event.as_ref() == Some(&id.root) => Some(Arc::clone(m)),
-                _ => None,
-            })
-        });
+        let parent =
+            self.timeline.as_ref().and_then(|t| messages::message_by_event(&t.items, &id.root)).cloned();
         self.desk.discussion = Some(Discussion::new(id.clone(), parent));
         let draft = self.desk.thread_drafts.get(&id).map_or("", |s| s.as_ref());
         self.set(Field::ThreadReply, draft, w, cx);
@@ -381,7 +374,7 @@ impl Salve {
     pub(super) fn discussion_panel(&self, mut panel: Div, cx: &App) -> Div {
         let t = self.t;
         let p = self.p;
-        let Some(view) = &self.desk.discussion else { return panel.child(self.hint(t.thread_closed).p_4()) };
+        let Some(view) = &self.desk.discussion else { return panel };
         if let Some(m) = &view.parent {
             let event = view.id.root.clone();
             panel = panel.child(

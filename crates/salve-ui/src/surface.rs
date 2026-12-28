@@ -120,6 +120,16 @@ impl Desk {
         Rc::downgrade(&self.session)
     }
 
+    /// Drops the pane results and invalidates replies still in flight.
+    pub fn reset_results(&mut self) {
+        self.query_id += 1;
+        self.query.clear();
+        self.next = None;
+        self.results.clear();
+        self.result_error = None;
+        self.busy = false;
+    }
+
     pub fn new(p: &dyn Platform) -> Self {
         let recent: Vec<_> = p
             .read_setting("recent")
@@ -166,7 +176,6 @@ pub(super) fn caption(
                 .flex_1()
                 .pl_4()
                 .gap_2()
-                .min_w_0()
                 .child(bold("Salve", 14., p.fg))
                 .children(status.map(|bar| bar.min_w_0().flex_1().overflow_hidden())),
         )

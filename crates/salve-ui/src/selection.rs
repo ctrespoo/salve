@@ -194,7 +194,7 @@ impl Salve {
             return;
         }
         let messages: Vec<_> = ordered(timeline, events).map(|m| m.id.clone()).collect();
-        if messages.len() != events.len() || messages.is_empty() {
+        if messages.len() != events.len() {
             self.error = Some(FailureKind::NotFound);
             return;
         }

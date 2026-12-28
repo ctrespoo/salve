@@ -11,7 +11,7 @@ The Matrix client behind [salve-api](../salve-api/src). Start it with `salve_cor
 
 ## How rooms are represented
 
-A community is a Space. A category is a child Space. Ordering uses `m.space.child.order`. A voice channel uses the [MSC3417 call room type](https://github.com/matrix-org/matrix-spec-proposals/pull/3417). The client also recognizes compatible Element call room types. Text channels use ordinary Matrix rooms.
+A community is a Space. A category is a child Space. Ordering uses `m.space.child.order`. A voice channel uses the [MSC3417 call room type](https://github.com/matrix-org/matrix-spec-proposals/pull/3417). Text channels use ordinary Matrix rooms.
 
 Announcement channels default to a send power level of 50 while allowing reactions. Community-wide moderation operations attempt to apply each change to categories and channels. Inspect partial results. A moderator in one room may lack authority in another. A new channel only appears in the room list once it is attached to the community. The UI supplies translated default channel names at creation.
 

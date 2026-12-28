@@ -1,6 +1,5 @@
 //! Browser OAuth with a `127.0.0.1` callback against the MAS instance started by `infra/dev/up.ps1 -Mas`.
 #![cfg(windows)]
-#![allow(dead_code)]
 
 mod support;
 
@@ -14,7 +13,7 @@ fn register_in_the_browser_and_restore() {
         std::env::var("SALVE_E2E_OAUTH").expect("set SALVE_E2E_OAUTH=localhost:18009").into();
     let user = format!("web{}", std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs());
     let dir = data_dir("oauth");
-    let mut device = Device::start("navegador", &dir);
+    let mut device = Device::start("browser", &dir);
     let Outcome::Provider(provider) = device.ok(Command::DiscoverProvider { server: server.clone() }) else {
         panic!("expected the provider")
     };
@@ -48,7 +47,7 @@ fn register_in_the_browser_and_restore() {
     device.assert_one_reply_each();
     drop(device);
     std::thread::sleep(std::time::Duration::from_secs(2));
-    let mut device = Device::start("navegador (reaberto)", &dir);
+    let mut device = Device::start("browser (reopened)", &dir);
     assert_eq!(device.signed_in().user_id, account.user_id);
     device.online();
     device.ok(Command::SignOut);

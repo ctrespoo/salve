@@ -56,7 +56,7 @@ fn reorganize_existing_channels_without_changing_access_or_losing_messages() {
     let (mut owner, _) = register("organizer", &name);
     let raw = Raw::login(&name);
     let space =
-        owner.room(Command::CreateCommunity { name: "Clube".into(), avatar: None, default_channels: None });
+        owner.room(Command::CreateCommunity { name: "Club".into(), avatar: None, default_channels: None });
     let first = category(&mut owner, &space, "News");
     let second = category(&mut owner, &space, "Visitors");
     let a = owner.room(channel(&space, Some(&first), "updates"));

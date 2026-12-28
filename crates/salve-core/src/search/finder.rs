@@ -157,23 +157,15 @@ impl RoomScan {
                 self.from = page.end.filter(|value| !value.is_empty() && Some(value) != self.from.as_ref());
             }
             SearchSource::Bookmarks => {
-                let saved = crate::bookmarks::saved(&room).await?;
-                let start = match &self.from {
-                    None => 0,
-                    Some(cursor) => saved
-                        .iter()
-                        .position(|id| id.as_str() == cursor)
-                        .ok_or_else(|| error::not_found("Saved messages changed"))?,
-                };
-                let end = (start + SAVED_PAGE).min(saved.len());
-                for id in &saved[start..end] {
-                    let event = crate::manage::parse_event(id)?;
-                    let Some(value) = session.resolve_message(&room, &event).await else { continue };
+                let bookmarks = crate::bookmarks::local(&room).await?;
+                let (page, next) = bookmarks.page(self.from.as_deref(), SAVED_PAGE)?;
+                for event in page {
+                    let Some(value) = session.resolve_message(&room, event).await else { continue };
                     if query.is_empty() || value.text.is_some_and(|text| fold(&text).contains(query)) {
                         messages.push(value.message);
                     }
                 }
-                self.from = saved.get(end).map(|id| id.as_str().to_owned());
+                self.from = next.map(|next| next.to_string());
             }
         }
         if room.state() != RoomState::Joined {

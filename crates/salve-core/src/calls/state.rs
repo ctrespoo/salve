@@ -7,7 +7,7 @@ use super::{
 use futures_channel::oneshot;
 use matrix_sdk::{
     Room,
-    ruma::{OwnedEventId, OwnedRoomId, OwnedUserId},
+    ruma::{OwnedEventId, OwnedUserId},
 };
 use salve_api::{
     Call, CallPhase, CallQuality, DeviceId, Failure, Outcome, Participant, Person, RemoteShare, RoomId,
@@ -172,10 +172,6 @@ fn speaking(microphone: Option<bool>, measured: Option<bool>, server: bool) -> b
 }
 
 impl Active {
-    pub(super) fn room_id(&self) -> OwnedRoomId {
-        self.room.room_id().to_owned()
-    }
-
     fn focus_link(&self) -> Option<&(Link, Retry)> {
         self.focus.as_ref().and_then(|focus| self.links.get(focus))
     }

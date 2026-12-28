@@ -22,7 +22,6 @@ struct Fault {
     status: Option<u16>,
 }
 
-#[derive(Clone)]
 pub struct Proxy {
     pub address: String,
     rules: Arc<Mutex<Rules>>,
@@ -31,11 +30,7 @@ pub struct Proxy {
 impl Proxy {
     /// Listen on a dedicated port with as many digits as the provider’s port.
     pub fn start(target: String) -> Self {
-        Self::listen(target, "127.0.0.1:0")
-    }
-
-    pub fn listen(target: String, local: &str) -> Self {
-        let listener = TcpListener::bind(local).expect("available port");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("available port");
         let address = format!("localhost:{}", listener.local_addr().expect("address").port());
         assert_eq!(target.len(), address.len(), "use SALVE_E2E=localhost:18008");
         // Synapse listens on IPv4. On Windows a failed IPv6 connection to
@@ -156,7 +151,7 @@ fn reply(client: &mut TcpStream, status: u16) {
         404 => "M_NOT_FOUND",
         _ => "M_UNKNOWN",
     };
-    let body = format!(r#"{{"errcode":"{code}","error":"falha do teste"}}"#);
+    let body = format!(r#"{{"errcode":"{code}","error":"simulated failure"}}"#);
     let _ = write!(
         client,
         "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",

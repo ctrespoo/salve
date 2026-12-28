@@ -49,24 +49,22 @@ enum Signal {
 }
 
 pub(crate) struct Occupants {
-    pub(crate) started_ms: i64,
     /// Earliest membership expiry, when the snapshot needs refreshing.
     pub(crate) expires_ms: i64,
     pub(crate) users: Vec<matrix_sdk::ruma::OwnedUserId>,
 }
 
-/// Show who is in a room's call and when they joined to users outside the call.
+/// Show who is in a room's call to users outside the call.
 pub(crate) async fn occupants(room: &Room) -> Option<Occupants> {
     let members = membership::read(room)
         .await
         .inspect_err(|failure| log::warn!(error:? = failure; "Could not read call participants"))
         .ok()?;
-    let started_ms = members.first()?.joined_ts;
     let expires_ms = members.iter().map(|member| member.expires_at).min()?;
     let mut users: Vec<_> = members.into_iter().map(|member| member.user).collect();
     users.sort();
     users.dedup();
-    Some(Occupants { started_ms, expires_ms, users })
+    Some(Occupants { expires_ms, users })
 }
 
 /// Active screen shares for the room list.

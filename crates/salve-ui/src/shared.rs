@@ -103,7 +103,7 @@ impl Salve {
     fn shared_picture(&self, index: usize, item: &FoundMessage) -> Div {
         let t = self.t;
         let p = self.p;
-        let entry = col().flex_1().min_w_0().h_full();
+        let entry = col().flex_1().h_full();
         let Some(file) = item.attachment.as_ref() else {
             return entry.child(self.hint(self.preview_text(&item.content)));
         };
@@ -155,7 +155,7 @@ impl Salve {
     fn shared_row(&self, index: usize, item: &FoundMessage, filter: SharedFilter) -> Div {
         let t = self.t;
         let p = self.p;
-        let mut entry = row().gap_1().h_full().min_w_0().w_full().bg(rgb(p.panel)).rounded(px(12.)).px_1();
+        let mut entry = row().gap_1().h_full().w_full().bg(rgb(p.panel)).rounded(px(12.)).px_1();
         let mut title = self.preview_text(&item.content);
         if let Some(file) = &item.attachment {
             let open = Arc::clone(file);

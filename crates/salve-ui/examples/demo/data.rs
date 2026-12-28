@@ -32,7 +32,6 @@ pub fn account() -> Account {
 }
 pub fn security() -> Security {
     Security {
-        this_device_verified: false,
         recovery: if flag("key") { RecoveryState::Disabled } else { RecoveryState::Incomplete },
         devices: Arc::from([
             Device {
@@ -87,7 +86,6 @@ fn perms() -> Permissions {
     Permissions {
         send: true,
         invite: true,
-        redact_others: true,
         kick: true,
         ban: true,
         change_roles: true,
@@ -254,7 +252,6 @@ pub fn rooms() -> Vec<Arc<Room>> {
             "clipes" => r.unread = 3,
             "Jogando agora" if !flag("new") => {
                 r.call = Some(RoomCall {
-                    started_ms: Some(NOW - 1122000),
                     participants: [0, 3, 2, 4]
                         .into_iter()
                         .map(|i| RoomCallMember { person: user(i), sharing: Some(i == 0) })
@@ -365,6 +362,12 @@ pub fn message(i: usize, minute: i64, text: &str) -> Message {
         can_delete: true,
     }
 }
+fn voice() -> Body {
+    Body::Voice {
+        media: media("audio", "voz.wav", "audio/wav"),
+        waveform: (0..56).map(|i| ((i * 71 + 13) % 244) as u8).collect(),
+    }
+}
 pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
     let mut items = vec![TimelineItem::Day { timestamp_ms: NOW }];
     if flag("threads") && id.as_str() == "Turma da laje" {
@@ -439,7 +442,7 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
         for (i, notice) in [
             Notice::Created,
             Notice::Joined,
-            Notice::RoomRenamed { old: None, new: sample("geral").into() },
+            Notice::RoomRenamed { new: sample("geral").into() },
             Notice::Joined,
         ]
         .into_iter()
@@ -577,17 +580,11 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
         }
         match text {
             "game" => m.body = Body::Image(media("game", "Curva do Sol.png", "image/png")),
-            "audio" => {
-                m.body = Body::Voice {
-                    media: media("audio", "voz.wav", "audio/wav"),
-                    waveform: (0..56).map(|i| ((i * 71 + 13) % 244) as u8).collect(),
-                }
-            }
+            "audio" => m.body = voice(),
             "pdf" => m.body = Body::File(media("pdf", "Pão de queijo.pdf", "application/pdf")),
             "Essa é a da orla?" => {
                 m.reply_to = Some(Reply {
                     event: EventId::new("16-0"),
-                    id: MessageId::new("16-0"),
                     sender: Some(user(0)),
                     preview: Some(PreviewContent::Text(sample("Consegui liberar a pista nova!").into())),
                 })
@@ -644,10 +641,7 @@ pub fn timeline(id: &RoomId) -> Vec<TimelineItem> {
         let mut m = message(4, 0, "");
         m.id = MessageId::new("voice-read");
         m.event = Some(EventId::new("voice-read"));
-        m.body = Body::Voice {
-            media: media("audio", "voz.wav", "audio/wav"),
-            waveform: (0..56).map(|i| ((i * 71 + 13) % 244) as u8).collect(),
-        };
+        m.body = voice();
         m.delivery = Delivery::Read { by: 1 };
         items.push(TimelineItem::Message(Arc::new(m)));
     }

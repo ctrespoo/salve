@@ -31,11 +31,8 @@ impl Editor {
 }
 
 impl Salve {
-    fn list_choices(&self) -> impl Iterator<Item = &Room> {
-        self.rooms
-            .iter()
-            .map(Arc::as_ref)
-            .filter(|room| room.membership == Membership::Joined && self.list_chat(room))
+    fn list_choices(&self) -> impl Iterator<Item = &Arc<Room>> {
+        self.rooms.iter().filter(|room| room.membership == Membership::Joined && self.list_chat(room))
     }
 
     pub(super) fn active_chat_list(&self, list: &ChatList) -> Div {
@@ -153,7 +150,6 @@ impl Salve {
     ) {
         self.set(Field::Name, "", w, cx);
         self.set(Field::PaletteQuery, "", w, cx);
-        self.fields[&Field::PaletteQuery].update(cx, |i, cx| i.set_placeholder(self.t.search, w, cx));
         let initial: BTreeSet<_> = self
             .list_choices()
             .filter(|chat| list.is_some_and(|list| chat.lists.contains(list)))
@@ -250,9 +246,7 @@ impl Salve {
         let removing = n == 0 && list.is_some();
         let query = picker::fold(self.value(Field::PaletteQuery, cx).trim());
         let choices: Vec<_> = self
-            .rooms
-            .iter()
-            .filter(|room| room.membership == Membership::Joined && self.list_chat(room))
+            .list_choices()
             .filter(|room| query.is_empty() || picker::fold(&self.chat_title(room)).contains(&query))
             .cloned()
             .collect();
@@ -277,14 +271,14 @@ impl Salve {
             row()
                 .h(px(32.))
                 .child(self.hint(if n == 1 {
-                    t.selected_chat.to_owned()
+                    t.single_selected.to_owned()
                 } else {
                     t.selected_count.replace("{}", &n.to_string())
                 }))
                 .child(space())
                 .when(n > 0, |d| {
                     d.child(
-                        self.tool("x-circle", t.chat_list_clear, |s, _, _| s.form.list.selected.clear())
+                        self.tool("circle-x", t.chat_list_clear, |s, _, _| s.form.list.selected.clear())
                             .size(px(32.)),
                     )
                 }),
@@ -329,7 +323,7 @@ mod tests {
         for id in [&a, &b, &b, &c, &d, &d] {
             editor.toggle(id);
         }
-        let list = ChatList::new("Amigos").unwrap();
+        let list = ChatList::new("Friends").unwrap();
         assert_eq!(
             editor.changes(list.clone()),
             Command::EditChatList { list, add: vec![c], remove: vec![a] }
@@ -342,7 +336,7 @@ mod tests {
         let (a, b, c) = (RoomId::new("a"), RoomId::new("b"), RoomId::new("c"));
         editor.initial.insert(c.clone());
         editor.selected.extend([a.clone(), b.clone()]);
-        let list = ChatList::new("Amigos").unwrap();
+        let list = ChatList::new("Friends").unwrap();
         editor.changes(list.clone());
         editor.toggle(&a);
         editor.toggle(&c);

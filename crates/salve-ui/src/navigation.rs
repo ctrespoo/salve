@@ -173,8 +173,6 @@ impl Salve {
         self.read_marker = None;
         self.read_retry_at = 0;
         self.history.reset(0);
-        self.compose = Compose::New;
-        self.set_attachment(None, cx);
         self.desk.formatting = false;
         self.chat = id;
         let draft = self.chat.as_ref().and_then(|id| self.drafts.remove(id)).unwrap_or_default();
@@ -312,8 +310,7 @@ impl Salve {
                 .categories
                 .iter()
                 .filter(|cat| {
-                    let section =
-                        if cat.id.is_some() { organize::Section::Named } else { organize::Section::Text };
+                    let section = organize::Section::for_category(cat)[0];
                     self.desk.collapsed.is_empty()
                         || !self.desk.collapsed.contains(&(
                             space.id.clone(),
@@ -440,7 +437,7 @@ impl Salve {
                     _ => (self.desk.zoom + 0.5).min(5.),
                 };
             }
-            "space" | " "
+            "space"
                 if k.modifiers.control
                     && k.modifiers.shift
                     && !k.modifiers.alt
@@ -587,7 +584,6 @@ impl Salve {
                     .size(px(46.))
                     .rounded(px(16.))
                     .bg(rgb(if home { SUN } else { p.panel }))
-                    .text_color(rgb(if home { INK } else { p.sub }))
                     .relative()
                     .when(!home && unread > 0, |d| {
                         d.child(
@@ -671,7 +667,7 @@ impl Salve {
                     if matches!(self.page, Page::Settings(_)) { INK } else { p.sub },
                     |s, w, cx| s.page(Page::Settings(Tab::Appearance), w, cx),
                 )
-                .when(matches!(self.page, Page::Settings(_)), |d| d.bg(rgb(SUN)).text_color(rgb(INK))),
+                .when(matches!(self.page, Page::Settings(_)), |d| d.bg(rgb(SUN))),
             )
             .when_some(self.account(), |d, a| {
                 d.child(
@@ -724,10 +720,7 @@ impl Salve {
         r.kind.is_chat()
             && !matches!(&self.desk.arriving, Some((id,Some(_))) if id == &r.id)
             && self.form.previous_rooms.as_ref().is_none_or(|old| old.iter().any(|prev| prev.id == r.id))
-            && (!self
-                .communities
-                .iter()
-                .any(|space| space.categories.iter().any(|cat| cat.channels.iter().any(|c| c.id == r.id)))
+            && (!self.communities.iter().any(|space| space.has_channel(&r.id))
                 || matches!(r.membership, Membership::Invited { .. }))
     }
     fn chat_preview(&self, room: &Room) -> (Div, String, bool, bool) {
@@ -746,14 +739,14 @@ impl Salve {
                 }
             })
             .unwrap_or_else(|| t.no_messages.into());
-        if matches!(room.membership, Membership::Invited { .. }) {
+        let invited = matches!(room.membership, Membership::Invited { .. });
+        if invited {
             txt = t.invited.into()
         } else if room.kind == RoomKind::Group
             && let Some(person) = preview.and_then(|v| v.sender.as_ref())
         {
             txt = format!("{}: {txt}", person.name.split_whitespace().next().unwrap_or_default())
         }
-        let invited = matches!(room.membership, Membership::Invited { .. });
         let mut preview_row = row().gap_1();
         if !invited && let Some(v) = preview {
             let tone = if room.unread > 0 || room.marked_unread { p.fg } else { p.sub };
@@ -782,7 +775,7 @@ impl Salve {
             }
             let ic = match v.content {
                 PreviewContent::Voice { duration_ms } => {
-                    if matches!(room.kind, RoomKind::Direct { .. } | RoomKind::Notes { .. }) {
+                    if room.kind.is_personal() {
                         txt = chat::duration(duration_ms);
                     }
                     Some("mic")
@@ -841,7 +834,6 @@ impl Salve {
         }) {
             preview_row = preview_row.opacity(0.64).child(icon("clock", 14., p.accent))
         }
-        drop(pending);
         if txt.contains(['\n', '\r']) {
             let mut one_line = String::with_capacity(txt.len());
             for part in txt.lines().map(|line| line.trim().trim_start_matches(['#', '>']).trim_start()) {
@@ -1138,8 +1130,7 @@ impl Salve {
                             })
                             .child(
                                 self.tinted_tool("square-pen", t.new_chat, INK, show(Dialog::NewChat))
-                                    .bg(rgb(SUN))
-                                    .text_color(rgb(INK)),
+                                    .bg(rgb(SUN)),
                             ),
                     )
                     .child(
@@ -1257,7 +1248,6 @@ impl Salve {
     fn channels(&self, c: &Community) -> Div {
         let p = self.p;
         let t = self.t;
-        let id = c.id.clone();
         let mut list =
             fill().id("channels").overflow_y_scroll().track_scroll(&self.desk.channel_scroll).gap_1().px_3();
         // ScrollHandle indexes every child, including category titles and voice participants.
@@ -1366,15 +1356,7 @@ impl Salve {
                         .gap_3()
                         .hover(move |d| d.bg(rgb(if active { p.tint } else { p.hover })))
                         .when(active, |d| d.bg(rgb(p.tint)))
-                        .child(icon(
-                            match channel.kind {
-                                ChannelKind::Text => "hash",
-                                ChannelKind::Announcements => "megaphone",
-                                ChannelKind::Voice => "volume-2",
-                            },
-                            20.,
-                            color,
-                        ))
+                        .child(icon(organize::symbol(channel), 20., color))
                         .child(
                             bold(display_name(&channel.name, t.channel).to_string(), 15., color)
                                 .truncate()
@@ -1471,12 +1453,8 @@ impl Salve {
                             {
                                 continue;
                             }
-                            let participant = local.and_then(|ca| {
-                                ca.participants
-                                    .iter()
-                                    .find(|v| v.me && v.person.id == m.person.id)
-                                    .or_else(|| ca.participants.iter().find(|v| v.person.id == m.person.id))
-                            });
+                            let participant = local
+                                .and_then(|ca| ca.participants.iter().find(|v| v.person.id == m.person.id));
                             rows += 1;
                             list = list.child(
                                 self.interactive(
@@ -1486,7 +1464,7 @@ impl Salve {
                                 )
                                 .context_actions(
                                     self,
-                                    participant.filter(|v| !v.me).map_or_else(
+                                    participant.map_or_else(
                                         || Dialog::Person(m.person.clone()),
                                         |v| Dialog::Volume(v.person.id.clone(), v.device.clone()),
                                     ),
@@ -1499,15 +1477,7 @@ impl Salve {
                                 .child(label(m.person.name.to_string(), 14., p.fg).flex_1().truncate())
                                 .when(
                                     local.is_none_or(call::transport_ready)
-                                        && participant.map_or(m.sharing == Some(true), |v| {
-                                            if v.me {
-                                                self.call
-                                                    .as_ref()
-                                                    .is_some_and(|c| matches!(c.share, ShareState::On { .. }))
-                                            } else {
-                                                v.share.is_some()
-                                            }
-                                        }),
+                                        && participant.map_or(m.sharing == Some(true), |v| v.share.is_some()),
                                     |d| {
                                         if self.account().is_some_and(|a| a.user_id == m.person.id) {
                                             d.child(live(t.live))
@@ -1530,13 +1500,13 @@ impl Salve {
             .gap_2()
             .child(
                 self.hit("space-options", self.name(&c.id).to_string(), {
-                    let room = id.clone();
+                    let room = c.id.clone();
                     move |s, w, cx| {
                         s.show(Dialog::Room(room.clone()), w, cx);
                         s.desk.anchor = (if s.small() { 68. } else { 87. }, 77.)
                     }
                 })
-                .context_actions(self, Dialog::Room(id.clone()))
+                .context_actions(self, Dialog::Room(c.id.clone()))
                 .h(px(80.))
                 .flex_none()
                 .px_5()
@@ -1546,7 +1516,7 @@ impl Salve {
                 .child(icon("chevron-down", 18., p.sub)),
             )
             .when(c.permissions.invite, |d| {
-                d.child(self.btn("user-plus", t.invite_people, show(Dialog::Invite(id.clone()))).mx_5())
+                d.child(self.btn("user-plus", t.invite_people, show(Dialog::Invite(c.id.clone()))).mx_5())
             })
             .child(list)
     }

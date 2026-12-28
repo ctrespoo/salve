@@ -58,17 +58,12 @@ pub struct Desktop {
     audio: Rc<Audio>,
     player: Rc<DesktopPlayer>,
     notifier: Notifier,
-    updater: Option<Rc<dyn Updater>>,
+    updater: Rc<dyn Updater>,
 }
 
 impl Desktop {
     /// `home` stores preferences. `cache` holds disposable data.
-    pub fn new(
-        home: &Path,
-        cache: &Path,
-        activate: UnboundedSender<()>,
-        updater: Option<Rc<dyn Updater>>,
-    ) -> Self {
+    pub fn new(home: &Path, cache: &Path, activate: UnboundedSender<()>, updater: Rc<dyn Updater>) -> Self {
         let audio = Rc::new(Audio::new());
         Self {
             startup: std::cell::Cell::new(crate::startup::enabled()),
@@ -227,6 +222,6 @@ impl Platform for Desktop {
     }
 
     fn updater(&self) -> Option<Rc<dyn Updater>> {
-        self.updater.as_ref().map(Rc::clone)
+        Some(Rc::clone(&self.updater))
     }
 }

@@ -77,19 +77,13 @@ impl Salve {
         let value = self.value(Field::Coordinates, cx);
         let point = GeoPoint::from_input(&value);
         let too_long = self.value(Field::PlaceLabel, cx).trim().chars().count() > 100;
-        let protected = to.encryption == Encryption::Encrypted;
-        let (symbol, color) =
-            if protected { ("lock-keyhole", p.ok) } else { ("lock-keyhole-open", p.accent) };
         col()
             .gap_3()
             .child(
                 row().gap_3().child(self.room_avatar(to, 40.)).child(
-                    fill().child(bold(self.destination_name(to), 16., p.fg).truncate()).child(
-                        row()
-                            .gap_1()
-                            .child(icon(symbol, 14., color))
-                            .child(label(self.encryption(to.encryption), 13., color).min_w_0().flex_1()),
-                    ),
+                    fill()
+                        .child(bold(self.destination_name(to), 16., p.fg).truncate())
+                        .child(self.encryption_line(to.encryption, 13.).gap_1()),
                 ),
             )
             .child(self.hint(t.location_once))

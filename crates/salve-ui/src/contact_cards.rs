@@ -15,6 +15,18 @@ impl Salve {
         row().rounded(px(14.)).p_3().bg(rgb(self.p.soft)).child(self.contact_identity(person))
     }
 
+    /// Lock and encryption label for a send confirmation. Callers set the gap.
+    pub(super) fn encryption_line(&self, encryption: Encryption, size: f32) -> Div {
+        let (symbol, color) = if encryption == Encryption::Encrypted {
+            ("lock-keyhole", self.p.ok)
+        } else {
+            ("lock-keyhole-open", self.p.accent)
+        };
+        row()
+            .child(icon(symbol, size + 1., color))
+            .child(label(self.encryption(encryption), size, color).min_w_0().flex_1())
+    }
+
     pub(super) fn contact_message(&self, id: &UserId, message: &Message, small: bool) -> Div {
         let person = self.contact_person(id);
         let key = message.event.as_ref().map_or(message.id.as_str(), EventId::as_str);
@@ -56,9 +68,6 @@ impl Salve {
         else {
             return self.hint(t.missing);
         };
-        let encrypted = to.encryption == Encryption::Encrypted;
-        let (symbol, color) =
-            if encrypted { ("lock-keyhole", self.p.ok) } else { ("lock-keyhole-open", self.p.accent) };
         let room = room.clone();
         let text: Arc<str> = link.into();
         col()
@@ -75,12 +84,7 @@ impl Salve {
                     |d, id| d.child(self.hint(id.to_string()).truncate()),
                 ),
             ))
-            .child(
-                row()
-                    .gap_2()
-                    .child(icon(symbol, 15., color))
-                    .child(label(self.encryption(to.encryption), 14., color).min_w_0().flex_1()),
-            )
+            .child(self.encryption_line(to.encryption, 14.).gap_2())
             .child(self.footer(t.send, move |s, w, cx| {
                 s.submit_form(
                     Command::SendText {

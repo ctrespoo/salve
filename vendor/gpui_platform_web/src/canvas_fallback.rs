@@ -6,9 +6,9 @@
 //! Han variation selectors are checked structurally, not against the IVD registry.
 //! Emoji selectors are checked against the Emoji property, not the registered
 //! variation-sequence list. Eligibility does not guarantee browser coverage.
-//! Flags accept two regional indicators, not only assigned country codes. ZWJ
-//! support is limited to person/profession pairs and a small explicit allowlist;
-//! tags are limited to the three subdivision flags. Other sequences stay on Cosmic.
+//! Flags accept two regional indicators, not only assigned country codes. The emoji
+//! table lists person/profession ZWJ pairs, a small explicit ZWJ allowlist and the
+//! three subdivision flags. Salve: every other non-ASCII grapheme is eligible too.
 
 use unicode_properties::{EmojiStatus, GeneralCategory, UnicodeEmoji, UnicodeGeneralCategory};
 use unicode_script::{Script, UnicodeScript};
@@ -21,8 +21,8 @@ pub enum CanvasFontFallback {
     Disabled,
     /// Use Canvas for eligible emoji, including missing text-presentation symbols.
     Emoji,
-    /// Also allow approximate independent rendering of eligible horizontal CJK text.
-    // Salve: this is the default, and applies to any script the fonts lack.
+    /// Also allow approximate independent rendering of text in any script.
+    // Salve: this is the default. Upstream defaults to `Emoji` and limits this to CJK.
     #[default]
     EmojiAndCjk,
 }
@@ -279,7 +279,10 @@ mod tests {
 
     #[test]
     fn canvas_font_fallback_policy() {
-        assert_eq!(CanvasFontFallback::default(), CanvasFontFallback::Emoji);
+        assert_eq!(
+            CanvasFontFallback::default(),
+            CanvasFontFallback::EmojiAndCjk
+        );
         for (grapheme, allowed) in [
             ("😀", true),
             ("❤️", true),
@@ -416,91 +419,42 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_scripts_and_cjk_forms_stay_on_cosmic() {
+    fn other_scripts_and_symbols_go_to_canvas_as_text() {
         for text in [
-            "a",
             "é",
             "α",
             "Ж",
             "ش",
             "ש",
             "क",
-            "क्ष",
             "ก",
-            "ក",
-            "ᠠ",
-            "ཀ",
-            "\0",
-            "\n",
-            "\r\n",
-            "\u{202e}",
-            "\u{200d}",
-            "\u{fdd0}",
-            "\u{10ffff}",
-            "\u{2a6e0}",
-            "\u{e000}",
-            "\u{3099}",
-            "\u{fe0f}",
-            "\u{e0100}",
+            "✓",
+            "🜀",
+            "1\u{fe0f}",
             "漢\u{301}",
-            "漢\u{fe03}",
-            "漢\u{fe0f}",
-            "漢\u{e0100}\u{e0101}",
-            "あ\u{3099}",
-            "か\u{309a}",
-            "か\u{3099}\u{3099}",
-            "ᄀ",
-            "ᅡ",
-            "ᆨ",
-            "ᄓᅡ",
-            "ᄀᅶ",
-            "가ᇃ",
-            "각ᆨ",
-            "ᄀ가",
-            "\u{3164}",
-            "\u{3165}",
-            "⺀",
-            "⼀",
-            "㇀",
-            "㆐",
-            "ㄅ",
-            "㐀\u{200d}",
-            "\u{1b000}",
-            "ｶ",
-            "！\u{301}",
         ] {
-            assert_eq!(classify_canvas_fallback(text), None, "{text:?}");
+            assert_eq!(
+                classify_canvas_fallback(text),
+                Some(CanvasFallback {
+                    is_emoji: false,
+                    emoji_presentation: false,
+                }),
+                "{text:?}"
+            );
         }
     }
 
     #[test]
-    fn malformed_or_out_of_policy_emoji_stay_on_cosmic() {
-        for text in [
-            "0",
-            "#",
-            "*",
-            "1\u{fe0f}",
-            "#\u{fe0e}",
-            "1\u{fe0e}\u{20e3}",
-            "a\u{20e3}",
-            "🏽",
-            "🇯",
-            "😀🏽",
-            "👍🏽🏽",
-            "👍\u{fe0e}🏽",
-            "👍🏽\u{fe0f}",
-            "❤\u{fe0f}\u{fe0f}",
-            "😀\u{301}",
-            "🦰",
-            "😀‍😀",
-            "👩‍",
-            "👩‍💻‍🚀",
-            "👩\u{fe0e}‍💻",
-            "🏴\u{e0067}",
-            "🏴\u{e0061}\u{e0062}\u{e007f}",
-            "😀\u{e0067}\u{e007f}",
-        ] {
-            assert_eq!(classify_canvas_fallback(text), None, "{text:?}");
+    fn emoji_outside_the_table_go_to_canvas_in_color() {
+        for text in ["👩\u{200d}💻\u{200d}🚀", "❤\u{200d}🔥", "\u{1faff}", "🏽"] {
+            assert_eq!(
+                classify_canvas_fallback(text),
+                Some(CanvasFallback {
+                    is_emoji: true,
+                    emoji_presentation: true,
+                }),
+                "{text:?}"
+            );
         }
     }
 

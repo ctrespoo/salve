@@ -44,7 +44,7 @@ impl SecretStore for DpapiSecrets {
 
     fn preserve(&self, key: &str) {
         let path = self.path(key);
-        if let Err(error) = std::fs::copy(&path, path.with_extension("ilegivel")) {
+        if let Err(error) = std::fs::copy(&path, path.with_extension("unreadable")) {
             log::warn!(error:? = error; "Could not back up stored credential");
         }
     }

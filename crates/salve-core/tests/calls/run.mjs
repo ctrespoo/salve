@@ -6,40 +6,18 @@
 // SALVE_SFU_CONFIG can point to a dedicated server executable and config for restart tests. They must not
 // target a shared instance.
 import { spawn } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:http';
-import { createFixture } from './fixture.mjs';
+import { writeFile } from 'node:fs/promises';
+import { Client as BaseClient, check, children, createFixture, fail, failures, here, readLines, serve, sleep, stamp, target } from './fixture.mjs';
 import { join } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const here = (path) => fileURLToPath(new URL(path, import.meta.url));
-const root = here('../../../../');
-const target = process.env.CARGO_TARGET_DIR ?? join(root, 'target');
 const proxy = process.env.SALVE_TLS
   ? await (await import('../../../../infra/dev/tls-proxy.mjs')).startProxy()
   : null;
 if (proxy) process.env.SSL_CERT_FILE = proxy.ca;
 const server = proxy ? 'localhost:18108' : (process.env.SALVE_E2E ?? 'localhost:18008');
-const playwright = process.env.SALVE_PLAYWRIGHT ?? join(root, 'crates/salve-calls/tests/interop/node_modules/playwright-core');
-const { chromium } = (await import(pathToFileURL(join(playwright, 'index.js')))).default;
-const { work, dispose } = await createFixture(root, target);
-const started = Date.now();
-const stamp = () => ((Date.now() - started) / 1000).toFixed(1);
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const children = [];
-let failures = 0;
-const check = (name, ok, evidence) => {
-  if (!ok) failures += 1;
-  console.log(`${stamp()} ${ok ? 'PASS' : 'FAIL'} ${name}: ${JSON.stringify(evidence)?.slice(0, 700)}`);
-};
+const { work, dispose, chromium } = await createFixture();
 
-class Client {
-  events = [];
-  sent = 0;
-  constructor(name) {
-    this.name = name;
-    this.user = `${name}${Date.now() % 1000000}`;
-  }
+class Client extends BaseClient {
   receive(line) {
     let event;
     try {
@@ -51,35 +29,6 @@ class Client {
     this.events.push(event);
     if (process.env.VERBOSE && event.e !== 'frame') console.log(`${stamp()} [${this.name}] ${line.slice(0, 500)}`);
   }
-  mark() {
-    return this.events.length;
-  }
-  last(kind) {
-    return this.events.findLast((event) => event.e === kind);
-  }
-  get call() {
-    return this.last('call');
-  }
-  // Wait for a matching event starting at `from`.
-  async wait(predicate, ms = 30000, from = 0) {
-    for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) {
-      const found = this.events.slice(from).find(predicate);
-      if (found) return found;
-    }
-    return null;
-  }
-  // Wait until the current state satisfies a predicate.
-  async until(state, ms = 30000) {
-    for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (state()) return true;
-    return false;
-  }
-  async run(line) {
-    const id = ++this.sent;
-    await this.send(line);
-    const done = await this.wait((event) => event.e === 'done' && event.id === id);
-    if (!done || done.error) console.log(`${stamp()} [${this.name}] ${line} -> ${done?.error ?? 'no response'}`);
-    return done;
-  }
 }
 
 class Native extends Client {
@@ -87,14 +36,7 @@ class Native extends Client {
     const exe = join(target, 'debug/examples/call_client.exe');
     this.process = spawn(exe, [server, join(work, this.name)], { env: { ...process.env, SALVE_TEST_CAPTURE: windowTitle } });
     children.push(this.process);
-    for (const stream of [this.process.stdout, this.process.stderr]) {
-      let rest = '';
-      stream.on('data', (data) => {
-        const parts = (rest + data).split(/\r?\n/);
-        rest = parts.pop();
-        for (const line of parts) this.receive(line);
-      });
-    }
+    readLines(this.process, (line) => this.receive(line));
   }
   async send(line) {
     this.process.stdin.write(line + '\n');
@@ -166,15 +108,7 @@ const frames = async (client, who, kind, ms = 20000) => {
   return client.wait((e) => e.e === 'frame' && e.who === who.user && e.kind === kind, ms, client.mark());
 };
 
-const files = { '/': here('index.html'), '/page.js': here('page.js'), '/salve-e2ee-worker.mjs': join(root, 'crates/salve-calls/js/dist/e2ee-worker.mjs') };
-const types = { html: 'text/html; charset=utf-8', js: 'text/javascript', mjs: 'text/javascript', wasm: 'application/wasm' };
-const http = createServer(async (request, response) => {
-  const path = new URL(request.url, 'http://x').pathname;
-  const file = files[path] ?? (path.startsWith('/pkg/') && !path.includes('..') ? join(work, path) : undefined);
-  const body = file && (await readFile(file).catch(() => null));
-  if (!body) return response.writeHead(404).end();
-  response.writeHead(200, { 'content-type': types[file.split('.').pop()] }).end(body);
-}).listen(18111, '127.0.0.1');
+const http = serve(work, 18111);
 
 // Use a continuous sine wave that the SFU recognizes as speech for the browser microphone.
 const microphone = join(work, 'microphone.wav');
@@ -231,7 +165,7 @@ try {
   for (const client of [alice, bob, carol]) await client.run(`volume ${wendy.id} ${volume}`);
 
   console.log('--- encrypted group');
-  const { room } = await alice.run(`group turma ${bob.id} ${carol.id} ${wendy.id}`);
+  const { room } = await alice.run(`group crew ${bob.id} ${carol.id} ${wendy.id}`);
   const sees = (client, test) => client.until(() => test(client.last('rooms')?.rooms.find((r) => r.id === room)));
   for (const client of [bob, carol, wendy]) {
     await sees(client, (r) => r);
@@ -276,7 +210,6 @@ try {
   };
   const source = await findWindow();
   if (!source) throw new Error('Could not find the synthetic window. No other source may be captured.');
-  check('synthetic window appears in the picker', !!source, source);
   const beforePreview = alice.mark();
   await alice.run(`share ${source}`);
   check('Alice starts sharing', await alice.until(() => alice.call?.share === 'on'), alice.call?.share);
@@ -297,8 +230,8 @@ try {
     check(`${client.name} watches the screen and decrypts pixels`, magenta(frame?.rgb), frame);
   }
   const marks = [alice.mark(), wendy.mark()];
-  await bob.run(`say ${room} estou vendo a partida`);
-  const heard = (client, from) => client.wait((e) => e.e === 'message' && e.text === 'estou vendo a partida', 20000, from);
+  await bob.run(`say ${room} I am watching the match`);
+  const heard = (client, from) => client.wait((e) => e.e === 'message' && e.text === 'I am watching the match', 20000, from);
   check('chat stays usable while sharing', (await heard(alice, marks[0])) && (await heard(wendy, marks[1])), {});
 
   console.log('--- Carol joins late');
@@ -374,12 +307,11 @@ try {
   await alice.run('leave');
 
   console.log('--- open community voice room without encryption');
-  const community = (await alice.run('community clube')).room;
+  const community = (await alice.run('community club')).room;
   await alice.run(`invite ${community} ${wendy.id}`);
-  await wendy.until(() => wendy.last('rooms') && true);
   await sleep(2000);
   await wendy.run(`accept ${community}`);
-  const voiceRoom = () => alice.last('rooms')?.rooms.find((r) => r.name === 'Sala de voz');
+  const voiceRoom = () => alice.last('rooms')?.rooms.find((r) => r.name === 'Voice room');
   await alice.until(voiceRoom);
   const voice = voiceRoom().id;
   await sleep(2000);
@@ -612,11 +544,11 @@ try {
   const took = (Date.now() - out) / 1000;
   check('sign-out leaves the call first', alice.call.room === null && left && took < 6, { seconds: took });
 } catch (error) {
-  failures += 1;
+  fail();
   console.log(error);
 } finally {
-  await browser?.close().catch(error => { failures++; console.error(error.message); });
-  await dispose(children).catch(error => { failures++; console.error(error.message); });
+  await browser?.close().catch(error => { fail(); console.error(error.message); });
+  await dispose(children).catch(error => { fail(); console.error(error.message); });
   http.close();
   proxy?.close();
   console.log(`${failures ? 'FAILED' : 'OK'}: ${failures} failure(s)`);

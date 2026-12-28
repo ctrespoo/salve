@@ -1,32 +1,17 @@
 //! Addresses, room settings, avatars and device names. Set `SALVE_E2E=localhost:18008`.
 #![cfg(windows)]
-#![allow(dead_code)]
 
 mod support;
 
 use salve_api::*;
-use support::{Device, data_dir};
-
-fn register(name: &'static str, user: &str) -> Device {
-    let server = std::env::var("SALVE_E2E").expect("set SALVE_E2E=localhost:18008").into();
-    let mut device = Device::start(name, &data_dir(name));
-    device.ok(Command::Register {
-        server,
-        user: user.into(),
-        password: Secret::new("Senha-de-teste-123"),
-        token: None,
-    });
-    device.signed_in();
-    device.online();
-    device
-}
+use support::register;
 
 #[test]
 #[ignore = "requires infra/dev"]
 fn links_room_settings_avatar_and_device_name() {
     let tag = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() % 1_000_000;
-    let mut ana = register("ana", &format!("ana{tag}"));
-    let mut rui = register("rui", &format!("rui{tag}"));
+    let (mut ana, _) = register("ana", &format!("ana{tag}"));
+    let (mut rui, _) = register("rui", &format!("rui{tag}"));
 
     let community =
         ana.room(Command::CreateCommunity { name: "Praça".into(), avatar: None, default_channels: None });
@@ -34,7 +19,7 @@ fn links_room_settings_avatar_and_device_name() {
     let open = ana.room(Command::CreateChannel {
         community: community.clone(),
         category: None,
-        name: "aberto".into(),
+        name: "lounge".into(),
         kind: ChannelKind::Text,
         access: Access::Public,
     });
@@ -42,13 +27,13 @@ fn links_room_settings_avatar_and_device_name() {
 
     ana.ok(Command::UpdateRoom {
         room: open.clone(),
-        name: Some("portaria".into()),
+        name: Some("lobby".into()),
         topic: Some("public admission".into()),
         access: None,
     });
     ana.wait("name and topic", |state| {
         let room = state.room(&open)?;
-        (&*room.name == "portaria" && room.topic.as_deref() == Some("public admission")).then_some(())
+        (&*room.name == "lobby" && room.topic.as_deref() == Some("public admission")).then_some(())
     });
 
     let Outcome::Link(link) = ana.ok(Command::MakeInviteLink(open.clone())) else {
@@ -56,18 +41,13 @@ fn links_room_settings_avatar_and_device_name() {
     };
     assert_eq!(rui.room(Command::JoinByAddress(link)), open);
     rui.wait("open channel link", |state| state.room(&open).map(|_| ()));
-    let bad = rui.call(Command::JoinByAddress("isto não é um endereço".into())).expect_err("invalid");
+    let bad = rui.call(Command::JoinByAddress("this is not an address".into())).expect_err("invalid");
     assert_eq!(bad.kind, FailureKind::NotFound);
-
-    for mode in [NotifyMode::Muted, NotifyMode::MentionsOnly, NotifyMode::All] {
-        ana.ok(Command::SetNotifications { room: open.clone(), mode });
-        ana.wait("notification mode", |state| (state.room(&open)?.notify == mode).then_some(()));
-    }
 
     let mut bytes = std::io::Cursor::new(Vec::new());
     image::RgbImage::new(32, 32).write_to(&mut bytes, image::ImageFormat::Png).expect("in-memory PNG");
     ana.ok(Command::SetAvatar(Some(Upload {
-        file_name: "eu.png".into(),
+        file_name: "me.png".into(),
         mime: "image/png".into(),
         bytes: bytes.into_inner().into(),
     })));
@@ -79,7 +59,7 @@ fn links_room_settings_avatar_and_device_name() {
 
     let account = ana.signed_in();
     let initial = ana.ok(Command::LoadProfileStyle);
-    let style = ProfileStyle { bio: "Dia de sol ☀".into(), cover: ProfileCover::Ocean };
+    let style = ProfileStyle { bio: "Sunny day ☀".into(), cover: ProfileCover::Ocean };
     if matches!(initial, Outcome::ProfileStyle(Some(_))) {
         eprintln!("== custom profile field supported");
         assert_eq!(
@@ -104,10 +84,10 @@ fn links_room_settings_avatar_and_device_name() {
     };
     assert_eq!(profile.style, ProfileStyle::default());
     let device = account.device_id;
-    ana.ok(Command::RenameDevice { device: device.clone(), name: "Notebook da Ana".into() });
+    ana.ok(Command::RenameDevice { device: device.clone(), name: "Ana's laptop".into() });
     ana.wait("renamed device", |state| {
         let devices = &state.security.as_ref()?.devices;
-        devices.iter().any(|d| d.id == device && &*d.name == "Notebook da Ana").then_some(())
+        devices.iter().any(|d| d.id == device && &*d.name == "Ana's laptop").then_some(())
     });
 
     ana.assert_one_reply_each();

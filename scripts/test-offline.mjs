@@ -1,13 +1,10 @@
 // Test the generated, scoped worker with the full WebAssembly bundle under a Pages subpath.
 import { strict as assert } from 'node:assert';
-import { base, chromium, overrides, server } from './test-server.mjs';
+import { base, launch, overrides, server } from './test-server.mjs';
 
 let browser;
 try {
-  browser = await chromium.launch({
-    channel: process.env.BROWSER_CHANNEL || 'msedge',
-    args: ['--enable-unsafe-swiftshader', '--disable-features=Vulkan', '--mute-audio'],
-  });
+  browser = await launch('--enable-unsafe-swiftshader', '--disable-features=Vulkan', '--mute-audio');
   const context = await browser.newContext({locale:'en-US', serviceWorkers:'allow'});
   const app = base + 'web/';
   await context.route('**/*', route => {

@@ -30,7 +30,7 @@ impl Section {
     }
 }
 
-fn symbol(channel: &Channel) -> &'static str {
+pub(super) fn symbol(channel: &Channel) -> &'static str {
     match channel.kind {
         ChannelKind::Text => "hash",
         ChannelKind::Announcements => "megaphone",

@@ -99,14 +99,6 @@ pub(crate) struct Open {
     task: RefCell<Option<AbortHandle>>,
 }
 
-impl Drop for Open {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get_mut().take() {
-            task.abort();
-        }
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Timelines {
     open: RefCell<HashMap<OwnedRoomId, Rc<Open>>>,
@@ -653,7 +645,7 @@ async fn snapshot(
     let newer = if open.view.focus().is_some() { open.newer.borrow().clone() } else { History::Complete };
     let me = session.client.user_id();
     let can_redact = match me {
-        Some(me) => rooms::power_levels(room).await.user_can_redact_event_of_other(me),
+        Some(me) => room.power_levels_or_default().await.user_can_redact_event_of_other(me),
         None => false,
     };
     let online = session.online.get();
@@ -666,17 +658,13 @@ async fn snapshot(
     let receipts::Readers { counts: readers, mut anchors } =
         positions.resolve(session, room, open, &items).await;
 
-    let ids: HashMap<&matrix_sdk::ruma::EventId, &str> = items
-        .iter()
-        .filter_map(|item| Some((item.as_event()?.event_id()?, item.unique_id().0.as_str())))
-        .collect();
-
     let mut translated = Vec::with_capacity(items.len());
     let mut next_cache = HashMap::with_capacity(items.len());
     let mut missing = Vec::new();
     // SDK thread pagination inserts the root when /relations has no next
     // token. It may still return false for reached_start on a filled gap.
-    let mut reached_start = matches!(&open.view, View::Thread(root) if ids.contains_key::<EventId>(root));
+    let mut reached_start = matches!(&open.view, View::Thread(root)
+        if items.iter().any(|item| item.as_event().and_then(EventTimelineItem::event_id) == Some(&**root)));
     let pending = queue::pending(room).await;
     let leaving = match me {
         Some(me) => reaction::leaving(room, me, &pending).await,
@@ -750,7 +738,6 @@ async fn snapshot(
                     session,
                     room,
                     items: &items,
-                    ids: &ids,
                     online,
                     can_redact,
                     blocked,
@@ -787,7 +774,7 @@ async fn snapshot(
                 Arc::make_mut(message).read_by = anchor.unwrap_or_default();
             }
         }
-        // Keep pending sends last, in queue order.
+        // Pending sends come last in queue order, so this blocks only those behind the rejected one.
         if let Some(event) = item.as_event()
             && matches!(event.send_state(), Some(EventSendState::SendingFailed { is_recoverable: false, .. }))
         {
@@ -825,7 +812,6 @@ struct Context<'a> {
     session: &'a Session,
     room: &'a SdkRoom,
     items: &'a Vector<Arc<SdkItem>>,
-    ids: &'a HashMap<&'a matrix_sdk::ruma::EventId, &'a str>,
     online: bool,
     can_redact: bool,
     blocked: bool,
@@ -892,10 +878,7 @@ impl Context<'_> {
                 }
             }
             TimelineItemContent::ProfileChange(change) => match change.displayname_change() {
-                Some(name) => Notice::NameChanged {
-                    old: name.old.as_deref().map(Into::into),
-                    new: name.new.as_deref().map(Into::into),
-                },
+                Some(name) => Notice::NameChanged { new: name.new.as_deref().map(Into::into) },
                 None => Notice::AvatarChanged,
             },
             TimelineItemContent::OtherState(state) => state_notice(state.content())?,
@@ -1137,7 +1120,6 @@ impl Context<'_> {
     }
 
     async fn reply(&self, event_id: OwnedEventId, details: &TimelineDetails<Box<EmbeddedEvent>>) -> Reply {
-        let id = self.ids.get(&*event_id).map_or(event_id.as_str(), |id| id);
         let original = match details {
             TimelineDetails::Ready(original) => Some(original),
             _ => None,
@@ -1147,7 +1129,6 @@ impl Context<'_> {
             None => None,
         };
         Reply {
-            id: MessageId::new(id),
             event: salve_api::EventId::new(event_id.as_str()),
             sender: original.map(|original| self.sender(&original.sender, &original.sender_profile)),
             preview,
@@ -1280,10 +1261,9 @@ fn state_notice(change: &AnyOtherStateEventContentChange) -> Option<Notice> {
     Some(match change {
         State::RoomCreate(_) => Notice::Created,
         State::RoomEncryption(_) => Notice::EncryptionEnabled,
-        State::RoomName(StateEventContentChange::Original { content, prev_content }) => Notice::RoomRenamed {
-            old: prev_content.as_ref().and_then(|previous| previous.name.as_deref()).map(Into::into),
-            new: content.name.as_str().into(),
-        },
+        State::RoomName(StateEventContentChange::Original { content, .. }) => {
+            Notice::RoomRenamed { new: content.name.as_str().into() }
+        }
         State::RoomTopic(StateEventContentChange::Original { content, .. }) => {
             Notice::TopicChanged(content.topic.as_str().into())
         }
@@ -1361,7 +1341,7 @@ mod tests {
             sender: Person { id: PersonId::new("@ana:x"), name: "Ana".into(), avatar: None },
             mine,
             timestamp_ms: 0,
-            body: Body::Text("oi".into()),
+            body: Body::Text("hi".into()),
             reply_to: None,
             thread: None,
             reactions: Arc::default(),

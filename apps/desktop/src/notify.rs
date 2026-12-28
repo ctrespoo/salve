@@ -22,7 +22,7 @@ use windows::{
 };
 
 /// Taskbar and notification identity. The installer writes the same one to the shortcuts.
-const IDENTITY: &str = "Salve.Desktop";
+pub(crate) const IDENTITY: &str = "Salve.Desktop";
 /// Keep earlier toasts alive to handle clicks on them.
 const KEPT: usize = 20;
 

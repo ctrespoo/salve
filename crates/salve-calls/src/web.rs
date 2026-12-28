@@ -89,26 +89,6 @@ extern "C" {
     ) -> Result<(), JsValue>;
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum Source {
-    Microphone,
-    Camera,
-    Screen,
-    ScreenAudio,
-}
-
-impl From<Source> for TrackSource {
-    fn from(source: Source) -> Self {
-        match source {
-            Source::Microphone => Self::Microphone,
-            Source::Camera => Self::Camera,
-            Source::Screen => Self::Screen,
-            Source::ScreenAudio => Self::ScreenAudio,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Kind {
@@ -193,7 +173,7 @@ enum Wire {
         connection: String,
         participant: String,
         track: String,
-        source: Source,
+        source: TrackSource,
         muted: bool,
         encrypted: bool,
     },
@@ -201,12 +181,12 @@ enum Wire {
         connection: String,
         participant: String,
         track: String,
-        source: Source,
+        source: TrackSource,
     },
     TrackMuted {
         participant: String,
         track: String,
-        source: Source,
+        source: TrackSource,
         muted: bool,
     },
     VoiceActivity {
@@ -319,7 +299,7 @@ fn translate(wire: Wire, speaking: &mut Speaking) -> Option<EngineEvent> {
                 connection: connection(&id),
                 participant: participant(&who),
                 track: TrackId::new(track),
-                source: source.into(),
+                source,
                 muted,
                 encrypted,
             }
@@ -329,13 +309,13 @@ fn translate(wire: Wire, speaking: &mut Speaking) -> Option<EngineEvent> {
                 connection: connection(&id),
                 participant: participant(&who),
                 track: TrackId::new(track),
-                source: source.into(),
+                source,
             }
         }
         Wire::TrackMuted { participant: who, track, source, muted } => EngineEvent::TrackMuted {
             participant: participant(&who),
             track: TrackId::new(track),
-            source: source.into(),
+            source,
             muted,
         },
         Wire::VoiceActivity { track, active } => {

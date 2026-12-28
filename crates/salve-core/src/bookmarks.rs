@@ -24,7 +24,7 @@ const PAGE: usize = 20;
 
 #[derive(Clone, Default, Deserialize, Serialize, EventContent)]
 #[ruma_event(type = "io.github.ctrespoo.salve.bookmarks", kind = RoomAccountData)]
-struct BookmarksEventContent {
+pub(crate) struct BookmarksEventContent {
     events: Vec<OwnedEventId>,
 }
 
@@ -48,7 +48,11 @@ impl BookmarksEventContent {
         Ok(true)
     }
 
-    fn page(&self, from: Option<&str>) -> Result<(&[OwnedEventId], Option<Arc<str>>)> {
+    pub(crate) fn page(
+        &self,
+        from: Option<&str>,
+        size: usize,
+    ) -> Result<(&[OwnedEventId], Option<Arc<str>>)> {
         let start = match from {
             None => 0,
             Some(cursor) => self
@@ -57,12 +61,12 @@ impl BookmarksEventContent {
                 .position(|e| e.as_str() == cursor)
                 .ok_or_else(|| error::not_found("Bookmark page changed"))?,
         };
-        let end = (start + PAGE).min(self.events.len());
+        let end = (start + size).min(self.events.len());
         Ok((&self.events[start..end], self.events.get(end).map(|e| e.as_str().into())))
     }
 }
 
-async fn local(room: &Room) -> Result<BookmarksEventContent> {
+pub(crate) async fn local(room: &Room) -> Result<BookmarksEventContent> {
     let raw = room.account_data_static::<BookmarksEventContent>().await.map_err(error::sdk)?;
     let Some(raw) = raw else { return Ok(BookmarksEventContent::default()) };
     let mut bookmarks = raw.deserialize().map_err(error::storage)?.content;
@@ -70,17 +74,16 @@ async fn local(room: &Room) -> Result<BookmarksEventContent> {
     Ok(bookmarks)
 }
 
-/// Saved references in this room, newest choice first.
-pub(crate) async fn saved(room: &Room) -> Result<Arc<[EventId]>> {
-    Ok(local(room).await?.events.iter().map(|event| EventId::new(event.as_str())).collect())
-}
-
-/// [`saved`] for the chat list, which stays usable when the bookmarks cannot be read.
+/// Saved references for the chat list, newest choice first. Empty when they cannot be read,
+/// so the list stays usable.
 pub(crate) async fn snapshot(room: &Room) -> Arc<[EventId]> {
-    saved(room).await.unwrap_or_else(|failure| {
-        log::warn!(error:? = failure; "Could not read saved messages");
-        Arc::default()
-    })
+    match local(room).await {
+        Ok(bookmarks) => bookmarks.events.iter().map(|event| EventId::new(event.as_str())).collect(),
+        Err(failure) => {
+            log::warn!(error:? = failure; "Could not read saved messages");
+            Arc::default()
+        }
+    }
 }
 
 impl Session {
@@ -122,7 +125,7 @@ impl Session {
     pub(crate) async fn load_bookmarks(&self, id: &RoomId, from: Option<&str>) -> Result<Outcome> {
         let room = self.room(id)?;
         let bookmarks = local(&room).await?;
-        let (page, next) = bookmarks.page(from)?;
+        let (page, next) = bookmarks.page(from, PAGE)?;
         let items = self.resolve_messages(&room, page.iter()).await;
         Ok(Outcome::Messages(FoundMessages { items: items.into(), next }))
     }
@@ -144,13 +147,13 @@ mod tests {
             list.update(id(CAPACITY), true).unwrap_err().kind,
             FailureKind::BookmarkLimit { .. }
         ));
-        let (first, cursor) = list.page(None).unwrap();
+        let (first, cursor) = list.page(None, PAGE).unwrap();
         assert_eq!(first.len(), PAGE);
         assert_eq!(first[0], id(CAPACITY - 1));
-        let (next, _) = list.page(cursor.as_deref()).unwrap();
+        let (next, _) = list.page(cursor.as_deref(), PAGE).unwrap();
         assert_eq!(next[0], id(CAPACITY - PAGE - 1));
         assert!(list.update(id(CAPACITY - PAGE - 1), false).unwrap());
-        assert!(list.page(cursor.as_deref()).is_err());
+        assert!(list.page(cursor.as_deref(), PAGE).is_err());
         assert!(!list.update(id(CAPACITY - PAGE - 1), false).unwrap());
         assert!(list.update(id(CAPACITY), true).unwrap());
         assert_eq!(list.events.last(), Some(&id(0)));

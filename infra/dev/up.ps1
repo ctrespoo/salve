@@ -42,7 +42,6 @@ Set-Content -LiteralPath (Join-Path $dir '.data\livekit.pid') -Value $process.Id
 
 if ($Mas) {
     $data = Join-Path $dir '.data'
-    New-Item -ItemType Directory -Force $data | Out-Null
     $generated = wslc run --rm ghcr.io/element-hq/matrix-authentication-service:latest config generate
     if ($LASTEXITCODE -ne 0) { throw 'mas-cli config generate failed' }
     [IO.File]::WriteAllLines((Join-Path $data 'mas.yaml'), $generated)

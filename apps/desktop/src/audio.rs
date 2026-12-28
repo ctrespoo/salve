@@ -97,22 +97,16 @@ pub struct Audio {
     volume: Cell<f32>,
 }
 
-impl Default for Audio {
-    fn default() -> Self {
-        Self {
+impl Audio {
+    pub fn new() -> Self {
+        let audio = Self {
             selected: RefCell::default(),
             output: RefCell::default(),
             sounds: RefCell::default(),
             voice: RefCell::default(),
             speed: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             volume: Cell::new(1.0),
-        }
-    }
-}
-
-impl Audio {
-    pub fn new() -> Self {
-        let audio = Self::default();
+        };
         // Open the device early to avoid delaying the first sound.
         audio.follow_device();
         audio
@@ -226,12 +220,11 @@ impl Audio {
         }
     }
 
-    pub fn play_voice(&self, id: &str, mime: &str, bytes: Arc<[u8]>, from_ms: u64) {
+    pub fn play_voice(&self, id: &str, mime: &str, bytes: Arc<[u8]>, mut from_ms: u64) {
         self.voice.borrow_mut().take();
         let Some(player) = self.connect() else {
             return log::warn!("No output available for playback");
         };
-        let mut from_ms = from_ms;
         let pace = Arc::new(Pace::new(Arc::clone(&self.speed)));
         if is_ogg_opus(&bytes) {
             match OpusSource::new(Arc::clone(&bytes), from_ms) {
@@ -323,7 +316,7 @@ mod tests {
         let file: Arc<[u8]> = encoder.finish().unwrap().into();
         let wait = || std::thread::sleep(Duration::from_secs(1));
         let position = || audio.voice_status().unwrap().position_ms;
-        audio.play_voice("voz", "audio/ogg", file, 0);
+        audio.play_voice("voice", "audio/ogg", file, 0);
         wait();
         let normal = position();
         assert!((700..1_300).contains(&normal), "{normal}");
@@ -331,8 +324,13 @@ mod tests {
         wait();
         let fast = position() - normal;
         assert!((1_600..2_400).contains(&fast), "{fast}");
-        // Falling back to the default output preserves the playback position.
-        audio.set_output_device(Some("nenhum"));
+        let broken = || audio.output.borrow().as_ref().unwrap().broken.load(Ordering::Relaxed);
+        let fail = || audio.output.borrow().as_ref().unwrap().broken.store(true, Ordering::Relaxed);
+        // A failed output is reopened, on the default because the selected one does not exist, and playback
+        // keeps its position.
+        fail();
+        audio.set_output_device(Some("missing"));
+        assert!(!broken());
         audio.set_output_device(None);
         audio.pause_voice();
         assert!(position() >= normal + fast - 100);
@@ -342,8 +340,6 @@ mod tests {
         wait();
         assert!(position() > paused);
         // A failed output is replaced when playback resumes, and while it is playing.
-        let broken = || audio.output.borrow().as_ref().unwrap().broken.load(Ordering::Relaxed);
-        let fail = || audio.output.borrow().as_ref().unwrap().broken.store(true, Ordering::Relaxed);
         audio.pause_voice();
         fail();
         audio.resume_voice();

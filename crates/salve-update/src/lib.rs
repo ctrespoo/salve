@@ -6,7 +6,7 @@
 //!
 //! ```ignore
 //! let updates = salve_update::bootstrap();
-//! // Poll every 50 ms from the splash screen until Done.
+//! // Poll every 60 ms from the splash screen until Done.
 //! match updates.startup_step() {
 //!     StartupStep::Checking | StartupStep::Downloading { .. } => { /* show progress */ }
 //!     StartupStep::Restarting => updates.restart_and_apply(),

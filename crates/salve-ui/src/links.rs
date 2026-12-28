@@ -224,8 +224,8 @@ mod tests {
 
     #[test]
     fn links_to_spaces_aliases_and_events_remain_distinct() {
-        let community = room_link("https://matrix.to/#/%21laje%3Atest?via=test").unwrap();
-        assert!(matches!(community.address, Address::Id(id) if id.as_str() == "!laje:test"));
+        let community = room_link("https://matrix.to/#/%21rooftop%3Atest?via=test").unwrap();
+        assert!(matches!(community.address, Address::Id(id) if id.as_str() == "!rooftop:test"));
         assert!(community.event.is_none());
         let room = room_link("https://matrix.to/#/%23musica%3Atest").unwrap();
         assert!(matches!(room.address, Address::Alias(alias) if alias.as_str() == "#musica:test"));
@@ -237,10 +237,10 @@ mod tests {
     #[test]
     fn only_room_links_are_shareable_as_web_invitations() {
         let base = "https://example.org/salve/web/";
-        let url = "https://matrix.to/#/%23laje%3Atest?via=test";
+        let url = "https://matrix.to/#/%23rooftop%3Atest?via=test";
         assert_eq!(
             web_invite(base, url).as_deref(),
-            Some("https://example.org/salve/web/#/%23laje%3Atest?via=test")
+            Some("https://example.org/salve/web/#/%23rooftop%3Atest?via=test")
         );
         let web = web_invite(base, url).unwrap();
         assert_eq!(resolve_room(Some(base), &web).unwrap().1.as_deref(), Some(url));
@@ -254,7 +254,7 @@ mod tests {
             "https://matrix.to/#/%0A!room",
             "https://matrix.to.invalid/#/!room",
             "https://matrix.to/#/!room%0d",
-            "matrix:roomid/laje:test",
+            "matrix:roomid/rooftop:test",
         ] {
             assert!(web_invite(base, url).is_none());
         }
@@ -298,7 +298,7 @@ mod tests {
             user.as_str(),
             &format!("See {link}"),
             &format!("{link}\nhttps://example.org"),
-            "https://matrix.to/#/!laje:example.org",
+            "https://matrix.to/#/!rooftop:example.org",
             "https://matrix.to/#/@bad%0A:example.org",
             "https://matrix.to.invalid/#/@bia:example.org",
             "[Bia](https://matrix.to/#/@other:example.org)",
@@ -310,11 +310,11 @@ mod tests {
     #[test]
     fn matrix_permalinks() {
         for url in [
-            "https://matrix.to/#/!cafe:test/$bolo",
-            "https://matrix.to/#/%21cafe%3Atest/%24bolo?via=test",
-            "matrix:roomid/cafe:test/e/bolo",
+            "https://matrix.to/#/!coffee:test/$cake",
+            "https://matrix.to/#/%21coffee%3Atest/%24cake?via=test",
+            "matrix:roomid/coffee:test/e/cake",
         ] {
-            assert_eq!(message_link(url), Some((RoomId::new("!cafe:test"), EventId::new("$bolo"))))
+            assert_eq!(message_link(url), Some((RoomId::new("!coffee:test"), EventId::new("$cake"))))
         }
         for url in [
             "https://matrix.to.evil/#/!x/$y",

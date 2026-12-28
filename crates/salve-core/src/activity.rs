@@ -59,13 +59,7 @@ impl Session {
                 })
             })
             .buffered(PARALLEL);
-        futures_util::pin_mut!(results);
-        let mut items = Vec::with_capacity(PAGE as usize);
-        while let Some(value) = results.next().await {
-            if let Some(item) = value {
-                items.push(item);
-            }
-        }
+        let items: Vec<_> = results.filter_map(std::future::ready).collect().await;
         let next =
             page.next_token.filter(|v| !v.is_empty() && Some(v.as_str()) != from.as_deref()).map(Into::into);
         Ok(Outcome::Activity(ActivityPage { items: items.into(), next }))

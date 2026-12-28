@@ -1,6 +1,6 @@
 // Smoke test the production files under a GitHub Pages project path.
 import { strict as assert } from 'node:assert';
-import { base, chromium, server } from './test-server.mjs';
+import { base, launch, server } from './test-server.mjs';
 
 // Layout and tap coordinates are in CSS pixels. The drawing buffer must
 // follow devicePixelRatio even if devicePixelContentBoxSize reports CSS pixels.
@@ -44,10 +44,7 @@ async function checkDensity(browser, width, height, density) {
 
 let browser;
 try {
-  browser = await chromium.launch({
-    channel: process.env.BROWSER_CHANNEL || 'msedge', headless:true,
-    args:['--enable-unsafe-swiftshader', '--disable-features=Vulkan'],
-  });
+  browser = await launch('--enable-unsafe-swiftshader', '--disable-features=Vulkan');
   // Static previews, search engines and visitors without JavaScript see the same fallback.
   const staticPage = await browser.newPage({javaScriptEnabled:false, locale:'en-US'});
   await staticPage.goto(base);

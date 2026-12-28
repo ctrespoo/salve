@@ -15,7 +15,7 @@ use matrix_sdk::{
         room::{JoinRuleKind, RoomType},
     },
 };
-use salve_api::{DirectoryAction, DirectoryPage, DirectoryRoom, Outcome, RoomId, UserId};
+use salve_api::{DirectoryAction, DirectoryPage, DirectoryRoom, Outcome, RoomId, UserId, disguises_text};
 use std::sync::Arc;
 
 const LIMIT: u32 = 16;
@@ -24,13 +24,7 @@ fn label(text: &str, max: usize) -> Arc<str> {
     text.trim()
         .chars()
         .take(max)
-        .map(|c| {
-            if c.is_control() || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
-                ' '
-            } else {
-                c
-            }
-        })
+        .map(|c| if disguises_text(c) { ' ' } else { c })
         .collect::<String>()
         .trim()
         .into()

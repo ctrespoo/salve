@@ -59,7 +59,6 @@ export class Bridge {
     this.meters = new VoiceMeters();
     this.processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
     this.selected = { audioinput: null, audiooutput: null, videoinput: null };
-    this.senderIndex = 0;
     this.#reset();
   }
 
@@ -88,18 +87,10 @@ export class Bridge {
     return [...this.links.values()].find((link) => link.publish && link.connected);
   }
 
-  // Connections
-
   connect(id, url, token, publish, encrypted) {
     this.#drop(id, null);
     this.#audioContext();
-    const options = {
-      adaptiveStream: false,
-      dynacast: false,
-      webAudioMix: { audioContext: this.audio },
-      publishDefaults: { stopMicTrackOnMute: true },
-      stopLocalTrackOnUnpublish: true,
-    };
+    const options = { webAudioMix: { audioContext: this.audio } };
     const link = { id, publish, encrypted, worker: null, connected: false, meters: new Map() };
     try {
       if (encrypted) {
@@ -236,7 +227,7 @@ export class Bridge {
       }
     });
     on(RoomEvent.LocalTrackPublished, (publication) => this.#localPublished(publication));
-    on(RoomEvent.LocalTrackUnpublished, (publication) => this.#localUnpublished(publication));
+    on(RoomEvent.LocalTrackUnpublished, (publication) => this.#removeVideo(publication.trackSid));
     on(RoomEvent.MediaDevicesChanged, () => this.refreshDevices());
     // Signaling loss counts as an interruption even while media continues. New state cannot arrive yet.
     const reconnecting = () => this.emit({ type: 'reconnecting', connection: link.id });
@@ -301,7 +292,6 @@ export class Bridge {
     if (!link) return;
     this.links.delete(id);
     for (const stop of link.meters.values()) stop();
-    link.meters.clear();
     for (const participant of link.room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) {
         for (const element of publication.track?.detach() ?? []) element.remove();
@@ -335,7 +325,6 @@ export class Bridge {
   #interruptShare() {
     const share = this.share;
     if (!share) return;
-    share.interrupted = true;
     // A copy still being published has no publication yet, so nothing else would stop it.
     for (const track of share.published) track.stop();
     share.published = [];
@@ -357,8 +346,6 @@ export class Bridge {
     this.onEvent = () => {};
     this.audio?.close().catch(() => {});
   }
-
-  // Media keys
 
   setKey(identity, index, bytes) {
     // Copy the wasm-bindgen memory view before the first await.
@@ -392,8 +379,6 @@ export class Bridge {
     return key ? this.#importKey(own, this.senderIndex, key) : this.keyQueue;
   }
 
-  // Local media
-
   #audioContext() {
     this.audio ??= new AudioContext();
     // Browsers may silently ignore this operation outside a user gesture.
@@ -411,8 +396,7 @@ export class Bridge {
 
   setMicrophoneProcessing(echoCancellation, noiseSuppression) {
     this.processing = { echoCancellation, noiseSuppression, autoGainControl: true };
-    const link = this.publishing;
-    link?.microphone?.configure(this.#microphoneConstraints());
+    this.publishing?.microphone?.configure(this.#microphoneConstraints());
   }
 
   setMicrophone(on) {
@@ -506,7 +490,7 @@ export class Bridge {
       suppressLocalAudioPlayback: false,
     });
     // Keep `media` as the capture source. Publish clones because a disconnect ends published tracks.
-    const share = { audio: 'none', media: [], published: [], track: null, interrupted: false };
+    const share = { audio: 'none', media: [], published: [], track: null };
     this.share = share;
     this.emit({ type: 'shareStarting' });
     this.#captured(share, capture, audio).catch((error) => {
@@ -618,12 +602,6 @@ export class Bridge {
     this.#applySenderKey();
   }
 
-  #localUnpublished(publication) {
-    this.#removeVideo(publication.trackSid);
-  }
-
-  // Incoming audio
-
   setWatching(track, watching) {
     for (const link of this.links.values()) {
       for (const participant of link.room.remoteParticipants.values()) {
@@ -665,8 +643,6 @@ export class Bridge {
     }
   }
 
-  // Device selection
-
   refreshDevices() {
     this.#devices().catch((error) => this.problem('unexpected', error));
   }
@@ -707,8 +683,6 @@ export class Bridge {
     // Treat 'default' as a preference when no device is selected. Some cameras lack a default device ID.
     await link.room.switchActiveDevice(kind, id ?? 'default', id !== null);
   }
-
-  // Video overlays
 
   #addVideo(id, track) {
     this.#removeVideo(id);

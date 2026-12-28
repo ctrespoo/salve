@@ -107,8 +107,7 @@ fn has_link(text: &str) -> bool {
             return false;
         };
         (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-            && url::Url::parse(token.trim_end_matches(['.', ',', ';', ':', '!', '?']))
-                .is_ok_and(|url| url.host_str().is_some())
+            && url::Url::parse(token.trim_end_matches(['.', ',', ';', ':', '!', '?'])).is_ok()
     })
 }
 
@@ -333,8 +332,7 @@ impl Session {
                 }
             };
             self.match_page(&room, &page.chunk, query, &mut edits, &mut items).await;
-            let end = page.end.filter(|end| from.as_ref() != Some(end));
-            from = end;
+            from = page.end.filter(|end| from.as_ref() != Some(end));
             if from.is_none() || items.len() >= ENOUGH {
                 break;
             }
@@ -432,7 +430,7 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::{Edits, Searches, fold, has_link, unavailable};
+    use super::{Edits, Searches, has_link, unavailable};
     use salve_api::{PreviewContent, RoomId};
 
     #[test]
@@ -496,10 +494,5 @@ mod tests {
         ] {
             assert!(!has_link(message), "{message}");
         }
-    }
-
-    #[test]
-    fn folding_ignores_case_and_accents() {
-        assert_eq!(fold("AÇÃO é Ótima"), "acao e otima");
     }
 }

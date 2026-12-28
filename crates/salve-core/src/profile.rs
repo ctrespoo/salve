@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn renders_a_known_cover_and_plain_text_or_falls_back() {
         for cover in ProfileCover::ALL {
-            let style = ProfileStyle { cover, bio: "Café, música e 🏄".into() };
+            let style = ProfileStyle { cover, bio: "Café, music and 🏄".into() };
             let value = encode(&style).unwrap();
             assert_eq!(parse(Some(&value)), style);
         }

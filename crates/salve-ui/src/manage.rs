@@ -291,9 +291,7 @@ impl Salve {
                                                         "trash-2",
                                                         t.remove_avatar,
                                                         move |s, _, cx| {
-                                                            if let Some(image) = s.form.preview.take() {
-                                                                image.remove_asset(cx)
-                                                            }
+                                                            s.drop_preview(cx);
                                                             s.form.photo = None;
                                                             s.form.remove_photo = saved_photo;
                                                         },
@@ -386,12 +384,7 @@ impl Salve {
                 ] {
                     let on = Some(value) == access;
                     let offered = match value {
-                        Access::Community => {
-                            on || self
-                                .communities
-                                .iter()
-                                .any(|c| c.categories.iter().any(|k| k.channels.iter().any(|v| v.id == *id)))
-                        }
+                        Access::Community => on || self.communities.iter().any(|c| c.has_channel(id)),
                         Access::InviteOnly | Access::Request => can_encrypt,
                         Access::Public => true,
                     };

@@ -11,7 +11,7 @@ window.start = (server) => {
 
 // Read the center pixel and frame count from the video element placed by the engine.
 window.sample = async (track, milliseconds = 1000) => {
-  window.harness.place(track, 0, new Float32Array());
+  window.harness.place(track);
   await new Promise((resolve) => setTimeout(resolve, 500));
   const video = document.querySelector(`video[data-salve="${track}"]`);
   if (!video || !video.videoWidth) return null;

@@ -50,11 +50,10 @@ use windows_sys::Win32::{
         },
     },
     Storage::Xps::PrintWindow,
-    UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow},
+    UI::WindowsAndMessaging::{
+        GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, PW_RENDERFULLCONTENT,
+    },
 };
-
-/// Include GPU-rendered content (`PW_RENDERFULLCONTENT`).
-const PW_RENDERFULLCONTENT: u32 = 2;
 
 /// Maximum outgoing frame rate.
 pub(super) const FPS: u32 = 60;
@@ -211,19 +210,19 @@ pub(super) fn sources() -> Result<Vec<ShareSource>, Failure> {
     Ok(screens.chain(windows).collect())
 }
 
-/// Downsample a BGRA thumbnail with `stride` bytes per row using nearest-neighbor sampling.
-fn shrink(data: &[u8], stride: usize, size: (u32, u32), max_width: u32, bgra: &mut Vec<u8>) -> (u32, u32) {
-    let width = max_width.min(size.0).max(1);
-    let height = (size.1 * width / size.0.max(1)).max(1);
-    bgra.clear();
+/// Downsample a BGRA bitmap to a thumbnail using nearest-neighbor sampling.
+fn shrink(data: &[u8], size: (u32, u32)) -> Frame {
+    let width = THUMBNAIL_WIDTH.min(size.0);
+    let height = (size.1 * width / size.0).max(1);
+    let mut bgra = Vec::new();
     for y in 0..height {
-        let row = (y * size.1 / height) as usize * stride;
+        let row = (y * size.1 / height) as usize * size.0 as usize * 4;
         for x in 0..width {
             let pixel = row + (x * size.0 / width) as usize * 4;
             bgra.extend_from_slice(&[data[pixel], data[pixel + 1], data[pixel + 2], 255]);
         }
     }
-    (width, height)
+    Frame { width, height, bgra: bgra.into(), sequence: 1 }
 }
 
 /// Render into a BGRA bitmap at the requested size using GDI to avoid waiting for a full capture session's
@@ -256,9 +255,7 @@ fn gdi_frame(width: i32, height: i32, draw: impl FnOnce(HDC) -> bool) -> Option<
                 let size = (width as u32, height as u32);
                 let data =
                     std::slice::from_raw_parts(bits.cast::<u8>(), size.0 as usize * size.1 as usize * 4);
-                let mut bgra = Vec::new();
-                let (width, height) = shrink(data, size.0 as usize * 4, size, THUMBNAIL_WIDTH, &mut bgra);
-                frame = Some(Frame { width, height, bgra: bgra.into(), sequence: 1 });
+                frame = Some(shrink(data, size));
             }
             SelectObject(context, previous);
         }
@@ -349,14 +346,13 @@ type Shared = Arc<Mutex<Latest>>;
 struct Flags {
     runtime: tokio::runtime::Handle,
     title: Arc<str>,
-    started: Started,
+    started: Option<Started>,
     latest: Shared,
     closed: Arc<AtomicBool>,
 }
 
 struct Handler {
     flags: Flags,
-    started: Option<Started>,
     source: Option<NativeVideoSource>,
     full: Option<I420Buffer>,
     clock: Instant,
@@ -373,12 +369,9 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = Failure;
 
     fn new(context: Context<Flags>) -> Result<Self, Failure> {
-        let mut flags = context.flags;
-        let started = std::mem::replace(&mut flags.started, Box::new(|_, _| {}));
         let now = Instant::now();
         Ok(Self {
-            flags,
-            started: Some(started),
+            flags: context.flags,
             source: None,
             full: None,
             clock: now,
@@ -472,7 +465,7 @@ impl Handler {
         // A newer frame replaces any kept one.
         self.pending = false;
         self.due = (self.due + Duration::from_secs(1) / FPS).max(Instant::now());
-        // Reallocate the buffer only on a window resize.
+        // Only downscaling keeps this buffer. At source size it moves into the outgoing frame.
         let mut i420 = match self.full.take() {
             Some(buffer) if (buffer.width(), buffer.height()) == size => buffer,
             _ => I420Buffer::new(size.0, size.1),
@@ -502,7 +495,7 @@ impl Handler {
         let _runtime = self.flags.runtime.enter();
         let source = self.source.get_or_insert_with(|| {
             let source = NativeVideoSource::new(VideoResolution { width, height }, true);
-            if let Some(started) = self.started.take() {
+            if let Some(started) = self.flags.started.take() {
                 started(source.clone(), Arc::clone(&self.flags.title));
             }
             source
@@ -553,7 +546,7 @@ fn run(
     let flags = |title: Arc<str>| Flags {
         runtime,
         title,
-        started,
+        started: Some(started),
         latest: Arc::clone(&latest),
         closed: Arc::clone(&closed),
     };
@@ -875,13 +868,12 @@ mod tests {
         let flags = Flags {
             runtime: runtime.handle().clone(),
             title: Arc::from(""),
-            started: Box::new(|_, _| {}),
+            started: None,
             latest: Arc::clone(&latest),
             closed: Arc::default(),
         };
         let mut handler = Handler {
             flags,
-            started: None,
             source: None,
             full: None,
             clock: now,

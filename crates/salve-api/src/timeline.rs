@@ -65,7 +65,6 @@ pub enum Notice {
     Banned(Person),
     Unbanned(Person),
     RoomRenamed {
-        old: Option<Arc<str>>,
         new: Arc<str>,
     },
     TopicChanged(Arc<str>),
@@ -77,7 +76,6 @@ pub enum Notice {
     Call(CallOutcome),
     /// `None` means the user has no custom display name.
     NameChanged {
-        old: Option<Arc<str>>,
         new: Option<Arc<str>>,
     },
     AvatarChanged,
@@ -261,7 +259,6 @@ pub struct Media {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Reply {
-    pub id: MessageId,
     pub event: EventId,
     pub sender: Option<Person>,
     /// `None` while the original message remains unloaded.

@@ -388,12 +388,12 @@ mod tests {
 
     #[test]
     fn what_salve_sends_comes_back_as_typed() {
-        for body in ["**oi** _tudo_", "- um\n- dois", "2 * 3 < 7 [x]", "`a_b` https://x.y/a_b", "a\nb"] {
+        for body in ["**hi** _all_", "- one\n- two", "2 * 3 < 7 [x]", "`a_b` https://x.y/a_b", "a\nb"] {
             let kind = MessageType::text_markdown(body);
             assert_eq!(text(&kind, Style::Markdown, &Names::new()).as_deref(), Some(body));
         }
-        let html = r#"oi <a href="https://matrix.to/#/@ana:x">@Ana Lima</a>"#;
-        assert_eq!(read("oi @Ana Lima", html), "oi @Ana Lima");
+        let html = r#"hi <a href="https://matrix.to/#/@ana:x">@Ana Lima</a>"#;
+        assert_eq!(read("hi @Ana Lima", html), "hi @Ana Lima");
     }
 
     #[test]
@@ -415,7 +415,7 @@ mod tests {
         let test = || {
             for tag in ["<b>", "<code><b>", "<pre><b>", "<a href=\"https://matrix.to/#/@ana:x\"><b>"] {
                 for depth in [1_900, 20_000] {
-                    read("x", &format!("{tag}{}fim", "<b>".repeat(depth)));
+                    read("x", &format!("{tag}{}end", "<b>".repeat(depth)));
                 }
             }
             read("x", "<ol start=\"4294967295\"><li>a</li><li>b</li></ol>");
@@ -441,13 +441,13 @@ mod tests {
 
     #[test]
     fn rich_html_becomes_markdown() {
-        let html = "<mx-reply><blockquote>antes</blockquote></mx-reply>\
-            <p>Veja 🎉:</p><ul><li>um</li><li><strong>dois</strong></li></ul>\
-            <pre><code class=\"language-rs\">let a = 1;\n</code></pre><blockquote><p>citado</p></blockquote>\
+        let html = "<mx-reply><blockquote>before</blockquote></mx-reply>\
+            <p>Look 🎉:</p><ul><li>one</li><li><strong>two</strong></li></ul>\
+            <pre><code class=\"language-rs\">let a = 1;\n</code></pre><blockquote><p>quoted</p></blockquote>\
             <p><a href=\"https://matrix.to/#/@ana:x\">@ana:x</a> *literal*</p>";
         assert_eq!(
-            read("Veja", html),
-            "Veja 🎉:\n\n- um\n- **dois**\n\n```rs\nlet a = 1;\n```\n\n> citado\n\n@Ana \\*literal\\*"
+            read("Look", html),
+            "Look 🎉:\n\n- one\n- **two**\n\n```rs\nlet a = 1;\n```\n\n> quoted\n\n@Ana \\*literal\\*"
         );
     }
 }

@@ -332,10 +332,8 @@ impl Salve {
                 };
                 let mut audio =
                     col().gap_2().bg(rgb(p.panel)).rounded(px(14.)).p_4().child(bold(t.game, 15., p.fg));
-                let mut has_audio = false;
                 for kind in [ShareAudio::Application, ShareAudio::System] {
                     if src.audio.contains(&kind) {
-                        has_audio = true;
                         audio = audio.child(self.toggle(
                             if kind == ShareAudio::Application { t.app_audio } else { t.system_audio },
                             self.audio == kind,
@@ -343,7 +341,7 @@ impl Salve {
                         ))
                     }
                 }
-                if !has_audio || self.audio == ShareAudio::None {
+                if self.audio == ShareAudio::None {
                     audio = audio.child(self.hint(format!(
                         "{} · {}",
                         t.game_none,

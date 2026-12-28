@@ -1,7 +1,7 @@
 //! Capture a program or all other computer audio via WASAPI process loopback on supported Windows 10 and
 //! later versions.
 
-use super::audio::RATE;
+use super::{audio::RATE, mixer::BLOCK};
 use salve_api::{Failure, FailureKind};
 use std::{
     collections::VecDeque,
@@ -55,7 +55,7 @@ impl Loopback {
         self.client.start_stream().map_err(failure)?;
         started();
         let mut bytes = VecDeque::new();
-        let mut block = [0_i16; 960];
+        let mut block = [0_i16; BLOCK];
         while !stop.load(Ordering::Relaxed) {
             let _ = event.wait_for_event(100);
             while capture.get_next_packet_size().map_err(failure)?.unwrap_or(0) > 0 {

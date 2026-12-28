@@ -443,7 +443,7 @@ impl Salve {
                     })
                 }
             }
-        } else if token.starts_with(':') && !q.is_empty() {
+        } else if !q.is_empty() {
             for e in ranked(&q).filter(|e| self.supported(e.glyph, cx)).take(5) {
                 list.push(Suggestion {
                     value: e.value(self.desk.tone).into(),

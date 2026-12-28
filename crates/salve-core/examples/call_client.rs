@@ -17,7 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dir = PathBuf::from(args.next().ok_or("provide a data directory")?);
     let (engine, events) = salve_calls::Engine::new();
     let connected = salve_core::start(Config {
-        app_name: "Salve (teste)".into(),
+        app_name: "Salve (test)".into(),
         client_uri: "https://salve.example/".parse()?,
         device_name: "Salve test".into(),
         data_dir: dir.join("stores"),

@@ -101,17 +101,13 @@ pub(super) fn listen(w: &Window, cx: &mut Cx) {
         // FileList is cleared when the event handler returns. Keep only the
         // handles and validate the entire selection before reading any data.
         let mut budget = AttachmentBudget::new(PlatformKind::Web);
-        let selected = if files.length() as usize > AttachmentBudget::MAX_FILES {
-            Err(budget.exceeded())
-        } else {
-            (0..files.length())
-                .map(|i| {
-                    let file = files.get(i).ok_or(FailureKind::Storage)?;
-                    budget.include(file.size() as u64)?;
-                    Ok(file)
-                })
-                .collect::<Result<Vec<_>, _>>()
-        };
+        let selected = (0..files.length())
+            .map(|i| {
+                let file = files.get(i).ok_or(FailureKind::Storage)?;
+                budget.include(file.size() as u64)?;
+                Ok(file)
+            })
+            .collect::<Result<Vec<_>, FailureKind>>();
         let app = app.clone();
         let view = view.clone();
         wasm_bindgen_futures::spawn_local(async move {

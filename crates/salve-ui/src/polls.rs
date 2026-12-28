@@ -162,7 +162,6 @@ impl Salve {
             .gap_2()
             .w(px(if small { 275. } else { 384. }))
             .max_w_full()
-            .min_w_0()
             .py_1()
             .child(row().gap_2().child(icon("poll", 18., p.accent)).child(bold(
                 if poll.closed { t.poll_closed } else { t.poll },

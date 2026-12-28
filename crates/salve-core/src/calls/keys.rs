@@ -169,7 +169,7 @@ mod tests {
             "type": EVENT_TYPE,
             "sender": "@a:x",
             "content": {
-                "room_id": "!sala:x",
+                "room_id": "!room:x",
                 "keys": { "index": 0, "key": "AAAAAAAAAAAAAAAAAAAAAA" },
                 "member": { "claimed_device_id": "DEV" },
             },

@@ -5,35 +5,10 @@ mod support;
 
 use salve_api::*;
 use std::sync::Arc;
-use support::{Device, data_dir};
-
-const PASSWORD: &str = "Senha-de-teste-123";
-
-fn server() -> Arc<str> {
-    std::env::var("SALVE_E2E").expect("set SALVE_E2E=localhost:18008").into()
-}
-
-fn register(name: &'static str, user: &str, dir: &support::DataDir) -> Device {
-    let mut device = Device::start(name, dir);
-    device.ok(Command::Register {
-        server: server(),
-        user: user.into(),
-        password: Secret::new(PASSWORD),
-        token: None,
-    });
-    device.signed_in();
-    device.online();
-    device
-}
-
-fn say(device: &mut Device, room: &RoomId, text: &str) {
-    device.ok(Command::SendText {
-        room: room.clone(),
-        text: text.into(),
-        mentions: Mentions::default(),
-        reply_to: None,
-    });
-}
+use support::{
+    Device, PASSWORD, Raw, channel_names, data_dir, png, register, register_at, request, say, server,
+    sign_in, step,
+};
 
 fn shared(device: &mut Device, room: &RoomId, filter: SharedFilter) -> FoundMessages {
     let Outcome::Messages(page) = device.ok(Command::BrowseShared { room: room.clone(), filter, from: None })
@@ -49,18 +24,6 @@ fn open(device: &mut Device, room: &RoomId) {
 
 fn see(device: &mut Device, room: &RoomId, text: &str) -> Message {
     device.wait(&format!("message {text:?}"), |state| state.text(room, text))
-}
-
-fn step(text: &str) {
-    println!("== {text}");
-}
-
-fn png(width: u32, height: u32) -> Vec<u8> {
-    let picture =
-        image::RgbImage::from_fn(width, height, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 128]));
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    picture.write_to(&mut bytes, image::ImageFormat::Png).expect("in-memory PNG");
-    bytes.into_inner()
 }
 
 #[test]
@@ -82,9 +45,9 @@ fn community_messages_media_moderation_and_recovery() {
         probe.call(Command::DiscoverProvider { server: "localhost:1".into() }).expect_err("closed port");
     assert!(matches!(missing.kind, FailureKind::ProviderNotFound | FailureKind::Offline), "{missing}");
 
-    let mut alice = register("alice", &alice_name, &alice_dir);
-    let mut bob = register("bob", &bob_name, &data_dir("bob"));
-    let mut carol = register("carol", &carol_name, &data_dir("carol"));
+    let mut alice = register_at("alice", &alice_name, &alice_dir).0;
+    let mut bob = register("bob", &bob_name).0;
+    let mut carol = register("carol", &carol_name).0;
     let alice_id = alice.signed_in().user_id;
     let bob_id = bob.signed_in().user_id;
     let carol_id = carol.signed_in().user_id;
@@ -93,7 +56,7 @@ fn community_messages_media_moderation_and_recovery() {
         .call(Command::SignInWithPassword {
             server: server(),
             user: alice_name.as_str().into(),
-            password: Secret::new("errada"),
+            password: Secret::new("wrong-password"),
         })
         .expect_err("incorrect password");
     assert_eq!(wrong.kind, FailureKind::WrongCredentials);
@@ -117,57 +80,45 @@ fn community_messages_media_moderation_and_recovery() {
 
     step("community, categories and channels");
     let community = alice.room(Command::CreateCommunity {
-        name: "Turma".into(),
-        avatar: Some(Upload {
-            file_name: "a.png".into(),
-            mime: "image/png".into(),
-            bytes: png(64, 64).into(),
-        }),
+        name: "Crew".into(),
+        avatar: Some(png(64, 64)),
         default_channels: Some(Default::default()),
     });
-    let channels = ["geral", "avisos", "Sala de voz"];
+    let channels = ["general", "announcements", "Voice room"];
     alice.wait("default channels", |state| {
         channels.iter().all(|name| state.channel(&community, name).is_some()).then_some(())
     });
-    let general = alice.state.channel(&community, "geral").expect("general").id.clone();
-    let announcements = alice.state.channel(&community, "avisos").expect("notifications").clone();
+    let general = alice.state.channel(&community, "general").expect("general").id.clone();
+    let announcements = alice.state.channel(&community, "announcements").expect("notifications").clone();
     assert_eq!(announcements.kind, ChannelKind::Announcements);
-    let voice = alice.state.channel(&community, "Sala de voz").expect("voice").clone();
+    let voice = alice.state.channel(&community, "Voice room").expect("voice").clone();
     assert_eq!(voice.kind, ChannelKind::Voice);
     let announcements = announcements.id;
 
-    let category = alice.room(Command::CreateCategory { community: community.clone(), name: "Jogos".into() });
+    let category = alice.room(Command::CreateCategory { community: community.clone(), name: "Games".into() });
     let clips = alice.room(Command::CreateChannel {
         community: community.clone(),
         category: Some(category.clone()),
-        name: "clipes".into(),
+        name: "clips".into(),
         kind: ChannelKind::Text,
         access: Access::Community,
     });
     let secret = alice.room(Command::CreateChannel {
         community: community.clone(),
         category: None,
-        name: "moderação".into(),
+        name: "moderation".into(),
         kind: ChannelKind::Text,
         access: Access::InviteOnly,
     });
     alice.wait("category and restricted channel", |state| {
         let found = state.community(&community)?;
-        let jogos = found.categories.iter().find(|c| c.id.as_ref() == Some(&category))?;
-        jogos.channels.iter().find(|c| c.id == clips)?;
-        state.channel(&community, "moderação").filter(|c| c.restricted)?;
+        let games = found.categories.iter().find(|c| c.id.as_ref() == Some(&category))?;
+        games.channels.iter().find(|c| c.id == clips)?;
+        state.channel(&community, "moderation").filter(|c| c.restricted)?;
         (found.avatar.is_some() && found.permissions.manage_channels).then_some(())
     });
-    let order: Vec<Arc<str>> = alice
-        .state
-        .community(&community)
-        .expect("community")
-        .categories
-        .iter()
-        .flat_map(|category| category.channels.iter().map(|channel| Arc::clone(&channel.name)))
-        .collect();
-    let order: Vec<&str> = order.iter().map(AsRef::as_ref).collect();
-    assert_eq!(order, ["geral", "avisos", "Sala de voz", "moderação", "clipes"]);
+    let order = channel_names(&alice, &community);
+    assert_eq!(order, ["general", "announcements", "Voice room", "moderation", "clips"]);
     let avatar = alice.state.community(&community).and_then(|c| c.avatar.clone()).expect("avatar");
     let Outcome::Media(bytes) = alice.ok(Command::LoadMedia(avatar)) else { panic!("media") };
     assert!(!bytes.is_empty());
@@ -183,7 +134,7 @@ fn community_messages_media_moderation_and_recovery() {
         });
         device.ok(Command::Join(community.clone()));
         device.wait("public channels", |state| {
-            ["geral", "avisos", "Sala de voz", "clipes"]
+            ["general", "announcements", "Voice room", "clips"]
                 .iter()
                 .all(|name| {
                     state.channel(&community, name).is_some_and(|c| c.access == ChannelAccess::Joined)
@@ -192,7 +143,9 @@ fn community_messages_media_moderation_and_recovery() {
         });
     }
     assert!(
-        bob.state.channel(&community, "moderação").is_none_or(|c| { c.access == ChannelAccess::NeedsInvite })
+        bob.state
+            .channel(&community, "moderation")
+            .is_none_or(|c| { c.access == ChannelAccess::NeedsInvite })
     );
     let denied = bob.call(Command::Join(secret)).expect_err("restricted channel");
     assert_eq!(denied.kind, FailureKind::PermissionDenied, "{denied}");
@@ -201,49 +154,49 @@ fn community_messages_media_moderation_and_recovery() {
     open(&mut alice, &general);
     open(&mut bob, &general);
     open(&mut carol, &general);
-    say(&mut alice, &general, "salve, turma");
-    let first = see(&mut bob, &general, "salve, turma");
+    say(&mut alice, &general, "hello, crew");
+    let first = see(&mut bob, &general, "hello, crew");
     let notification = bob.wait("notification", |state| {
-        state.notifications.iter().find(|n| n.content == PreviewContent::Text("salve, turma".into())).cloned()
+        state.notifications.iter().find(|n| n.content == PreviewContent::Text("hello, crew".into())).cloned()
     });
     assert_eq!(notification.room, general);
     bob.ok(Command::SendText {
         room: general.clone(),
-        text: "salve!".into(),
+        text: "hello!".into(),
         mentions: Default::default(),
         reply_to: first.event.clone(),
     });
-    let reply = see(&mut alice, &general, "salve!");
+    let reply = see(&mut alice, &general, "hello!");
     let quoted = reply.reply_to.expect("response");
-    assert_eq!(quoted.preview, Some(PreviewContent::Text("salve, turma".into())));
+    assert_eq!(quoted.preview, Some(PreviewContent::Text("hello, crew".into())));
     bob.ok(Command::ToggleReaction { room: general.clone(), message: first.id, key: "👍".into() });
     alice.wait("reaction", |state| {
         state
-            .text(&general, "salve, turma")?
+            .text(&general, "hello, crew")?
             .reactions
             .iter()
             .any(|r| &*r.key == "👍" && r.people.len() == 1 && !r.mine)
             .then_some(())
     });
-    let mine = see(&mut alice, &general, "salve, turma");
+    let mine = see(&mut alice, &general, "hello, crew");
     alice.ok(Command::EditMessage {
         room: general.clone(),
         message: mine.id.clone(),
-        text: "salve, galera".into(),
+        text: "hello, everyone".into(),
         mentions: Mentions::default(),
     });
-    let edited = see(&mut bob, &general, "salve, galera");
+    let edited = see(&mut bob, &general, "hello, everyone");
     assert!(edited.edited);
     alice.ok(Command::DeleteMessage { room: general.clone(), message: mine.id, reason: None });
     bob.wait("deletion", |state| state.messages(&general).any(|m| m.body == Body::Deleted).then_some(()));
     bob.ok(Command::MarkRead(general.clone()));
     bob.ok(Command::SetTyping { room: general.clone(), typing: true });
     alice.wait("typing", |state| state.typing.get(&general)?.iter().any(|p| p.id == bob_id).then_some(()));
-    say(&mut alice, &general, "lido?");
-    see(&mut bob, &general, "lido?");
+    say(&mut alice, &general, "read yet?");
+    see(&mut bob, &general, "read yet?");
     bob.ok(Command::MarkRead(general.clone()));
     alice.wait("read receipt", |state| {
-        matches!(state.text(&general, "lido?")?.delivery, Delivery::Read { by } if by >= 1).then_some(())
+        matches!(state.text(&general, "read yet?")?.delivery, Delivery::Read { by } if by >= 1).then_some(())
     });
 
     step("announcement channel");
@@ -251,20 +204,24 @@ fn community_messages_media_moderation_and_recovery() {
     let permissions =
         bob.wait("permissions", |state| state.room(&announcements).map(|room| room.permissions));
     assert!(!permissions.send, "{permissions:?}");
-    say(&mut bob, &announcements, "posso?");
+    say(&mut bob, &announcements, "may I?");
     bob.wait("rejected send", |state| {
-        matches!(state.text(&announcements, "posso?")?.delivery, Delivery::Failed(_)).then_some(())
+        matches!(state.text(&announcements, "may I?")?.delivery, Delivery::Failed(_)).then_some(())
     });
-    let refused = bob.state.text(&announcements, "posso?").expect("echo");
+    let refused = bob.state.text(&announcements, "may I?").expect("echo");
     bob.ok(Command::DiscardFailed { room: announcements.clone(), message: refused.id });
-    bob.wait("discarded", |state| state.text(&announcements, "posso?").is_none().then_some(()));
+    bob.wait("discarded", |state| state.text(&announcements, "may I?").is_none().then_some(()));
 
     step("media and voice");
-    let original: Arc<[u8]> = png(1600, 1200).into();
+    let original = png(1600, 1200).bytes;
     alice.ok(Command::SendFile {
         room: general.clone(),
-        file: Upload { file_name: "foto.png".into(), mime: "image/png".into(), bytes: Arc::clone(&original) },
-        caption: Some("olha isso".into()),
+        file: Upload {
+            file_name: "photo.png".into(),
+            mime: "image/png".into(),
+            bytes: Arc::clone(&original),
+        },
+        caption: Some("look at this".into()),
         reply_to: None,
     });
     let image = bob.wait("image", |state| {
@@ -274,7 +231,7 @@ fn community_messages_media_moderation_and_recovery() {
         })
     });
     assert_eq!((image.width, image.height), (Some(1600), Some(1200)));
-    assert_eq!(image.caption.as_deref(), Some("olha isso"));
+    assert_eq!(image.caption.as_deref(), Some("look at this"));
     let gallery = shared(&mut bob, &general, SharedFilter::PhotosAndVideos);
     assert!(gallery.items.iter().any(|v| v.attachment.as_deref() == Some(&image)));
     let Outcome::Media(full) = bob.ok(Command::LoadMedia(image.id)) else { panic!("media") };
@@ -287,7 +244,7 @@ fn community_messages_media_moderation_and_recovery() {
         room: general.clone(),
         recording: Recording {
             audio: Upload {
-                file_name: "voz.ogg".into(),
+                file_name: "voice.ogg".into(),
                 mime: "audio/ogg".into(),
                 bytes: vec![7; 4096].into(),
             },
@@ -313,7 +270,7 @@ fn community_messages_media_moderation_and_recovery() {
         .call(Command::SendFile {
             room: general.clone(),
             file: Upload {
-                file_name: "grande.bin".into(),
+                file_name: "large.bin".into(),
                 mime: "application/octet-stream".into(),
                 bytes: vec![0; 11 << 20].into(),
             },
@@ -344,17 +301,17 @@ fn community_messages_media_moderation_and_recovery() {
     alice.wait("Bob in the chat", |state| state.room(&direct).filter(|r| r.member_count == 2).map(|_| ()));
     open(&mut alice, &direct);
     open(&mut bob, &direct);
-    say(&mut alice, &direct, "segredo entre nós");
-    see(&mut bob, &direct, "segredo entre nós");
-    say(&mut bob, &direct, "guardado");
-    see(&mut alice, &direct, "guardado");
+    say(&mut alice, &direct, "our little secret");
+    see(&mut bob, &direct, "our little secret");
+    say(&mut bob, &direct, "kept");
+    see(&mut alice, &direct, "kept");
     assert_eq!(alice.room(Command::StartDirect(bob_id.clone())), direct, "reuse an existing chat");
     alice.ok(Command::SendFile {
         room: direct.clone(),
         file: Upload {
-            file_name: "cifrado.txt".into(),
+            file_name: "encrypted.txt".into(),
             mime: "text/plain".into(),
-            bytes: b"conteudo cifrado".to_vec().into(),
+            bytes: b"encrypted content".to_vec().into(),
         },
         caption: None,
         reply_to: None,
@@ -379,9 +336,9 @@ fn community_messages_media_moderation_and_recovery() {
         matches!(&links.items[0].content,PreviewContent::Text(t) if t.contains("https://salve.test/location"))
     );
     let Outcome::Media(plain) = bob.ok(Command::LoadMedia(saved.id.clone())) else { panic!("media") };
-    assert_eq!(&*plain, b"conteudo cifrado");
+    assert_eq!(&*plain, b"encrypted content");
     let group = alice.room(Command::CreateGroup {
-        name: "Sexta".into(),
+        name: "Friday".into(),
         avatar: None,
         invite: vec![bob_id.clone(), carol_id.clone()],
     });
@@ -454,40 +411,26 @@ fn community_messages_media_moderation_and_recovery() {
     alice.wait("recovery enabled", |state| {
         state.security.as_ref().filter(|s| s.recovery == RecoveryState::Enabled).map(|_| ())
     });
-    let mut phone = Device::start("alice-2", &data_dir("alice2"));
-    phone.ok(Command::SignInWithPassword {
-        server: server(),
-        user: alice_name.as_str().into(),
-        password: Secret::new(PASSWORD),
-    });
-    phone.signed_in();
-    phone.online();
+    let (mut phone, _) = sign_in("alice-2", &alice_name);
     phone.wait("chat on new device", |state| state.room(&direct).map(|_| ()));
     let wrong =
         phone.call(Command::Recover { key: Secret::new("EsTc 1111 2222 3333") }).expect_err("incorrect key");
     assert_eq!(wrong.kind, FailureKind::WrongRecoveryKey, "{wrong}");
     phone.ok(Command::Recover { key });
     open(&mut phone, &direct);
-    see(&mut phone, &direct, "segredo entre nós");
+    see(&mut phone, &direct, "our little secret");
 
     step("emoji verification");
     // Recovery verified the new device. Use a third device to test SAS.
-    let mut tablet = Device::start("alice-3", &data_dir("alice3"));
-    tablet.ok(Command::SignInWithPassword {
-        server: server(),
-        user: alice_name.as_str().into(),
-        password: Secret::new(PASSWORD),
-    });
-    tablet.signed_in();
-    tablet.online();
+    let (mut tablet, _) = sign_in("alice-3", &alice_name);
     tablet.wait("devices", |state| state.security.as_ref().filter(|s| s.devices.len() >= 3).map(|_| ()));
-    assert!(!tablet.state.security.as_ref().expect("security").this_device_verified);
-    drop_verification(&mut phone);
+    let devices = &tablet.state.security.as_ref().expect("security").devices;
+    assert!(devices.iter().any(|d| d.current && !d.verified));
     tablet.ok(Command::StartVerification { with: VerificationTarget::OwnDevices });
     let request = alice.wait("verification request", |state| {
         state.verification.clone().filter(|v| v.step == VerificationStep::Requested)
     });
-    assert!(request.own_device);
+    assert_eq!(request.user, alice_id);
     alice.ok(Command::AcceptVerification(request.id));
     let compare = |state: &support::State| match state.verification.as_ref()?.clone() {
         Verification { id, step: VerificationStep::Compare(code), .. } => Some((id, code)),
@@ -504,7 +447,7 @@ fn community_messages_media_moderation_and_recovery() {
         });
     }
     tablet.wait("verified device", |state| {
-        state.security.as_ref().filter(|s| s.this_device_verified).map(|_| ())
+        state.security.as_ref().filter(|s| s.devices.iter().any(|d| d.current && d.verified)).map(|_| ())
     });
     tablet.ok(Command::CancelVerification(here));
     tablet.wait("window closed", |state| state.verification.is_none().then_some(()));
@@ -513,13 +456,13 @@ fn community_messages_media_moderation_and_recovery() {
     alice.assert_one_reply_each();
     drop(alice);
     std::thread::sleep(std::time::Duration::from_secs(2));
-    let mut alice = Device::start("alice (reaberta)", &alice_dir);
+    let mut alice = Device::start("alice (reopened)", &alice_dir);
     assert_eq!(alice.signed_in().user_id, alice_id);
     alice.wait("restored rooms", |state| {
         (state.room(&direct).is_some() && state.community(&community).is_some()).then_some(())
     });
     open(&mut alice, &direct);
-    see(&mut alice, &direct, "segredo entre nós");
+    see(&mut alice, &direct, "our little secret");
     assert!(alice.state.notifications.is_empty(), "past events do not trigger notifications");
 
     step("server revoked the session");
@@ -543,23 +486,7 @@ fn community_messages_media_moderation_and_recovery() {
     step("done");
 }
 
-fn drop_verification(device: &mut Device) {
-    device.state.verification = None;
-}
-
-fn curl(args: &[&str]) -> String {
-    let output = std::process::Command::new("curl").args(args).output().expect("curl");
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
 fn logout_everywhere(user: &str) {
-    let base = format!("http://{}/_matrix/client/v3", server());
-    let login = format!(
-        r#"{{"type":"m.login.password","identifier":{{"type":"m.id.user","user":"{user}"}},"password":"{PASSWORD}"}}"#
-    );
-    let response = curl(&["-s", "-X", "POST", &format!("{base}/login"), "-d", &login]);
-    let response: serde_json::Value = serde_json::from_str(&response).expect("login");
-    let token = response["access_token"].as_str().expect("token");
-    let header = format!("Authorization: Bearer {token}");
-    curl(&["-s", "-X", "POST", &format!("{base}/logout/all"), "-H", &header, "-d", "{}"]);
+    let raw = Raw::login(user);
+    request("POST", "/logout/all", &raw.token, &serde_json::json!({}));
 }

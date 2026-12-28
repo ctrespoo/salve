@@ -21,7 +21,7 @@ mod windows {
         sync::mpsc,
         time::{Duration, Instant},
     };
-    use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+    use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
     /// Test key only. The Web fixture derives the same bytes.
     fn key(identity: &str, index: u8) -> [u8; 32] {
@@ -79,34 +79,6 @@ mod windows {
         }
     }
 
-    /// Play a quiet tone on the default output to simulate a game.
-    fn play(frequency: f32, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
-        let _ = wasapi::initialize_mta();
-        let device = DeviceEnumerator::new()?.get_default_device(Direction::Render)?;
-        let mut client = device.get_iaudioclient()?;
-        let format = WaveFormat::new(16, 16, SampleType::Int, 48_000, 1, None);
-        let mode = StreamMode::EventsShared { autoconvert: true, buffer_duration_hns: 400_000 };
-        client.initialize_client(&format, Direction::Render, mode, None)?;
-        let event = client.set_get_eventhandle()?;
-        let render = client.get_audiorenderclient()?;
-        client.start_stream()?;
-        let started = Instant::now();
-        let mut n = 0_u64;
-        while started.elapsed() < Duration::from_secs(seconds) {
-            let frames = client.get_available_space_in_frames()?;
-            let data: Vec<u8> = (0..frames)
-                .flat_map(|_| {
-                    let phase = n as f32 * frequency / 48_000.0 * std::f32::consts::TAU;
-                    n += 1;
-                    ((phase.sin() * 0.02 * 32767.0) as i16).to_le_bytes()
-                })
-                .collect();
-            render.write_to_device(&data, None)?;
-            let _ = event.wait_for_event(100);
-        }
-        Ok(())
-    }
-
     struct State {
         engine: Engine,
         video: Rc<dyn VideoOutput>,
@@ -127,9 +99,6 @@ mod windows {
                 }
                 EngineEvent::TrackUnpublished { track, .. } => {
                     self.videos.remove(track);
-                }
-                EngineEvent::Camera(Some(track)) => {
-                    self.videos.insert(track.clone(), ("me:Camera".into(), 0, 0));
                 }
                 EngineEvent::Share(salve_api::ShareState::On { preview: Some(track), .. }) => {
                     self.videos.insert(track.clone(), ("me:Screen".into(), 0, 0));
@@ -206,7 +175,6 @@ mod windows {
                 }
                 ("use", [index]) => engine.use_sender_key(index.parse().unwrap_or(0)),
                 ("mic", _) => engine.set_microphone(on),
-                ("camera", _) => engine.set_camera(on),
                 ("deafen", _) => engine.set_deafened(on),
                 ("devices", _) => engine.refresh_devices(),
                 ("sources", _) => engine.refresh_share_sources(),
@@ -222,7 +190,6 @@ mod windows {
                         None => println!("no screen named {title} among {:?}", self.sources.len()),
                     }
                 }
-                ("stopshare", _) => engine.stop_share(),
                 ("watch" | "unwatch", [who]) => {
                     let label = format!("{who}:Screen");
                     match self.videos.iter().find(|(_, (name, ..))| *name == label) {
@@ -246,16 +213,6 @@ mod windows {
     }
 
     pub(super) fn main() -> Result<(), Box<dyn std::error::Error>> {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        match args.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-            ["token", identity] => println!("{}", token(identity)?),
-            ["tone", frequency, seconds] => play(frequency.parse()?, seconds.parse()?)?,
-            _ => run()?,
-        }
-        Ok(())
-    }
-
-    fn run() -> Result<(), Box<dyn std::error::Error>> {
         let (engine, mut events) = Engine::new();
         let video = engine.video();
         let mut state =

@@ -40,13 +40,7 @@ pub(crate) fn generate(args: Args) -> anyhow::Result<()> {
             fs::copy(&f, format!("../../apps/web/static/icons/{f}"))?;
         }
     }
-    for (name, w, h) in [
-        ("icon", 1024, 1024),
-        ("symbol", 512, 512),
-        ("favicon", 64, 64),
-        ("logo-dark", 1020, 300),
-        ("logo-light", 1020, 300),
-    ] {
+    for (name, w, h) in [("icon", 1024, 1024), ("logo-dark", 1020, 300), ("logo-light", 1020, 300)] {
         fs::write(format!("{name}.png"), render(name, w, h)?)?;
     }
     ico("salve.ico", &[16, 20, 24, 32, 40, 48, 64, 128, 256])?;

@@ -1,14 +1,13 @@
 //! Search, navigation, pins, mentions, presence, chat preferences, forwarding and ignored users. Set
 //! `SALVE_E2E=localhost:18008`.
 #![cfg(windows)]
-#![allow(dead_code)]
 
 mod support;
 
 use salve_api::*;
 use serde_json::json;
 use std::sync::Arc;
-use support::{Device, PASSWORD, Raw, data_dir, register, say, see, server, step};
+use support::{Device, Raw, join_and_open, png, register, say, see, sign_in, step};
 
 fn found(device: &mut Device, command: Command) -> FoundMessages {
     match device.ok(command) {
@@ -32,8 +31,8 @@ fn texts(found: &FoundMessages) -> Vec<String> {
         .collect()
 }
 
-fn notices(device: &Device, room: &RoomId) -> Vec<Notice> {
-    let timeline = device.state.timelines.get(room);
+fn notices(state: &support::State, room: &RoomId) -> Vec<Notice> {
+    let timeline = state.timelines.get(room);
     let items = timeline.into_iter().flat_map(|timeline| timeline.items.iter());
     items
         .filter_map(|item| match item {
@@ -45,14 +44,6 @@ fn notices(device: &Device, room: &RoomId) -> Vec<Notice> {
 
 fn has_divider(device: &Device, room: &RoomId) -> bool {
     device.state.timelines[room].items.contains(&TimelineItem::NewMessages)
-}
-
-fn png(width: u32, height: u32) -> Upload {
-    let picture =
-        image::RgbImage::from_fn(width, height, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 7]));
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    picture.write_to(&mut bytes, image::ImageFormat::Png).expect("in-memory PNG");
-    Upload { file_name: "foto.png".into(), mime: "image/png".into(), bytes: bytes.into_inner().into() }
 }
 
 #[test]
@@ -92,7 +83,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     let open = ana.room(Command::CreateChannel {
         community: community.clone(),
         category: None,
-        name: "aberto".into(),
+        name: "lounge".into(),
         kind: ChannelKind::Text,
         access: Access::Public,
     });
@@ -118,7 +109,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     rui.ok(Command::OpenTimeline(open.clone()));
     bia.ok(Command::OpenTimeline(open.clone()));
     let person = |id: &UserId, name: &str| Person { id: id.clone(), name: name.into(), avatar: None };
-    let cite = format!("oi @{rui_name}, veja @sala");
+    let cite = format!("hi @{rui_name}, look @sala");
     ana.ok(Command::SendText {
         room: open.clone(),
         text: cite.as_str().into(),
@@ -142,17 +133,17 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     assert!(html.contains("https://matrix.to/#/@"), "{html}");
 
     // The format used by Element puts only the name in the text and the user ID in the link.
-    let pill = format!("<a href=\"https://matrix.to/#/{}\">{rui_name}</a>: chegou", rui_id.as_str());
+    let pill = format!("<a href=\"https://matrix.to/#/{}\">{rui_name}</a>: arrived", rui_id.as_str());
     ana_raw.message(
         &open,
         json!({
             "msgtype": "m.text",
-            "body": format!("{rui_name}: chegou"),
+            "body": format!("{rui_name}: arrived"),
             "format": "org.matrix.custom.html",
             "formatted_body": pill,
         }),
     );
-    let element = see(&mut rui, &open, &format!("@{rui_name}: chegou"));
+    let element = see(&mut rui, &open, &format!("@{rui_name}: arrived"));
     assert!(element.mentions_me);
     assert_eq!(&*element.mentions[0].name, rui_name.as_str());
 
@@ -162,21 +153,21 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
         let reaction = message.reactions.first()?;
         (&*reaction.people[0].name == rui_name.as_str() && !reaction.mine).then_some(())
     });
-    say(&mut ana, &open, "quem leu?");
-    see(&mut rui, &open, "quem leu?");
+    say(&mut ana, &open, "who read this?");
+    see(&mut rui, &open, "who read this?");
     rui.ok(Command::MarkRead(open.clone()));
     ana.wait("read by", |state| {
-        let message = state.text(&open, "quem leu?")?;
+        let message = state.text(&open, "who read this?")?;
         message.read_by.iter().any(|receipt| receipt.person.id == rui_id).then_some(())
     });
 
     step("unread divider and m.fully_read");
     rui.ok(Command::CloseTimeline(open.clone()));
-    say(&mut ana, &open, "nova 1");
-    say(&mut ana, &open, "nova 2");
+    say(&mut ana, &open, "new 1");
+    say(&mut ana, &open, "new 2");
     rui.wait("unread", |state| state.room(&open).filter(|r| r.unread >= 2).map(|_| ()));
     rui.ok(Command::OpenTimeline(open.clone()));
-    let last = see(&mut rui, &open, "nova 2").event.expect("event");
+    let last = see(&mut rui, &open, "new 2").event.expect("event");
     assert!(has_divider(&rui, &open), "{:?}", rui.state.timelines[&open].items);
     rui.ok(Command::MarkRead(open.clone()));
     rui.wait("divider disappears", |state| {
@@ -222,8 +213,8 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
             "m.relates_to": {"rel_type": "m.replace", "event_id": replaced.as_str()}
         }),
     );
-    say(&mut ana, &open, "texto antes de editar");
-    let target = see(&mut ana, &open, "texto antes de editar");
+    say(&mut ana, &open, "text before editing");
+    let target = see(&mut ana, &open, "text before editing");
     ana.ok(Command::EditMessage {
         room: open.clone(),
         message: target.id,
@@ -233,7 +224,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     see(&mut rui, &open, "ÇEDILHA depois de editar");
     let edited = search(&mut rui, &open, "cedilha", None);
     assert_eq!(texts(&edited), ["ÇEDILHA depois de editar"]);
-    let before = search(&mut rui, &open, "antes de editar", None);
+    let before = search(&mut rui, &open, "before editing", None);
     assert!(before.items.is_empty(), "superseded text still found in {before:?}");
     let first = search(&mut rui, &open, "AÇÃO", None);
     assert_eq!(first.items.len(), 26, "{:?}", texts(&first));
@@ -247,9 +238,9 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
         text: text.into(),
         mentions: Mentions::default(),
     };
-    ana.ok(again("editada outra vez"));
-    see(&mut rui, &open, "editada outra vez");
-    assert_eq!(texts(&search(&mut rui, &open, "outra vez", None)), ["editada outra vez"]);
+    ana.ok(again("edited once more"));
+    see(&mut rui, &open, "edited once more");
+    assert_eq!(texts(&search(&mut rui, &open, "once more", None)), ["edited once more"]);
     ana.ok(again("ÇEDILHA depois de editar"));
     see(&mut rui, &open, "ÇEDILHA depois de editar");
     // Changing filters or running a second search must preserve pending edits for the first one.
@@ -267,14 +258,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
 
     step("focus on an earlier message");
     // A new device has not received the history yet.
-    let mut phone = Device::start("celular", &data_dir("celular"));
-    phone.ok(Command::SignInWithPassword {
-        server: server(),
-        user: rui_name.as_str().into(),
-        password: Secret::new(PASSWORD),
-    });
-    phone.signed_in();
-    phone.online();
+    let (mut phone, _) = sign_in("phone", &rui_name);
     phone.wait("channel", |state| state.room(&open).map(|_| ()));
     phone.ok(Command::OpenTimeline(open.clone()));
     see(&mut phone, &open, "ÇEDILHA depois de editar");
@@ -312,12 +296,12 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     });
     phone.ok(Command::FocusMessage { room: open.clone(), event: old.clone() });
     phone.wait("focus", |state| state.timelines[&open].focus.as_ref().map(|_| ()));
-    say(&mut phone, &open, "escrevi do passado");
+    say(&mut phone, &open, "written from the past");
     phone.wait("sending returns to live view", |state| {
-        (state.timelines[&open].focus.is_none() && state.text(&open, "escrevi do passado").is_some())
+        (state.timelines[&open].focus.is_none() && state.text(&open, "written from the past").is_some())
             .then_some(())
     });
-    let missing = EventId::new("$inexistente");
+    let missing = EventId::new("$missing");
     phone.call(Command::FocusMessage { room: open.clone(), event: missing }).expect_err("missing");
 
     phone.assert_one_reply_each();
@@ -344,7 +328,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
 
     step("forward from an encrypted room to an open one");
     let group =
-        ana.room(Command::CreateGroup { name: "Segredo".into(), avatar: None, invite: vec![rui_id.clone()] });
+        ana.room(Command::CreateGroup { name: "Secret".into(), avatar: None, invite: vec![rui_id.clone()] });
     rui.wait("invitation", |state| state.room(&group).map(|_| ()));
     rui.ok(Command::Join(group.clone()));
     ana.wait("Rui joined", |state| state.room(&group).filter(|r| r.member_count == 2).map(|_| ()));
@@ -372,31 +356,31 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
 
     step("search and a deleted pin in an encrypted room");
     rui.ok(Command::OpenTimeline(group.clone()));
-    say(&mut ana, &group, "Segredo Guardado");
-    see(&mut rui, &group, "Segredo Guardado");
-    assert_eq!(texts(&search(&mut rui, &group, "segredo guardado", None)), ["Segredo Guardado"]);
-    let doomed = see(&mut ana, &group, "Segredo Guardado");
+    say(&mut ana, &group, "Kept Secret");
+    see(&mut rui, &group, "Kept Secret");
+    assert_eq!(texts(&search(&mut rui, &group, "kept secret", None)), ["Kept Secret"]);
+    let doomed = see(&mut ana, &group, "Kept Secret");
     let doomed_event = doomed.event.clone().expect("event");
     ana.ok(Command::SetPinned { room: group.clone(), event: doomed_event, pinned: true });
     ana.ok(Command::DeleteMessage { room: group.clone(), message: doomed.id, reason: None });
     rui.wait("deleted pin", |state| {
         state.room(&group).filter(|r| r.pinned.len() == 1)?;
-        state.text(&group, "Segredo Guardado").is_none().then_some(())
+        state.text(&group, "Kept Secret").is_none().then_some(())
     });
     let pinned = found(&mut rui, Command::LoadPinned(group.clone()));
     assert_eq!(texts(&pinned), ["Deleted"]);
 
     step("report");
-    rui.ok(Command::Report { room: open.clone(), event: Some(old.clone()), reason: "teste".into() });
-    rui.ok(Command::Report { room: open.clone(), event: None, reason: "teste".into() });
+    rui.ok(Command::Report { room: open.clone(), event: Some(old.clone()), reason: "test".into() });
+    rui.ok(Command::Report { room: open.clone(), event: None, reason: "test".into() });
 
     step("ignore user and profile");
-    say(&mut bia, &open, "sou a bia");
-    see(&mut rui, &open, "sou a bia");
+    say(&mut bia, &open, "this is bia");
+    see(&mut rui, &open, "this is bia");
     rui.ok(Command::SetIgnored { user: bia_id.clone(), ignored: true });
     rui.wait("list", |state| (state.ignored.len() == 1 && state.ignored[0].id == bia_id).then_some(()));
     rui.wait("message disappears", |state| {
-        (state.text(&open, "sou a bia").is_none() && state.text(&open, "escrevi do passado").is_some())
+        (state.text(&open, "this is bia").is_none() && state.text(&open, "written from the past").is_some())
             .then_some(())
     });
     let Outcome::Profile(profile) = rui.ok(Command::LoadProfile(bia_id.clone())) else { panic!("profile") };
@@ -404,7 +388,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     assert!(profile.shared_rooms.contains(&open));
     rui.ok(Command::SetIgnored { user: bia_id.clone(), ignored: false });
     rui.wait("empty list", |state| state.ignored.is_empty().then_some(()));
-    rui.wait("message reappears", |state| state.text(&open, "sou a bia").map(|_| ()));
+    rui.wait("message reappears", |state| state.text(&open, "this is bia").map(|_| ()));
     let Outcome::Profile(profile) = rui.ok(Command::LoadProfile(ana_id.clone())) else { panic!("profile") };
     assert_eq!(profile.presence, Presence::Online);
     assert!(profile.shared_rooms.contains(&direct) && profile.shared_rooms.contains(&group));
@@ -419,6 +403,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     let path = format!("/user/{}/account_data/m.ignored_user_list", rui_raw.user);
     let ignored = rui_raw.get(&path);
     assert_eq!(ignored["ignored_users"].as_object().map(serde_json::Map::len), Some(2), "{ignored}");
+    rui.wait("late sync", |_| Some(()));
     assert_eq!(rui.state.ignored.len(), 2);
     for user in [&bia_id, &ana_id] {
         rui.ok(Command::SetIgnored { user: user.clone(), ignored: false });
@@ -449,7 +434,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
         state.room(&open).filter(|r| r.encryption == Encryption::Encrypted).map(|_| ())
     });
     let expected = |seen: &[Notice]| {
-        let renamed = Notice::RoomRenamed { old: Some("aberto".into()), new: "praça".into() };
+        let renamed = Notice::RoomRenamed { new: "praça".into() };
         [
             Notice::RoomAvatarChanged,
             renamed,
@@ -464,25 +449,17 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
                 .any(|n| matches!(n, Notice::NameChanged { new: Some(new), .. } if &**new == "Bia B."))
             && seen.iter().any(|n| matches!(n, Notice::Unbanned(person) if person.id == bia_id))
     };
-    let started = std::time::Instant::now();
-    while !expected(&notices(&ana, &open)) {
-        ana.ok(Command::SetTyping { room: open.clone(), typing: false });
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(started.elapsed().as_secs() < 30, "notifications received {:?}", notices(&ana, &open));
-    }
+    ana.wait("room notices", |state| expected(&notices(state, &open)).then_some(()));
 
     step("rejected invitation");
     let refused =
-        ana.room(Command::CreateGroup { name: "Recusa".into(), avatar: None, invite: vec![bia_id.clone()] });
+        ana.room(Command::CreateGroup { name: "Refusal".into(), avatar: None, invite: vec![bia_id.clone()] });
     ana.ok(Command::OpenTimeline(refused.clone()));
     bia.wait("invitation", |state| state.room(&refused).map(|_| ()));
     bia.ok(Command::Leave(refused.clone()));
-    let started = std::time::Instant::now();
-    while !notices(&ana, &refused).contains(&Notice::InviteDeclined) {
-        ana.ok(Command::SetTyping { room: refused.clone(), typing: false });
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(started.elapsed().as_secs() < 30, "notifications received {:?}", notices(&ana, &refused));
-    }
+    ana.wait("declined invitation", |state| {
+        notices(state, &refused).contains(&Notice::InviteDeclined).then_some(())
+    });
 
     step("presence after leaving");
     rui.ok(Command::SignOut);
@@ -506,12 +483,7 @@ fn encrypted_spoilers_keep_hidden_words_out_of_mentions_previews_and_search() {
     let (mut lia, _) = register("spoiler-author", &format!("lia{tag}"));
     let (mut bia, guest) = register("spoiler-reader", &format!("bia{tag}"));
     let room = lia.room(Command::StartDirect(guest.user_id.clone()));
-    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
-    bia.ok(Command::Join(room.clone()));
-    for client in [&mut lia, &mut bia] {
-        client.wait("joined", |state| (state.room(&room)?.member_count == 2).then_some(()));
-        client.ok(Command::OpenTimeline(room.clone()));
-    }
+    join_and_open(&mut lia, &mut bia, &room);
     let text = format!("Final ||a vitória foi de {} e da Lia|| hoje", guest.user_id);
     say(&mut lia, &room, &text);
     let expected = "Final [Spoiler] hoje";
@@ -557,12 +529,7 @@ fn jump_by_date_uses_the_first_decrypted_message_and_skips_state_and_reactions()
     let (mut lia, _) = register("date-author", &format!("lia{tag}"));
     let (mut bia, guest) = register("date-reader", &format!("bia{tag}"));
     let room = lia.room(Command::StartDirect(guest.user_id));
-    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
-    bia.ok(Command::Join(room.clone()));
-    for client in [&mut lia, &mut bia] {
-        client.wait("joined", |state| (state.room(&room)?.member_count == 2).then_some(()));
-        client.ok(Command::OpenTimeline(room.clone()));
-    }
+    join_and_open(&mut lia, &mut bia, &room);
     say(&mut lia, &room, "one");
     let first = see(&mut bia, &room, "one");
     bia.ok(Command::ToggleReaction { room: room.clone(), message: first.id, key: "🌿".into() });
@@ -588,36 +555,35 @@ fn encrypted_photo_caption_can_be_added_edited_hidden_and_removed_without_losing
     let (mut lia, _) = register("photo-author", &format!("lia{tag}"));
     let (mut bia, guest) = register("photo-reader", &format!("bia{tag}"));
     let room = lia.room(Command::StartDirect(guest.user_id));
-    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
-    bia.ok(Command::Join(room.clone()));
-    for client in [&mut lia, &mut bia] {
-        client.wait("joined", |state| (state.room(&room)?.member_count == 2).then_some(()));
-        client.ok(Command::OpenTimeline(room.clone()));
-    }
+    join_and_open(&mut lia, &mut bia, &room);
     let photo = png(65, 33);
     lia.ok(Command::SendFile {
         room: room.clone(),
         file: photo.clone(),
-        caption: Some("Placar ||2 a 1||".into()),
+        caption: Some("Score ||2 to 1||".into()),
         reply_to: None,
     });
     let first = bia.wait("encrypted image", |state| {
         state.messages(&room).find(|m| matches!(m.body, Body::Image(_))).cloned()
     });
     let Body::Image(original) = first.body else { panic!("image") };
-    assert_eq!(original.caption.as_deref(), Some("Placar [Spoiler]"));
-    assert_eq!(original.spoiler_source.as_deref(), Some("Placar ||2 a 1||"));
-    assert_eq!(texts(&search(&mut bia, &room, "placar", None)), ["Placar [Spoiler]"]);
-    assert!(search(&mut bia, &room, "2 a 1", None).items.is_empty());
+    assert_eq!(original.caption.as_deref(), Some("Score [Spoiler]"));
+    assert_eq!(original.spoiler_source.as_deref(), Some("Score ||2 to 1||"));
+    assert_eq!(texts(&search(&mut bia, &room, "score", None)), ["Score [Spoiler]"]);
+    assert!(search(&mut bia, &room, "2 to 1", None).items.is_empty());
     for (text, visible, source) in [
-        ("Nova legenda", Some("Nova legenda"), None),
+        ("New caption", Some("New caption"), None),
         (
             "https://salve.invalid/ ||https://hidden.invalid/||",
             Some("https://salve.invalid/ [Spoiler]"),
             Some("https://salve.invalid/ ||https://hidden.invalid/||"),
         ),
         ("", None, None),
-        ("O vencedor foi ||o azul||", Some("O vencedor foi [Spoiler]"), Some("O vencedor foi ||o azul||")),
+        (
+            "The winner was ||the blue one||",
+            Some("The winner was [Spoiler]"),
+            Some("The winner was ||the blue one||"),
+        ),
     ] {
         let message = lia.wait("editable media", |state| {
             state
@@ -640,7 +606,7 @@ fn encrypted_photo_caption_can_be_added_edited_hidden_and_removed_without_losing
             })
         });
         assert_eq!(media.spoiler_source.as_deref(), source);
-        assert!(search(&mut bia, &room, "placar", None).items.is_empty());
+        assert!(search(&mut bia, &room, "score", None).items.is_empty());
         let gallery = found(
             &mut bia,
             Command::BrowseShared { room: room.clone(), filter: SharedFilter::PhotosAndVideos, from: None },
@@ -673,21 +639,16 @@ fn encrypted_emote_keeps_its_type_across_replies_edits_and_spoilers() {
     let (mut lia, _) = register("action-author", &format!("lia{tag}"));
     let (mut bia, guest) = register("action-reader", &format!("bia{tag}"));
     let room = lia.room(Command::StartDirect(guest.user_id));
-    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
-    bia.ok(Command::Join(room.clone()));
-    for client in [&mut lia, &mut bia] {
-        client.wait("joined", |state| (state.room(&room)?.member_count == 2).then_some(()));
-        client.ok(Command::OpenTimeline(room.clone()));
-    }
-    say(&mut bia, &room, "Oi!");
-    let original = see(&mut lia, &room, "Oi!");
+    join_and_open(&mut lia, &mut bia, &room);
+    say(&mut bia, &room, "Hi!");
+    let original = see(&mut lia, &room, "Hi!");
     lia.ok(Command::SendEmote {
         room: room.clone(),
-        text: "acena de volta".into(),
+        text: "waves back".into(),
         mentions: Mentions::default(),
         reply_to: original.event.clone(),
     });
-    let incoming = see(&mut bia, &room, "acena de volta");
+    let incoming = see(&mut bia, &room, "waves back");
     assert!(incoming.emote);
     assert_eq!(incoming.reply_to.as_ref().map(|r| &r.event), original.event.as_ref());
     let mine = lia.wait("own editable action", |state| {
@@ -696,14 +657,14 @@ fn encrypted_emote_keeps_its_type_across_replies_edits_and_spoilers() {
     lia.ok(Command::EditMessage {
         room: room.clone(),
         message: mine,
-        text: "comemora ||o gol||".into(),
+        text: "celebrates ||the goal||".into(),
         mentions: Mentions::default(),
     });
     bia.wait("edited action", |state| {
         state.messages(&room).find(|m| m.event == incoming.event && m.edited && m.emote &&
-            matches!(&m.body,Body::Spoiler{preview,source} if &**preview == "comemora [Spoiler]" && &**source == "comemora ||o gol||")).map(|_|())
+            matches!(&m.body,Body::Spoiler{preview,source} if &**preview == "celebrates [Spoiler]" && &**source == "celebrates ||the goal||")).map(|_|())
     });
-    assert!(search(&mut bia, &room, "gol", None).items.is_empty());
+    assert!(search(&mut bia, &room, "goal", None).items.is_empty());
 }
 
 #[test]
@@ -713,15 +674,10 @@ fn encrypted_location_is_a_static_reply_with_a_searchable_label_and_private_prev
     let (mut lia, _) = register("place-author", &format!("lia{tag}"));
     let (mut bia, guest) = register("place-reader", &format!("bia{tag}"));
     let room = lia.room(Command::StartDirect(guest.user_id));
-    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
-    bia.ok(Command::Join(room.clone()));
-    for client in [&mut lia, &mut bia] {
-        client.wait("joined", |state| (state.room(&room)?.member_count == 2).then_some(()));
-        client.ok(Command::OpenTimeline(room.clone()));
-    }
-    say(&mut bia, &room, "Onde?");
-    let original = see(&mut lia, &room, "Onde?");
-    let place = Place { point: GeoPoint::new(-22.91, -43.17).unwrap(), label: "Quiosque".into() };
+    join_and_open(&mut lia, &mut bia, &room);
+    say(&mut bia, &room, "Where?");
+    let original = see(&mut lia, &room, "Where?");
+    let place = Place { point: GeoPoint::new(-22.91, -43.17).unwrap(), label: "Kiosk".into() };
     lia.ok(Command::SendLocation {
         room: room.clone(),
         place: place.clone(),
@@ -737,5 +693,5 @@ fn encrypted_location_is_a_static_reply_with_a_searchable_label_and_private_prev
     bia.wait("generic location preview", |state| {
         matches!(state.room(&room)?.latest.as_ref()?.content, PreviewContent::Location).then_some(())
     });
-    assert_eq!(texts(&search(&mut bia, &room, "Quiosque", None)), ["Quiosque"]);
+    assert_eq!(texts(&search(&mut bia, &room, "Kiosk", None)), ["Kiosk"]);
 }

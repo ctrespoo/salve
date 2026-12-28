@@ -7,10 +7,6 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
-[[bin]]
-name = "salve-setup"
-path = "src/main.rs"
-
 [target.'cfg(windows)'.dependencies]
 anyhow.workspace = true
 fontdue = "0.9"

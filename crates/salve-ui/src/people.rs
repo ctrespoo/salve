@@ -114,11 +114,7 @@ impl Salve {
             .child(self.field(Field::Query, "search", t.contact_picker))
             .child(self.hint(t.contact_privacy));
         if options.peek().is_none() {
-            return d.child(self.hint(if self.form.contacts.entries.is_empty() {
-                t.contacts_empty
-            } else {
-                t.contacts_no_match
-            }));
+            return d.child(self.contacts_hint());
         }
         for person in options.by_ref().take(self.form.contacts.shown) {
             let action = show(Dialog::ConfirmContact { person: person.clone(), room: room.clone() });
@@ -134,6 +130,11 @@ impl Salve {
             d = d.child(self.btn("chevron-down", t.load_more, |s, _, _| s.form.contacts.shown += PAGE));
         }
         d
+    }
+
+    fn contacts_hint(&self) -> Div {
+        let empty = self.form.contacts.entries.is_empty();
+        self.hint(if empty { self.t.contacts_empty } else { self.t.contacts_no_match })
     }
 
     /// A submitted filter can outlive its dialog while focus changes.
@@ -298,11 +299,7 @@ impl Salve {
                 .map(|(_, p)| p)
                 .peekable();
             if filtered.peek().is_none() {
-                d = d.child(self.hint(if contacts.entries.is_empty() {
-                    t.contacts_empty
-                } else {
-                    t.contacts_no_match
-                }));
+                d = d.child(self.contacts_hint());
             }
             d = d.children(filtered.by_ref().take(contacts.shown).map(|p| self.person_option(p, direct)));
             if filtered.next().is_some() {
@@ -546,10 +543,7 @@ impl Salve {
     pub(super) fn settings_title(&self, id: &RoomId) -> &'static str {
         if self.space(id).is_some() {
             self.t.community_settings
-        } else if self
-            .room(id)
-            .is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Notes { .. }))
-        {
+        } else if self.room(id).is_some_and(|r| r.kind.is_personal()) {
             self.t.chat_settings
         } else {
             self.t.room_settings
@@ -590,10 +584,7 @@ impl Salve {
         let voice = self.room(id).is_some_and(|r| r.kind == RoomKind::Voice);
         let leave = if self.space(id).is_some() {
             t.leave_space
-        } else if self
-            .room(id)
-            .is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Notes { .. }))
-        {
+        } else if self.room(id).is_some_and(|r| r.kind.is_personal()) {
             t.leave_chat
         } else if voice {
             t.leave_channel
@@ -800,18 +791,15 @@ impl Salve {
         .when(!notes && self.room(id).is_some(), |d| {
             d.child(self.menu("shield-alert", t.report, show(Dialog::Report(id.clone(), None))))
         })
-        .child(
-            self.menu(
-                "log-out",
-                leave,
-                show(Dialog::Confirm {
-                    title: leave.into(),
-                    detail: if notes { t.notes_leave.into() } else { self.name(id).into() },
-                    action: Command::Leave(id.clone()),
-                }),
-            )
-            .text_color(rgb(self.p.bad)),
-        )
+        .child(self.menu(
+            "log-out",
+            leave,
+            show(Dialog::Confirm {
+                title: leave.into(),
+                detail: if notes { t.notes_leave.into() } else { self.name(id).into() },
+                action: Command::Leave(id.clone()),
+            }),
+        ))
     }
     pub(super) fn role(&self, r: Role) -> &'static str {
         match r {

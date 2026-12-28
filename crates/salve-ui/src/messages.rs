@@ -242,18 +242,11 @@ pub(super) fn update_result(row: &mut FoundMessage, body: &Body) -> bool {
 }
 
 pub(super) fn project(t: Arc<Timeline>) -> Arc<Timeline> {
-    let last_message = t.items.iter().rposition(|v| matches!(v, TimelineItem::Message(_)));
-    let trailing_marker = |i, v: &TimelineItem| {
-        matches!(v, TimelineItem::NewMessages) && last_message.is_none_or(|last| i > last)
-    };
-    if !t.items.iter().enumerate().any(|(i, v)| locked(v) || setup(v) || trailing_marker(i, v)) {
+    if !t.items.iter().any(|v| locked(v) || setup(v)) {
         return t;
     }
     let mut items = Vec::new();
-    for (i, item) in t.items.iter().enumerate() {
-        if trailing_marker(i, item) {
-            continue;
-        }
+    for item in t.items.iter() {
         if let Some(prev) = items.last_mut()
             && ((locked(prev) && locked(item)) || (setup(prev) && setup(item)))
         {
@@ -275,6 +268,12 @@ pub(super) fn sent(m: &Message) -> bool {
         && m.event.is_some()
         && m.change.is_none()
         && matches!(m.delivery, Delivery::Sent | Delivery::Delivered | Delivery::Read { .. })
+}
+pub(super) fn message_by_event<'a>(items: &'a [TimelineItem], event: &EventId) -> Option<&'a Arc<Message>> {
+    items.iter().find_map(|item| match item {
+        TimelineItem::Message(message) if message.event.as_ref() == Some(event) => Some(message),
+        _ => None,
+    })
 }
 pub(super) fn same_message(a: &Message, b: &Message) -> bool {
     match (&a.event, &b.event) {
@@ -502,7 +501,7 @@ impl Salve {
             }
             text
         } else {
-            // Show a real event in the preview, omitting room setup events.
+            // Preview the first and last events, or only the first when both would be too long.
             let first = lines[0].2.trim_end();
             let last = lines.last().map_or(first, |line| line.2.trim_end());
             if first == last || first.chars().count() + last.chars().count() > 82 {
@@ -653,7 +652,7 @@ impl Salve {
                 .min_w_0()
                 .whitespace_normal()
         };
-        col().gap_2().min_w_0().max_w_full().child(content).child(
+        col().gap_2().max_w_full().child(content).child(
             self.btn(symbol, action, move |s, _, _| {
                 s.desk.revealed = if shown { None } else { Some((id.clone(), saved.clone())) };
                 s.resize_spoiler();
@@ -672,7 +671,6 @@ impl Salve {
             };
             if let Some(content) = content {
                 return col()
-                    .min_w_0()
                     .max_w_full()
                     .gap_1()
                     .border_l_2()
@@ -699,6 +697,11 @@ impl Salve {
             Body::Poll(poll) => self.poll_card(m, poll, small),
             Body::Deleted | Body::Unsupported | Body::Undecryptable => self.hint(self.summary(m)),
         }
+    }
+
+    /// Whether message rows are too tight for the full-size avatar and controls.
+    pub(super) fn compact_rows(&self, side: bool) -> bool {
+        side || self.width < 1030. || self.desk.pane.is_some() && self.width < 1430.
     }
 
     pub(super) fn item(&self, index: usize, side: bool, layout: Layout) -> Div {
@@ -758,7 +761,7 @@ impl Salve {
             }
             TimelineItem::Notice { id, .. } => item.items_center().child(self.activity(id)),
             TimelineItem::Message(m) => {
-                let small = side || self.width < 1030. || self.desk.pane.is_some() && self.width < 1430.;
+                let small = self.compact_rows(side);
                 if m.mentions_me
                     || matches!(&self.desk.jump,Some(Jump::Shown(id,_)) if m.event.as_ref()==Some(id))
                 {
@@ -992,8 +995,7 @@ impl Salve {
                         d.child(
                             self.shortcuts(m, index, small)
                                 .when(m.mine, |d| d.right(gpui_kit::relative(1.)).mr_1())
-                                .when(!m.mine, |d| d.left(gpui_kit::relative(1.)).ml_1())
-                                .top_0(),
+                                .when(!m.mine, |d| d.left(gpui_kit::relative(1.)).ml_1()),
                         )
                     });
                 item = self
@@ -1015,9 +1017,7 @@ impl Salve {
                     })
                     .when(quick, |d| d.group("message"))
                     .child(block)
-                    .when(quick && !bubbles, |d| {
-                        d.child(self.shortcuts(m, index, small).right(px(inset)).top_0())
-                    });
+                    .when(quick && !bubbles, |d| d.child(self.shortcuts(m, index, small).right(px(inset))));
                 if matches!(m.thread, Some(ThreadRelation::Root { .. }))
                     && let Some((go, name)) = self.discussion(m)
                 {
@@ -1029,7 +1029,6 @@ impl Salve {
                         .py_1()
                         .px_2()
                         .bg(rgb(p.tint))
-                        .rounded(px(12.))
                         .child(icon("messages-square", 15., p.accent))
                         .child(bold(name, 13., p.accent))
                         .child(icon("chevron-right", 15., p.accent));
@@ -1258,7 +1257,6 @@ impl Salve {
                     if automatic {
                         col()
                             .gap_1()
-                            .min_w_0()
                             .max_w(px(360.))
                             .child(
                                 row()
@@ -1355,8 +1353,7 @@ impl Salve {
                         .child(
                             self.tinted_tool(glyph, action, INK, move |s, _, _| s.control_voice(&play, None))
                                 .id(("listen", index))
-                                .bg(rgb(SUN))
-                                .text_color(rgb(INK)),
+                                .bg(rgb(SUN)),
                         )
                         .child(row().children((0..bars).map(|i| {
                             let n = waveform.get(i * waveform.len() / bars).copied().unwrap_or(32);
@@ -1430,7 +1427,7 @@ impl Salve {
             }
         });
     }
-    fn reply_to(message: &Arc<Message>) -> impl Click + use<> {
+    pub(super) fn reply_to(message: &Arc<Message>) -> impl Click + use<> {
         let message = message.clone();
         move |s, w, cx| {
             s.cancel_compose(w, cx);
@@ -1499,9 +1496,7 @@ impl Salve {
                     .child(key)
                 }))
             })
-            .when(!small && self.current().is_some_and(|r| r.permissions.send), |d| {
-                d.child(self.shortcut(index, "reply", t.reply, Self::reply_to(m)))
-            })
+            .when(!small, |d| d.child(self.shortcut(index, "reply", t.reply, Self::reply_to(m))))
             .when(!small && editable_text(m).is_some() && !self.recording_here(), |d| {
                 d.child(self.shortcut(index, "pencil", edit_label(m, t), Self::edit_message(m)))
             })
@@ -1695,7 +1690,7 @@ impl Salve {
             }
             return d;
         }
-        if m.can_delete || (!m.mine && m.event.is_some()) {
+        if m.can_delete || !m.mine {
             d = d.child(self.rule())
         }
         if !m.mine
@@ -1708,18 +1703,15 @@ impl Salve {
             ))
         }
         if m.can_delete {
-            d = d.child(
-                self.menu(
-                    "trash-2",
-                    t.delete,
-                    show(Dialog::Confirm {
-                        title: t.delete.into(),
-                        detail: format!("{} · {}\n{}", self.chat_title(room), m.sender.name, self.summary(m)),
-                        action: Command::DeleteMessage { room: id, message: m.id.clone(), reason: None },
-                    }),
-                )
-                .text_color(rgb(p.bad)),
-            )
+            d = d.child(self.menu(
+                "trash-2",
+                t.delete,
+                show(Dialog::Confirm {
+                    title: t.delete.into(),
+                    detail: format!("{} · {}\n{}", self.chat_title(room), m.sender.name, self.summary(m)),
+                    action: Command::DeleteMessage { room: id, message: m.id.clone(), reason: None },
+                }),
+            ))
         }
         d
     }
@@ -1957,22 +1949,6 @@ mod tests {
         let visible = project(raw);
         assert_eq!(visible.items.len(), 3);
         assert_eq!(visible.items[1], call);
-    }
-    #[test]
-    fn markers_require_a_message_below() {
-        let msg = TimelineItem::Message(Arc::new(example()));
-        let day = TimelineItem::Day { timestamp_ms: 1 };
-        let raw = Arc::new(Timeline {
-            focus: None,
-            newer: History::Complete,
-            room: RoomId::new("r"),
-            items: Arc::from([TimelineItem::NewMessages, msg, TimelineItem::NewMessages, day.clone()]),
-            history: History::Complete,
-        });
-        let visible = project(raw);
-        assert_eq!(visible.items.len(), 3);
-        assert_eq!(visible.items[0], TimelineItem::NewMessages);
-        assert_eq!(visible.items[2], day);
     }
     #[test]
     fn pagination_not_confused_with_new_messages() {

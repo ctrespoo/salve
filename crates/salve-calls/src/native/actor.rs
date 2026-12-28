@@ -359,11 +359,7 @@ impl Actor {
     async fn handle(&mut self, message: Msg) {
         match message {
             Msg::Connect(connect) => self.connect(connect),
-            Msg::Disconnect(connection) => {
-                if self.links.contains_key(&connection) {
-                    self.drop_link(&connection, None, false);
-                }
-            }
+            Msg::Disconnect(connection) => self.drop_link(&connection, None, false),
             Msg::Leave => self.leave(),
             Msg::SetKey(participant, index, key) => {
                 let identity = ParticipantIdentity(participant.0.to_string());
@@ -483,9 +479,7 @@ impl Actor {
     #[expect(deprecated, reason = "`e2ee` encrypts media while leaving data messages available")]
     fn connect(&mut self, connect: Connect) {
         let Connect { connection, url, token, publish, encrypted } = connect;
-        if self.links.contains_key(&connection) {
-            self.drop_link(&connection, None, false);
-        }
+        self.drop_link(&connection, None, false);
         let generation = self.next_generation();
         let mut options = RoomOptions::default();
         // Manage subscriptions individually so screen sharing requires a choice to watch.
@@ -552,16 +546,11 @@ impl Actor {
             }
         }));
         link.state = Some((state, sender));
+        let present: Vec<ParticipantId> = room.remote_participants().keys().map(participant_id).collect();
         link.room = Some(room);
         link._forward = Some(forward);
         let publish = link.publish;
         // Announce existing participants first to prevent a brief absence in the UI.
-        let present: Vec<ParticipantId> = link
-            .room
-            .iter()
-            .flat_map(|room| room.remote_participants().into_keys())
-            .map(|identity| participant_id(&identity))
-            .collect();
         for participant in present {
             self.emit(EngineEvent::ParticipantJoined { connection: connection.clone(), participant });
         }
@@ -869,8 +858,7 @@ impl Actor {
             }
             RoomEvent::LocalTrackPublished { .. } => self.apply_sender_key(),
             RoomEvent::LocalTrackRepublished { previous_sid, publication, .. } => {
-                self.republished(&previous_sid, publication.sid());
-                self.apply_sender_key();
+                self.republished(&previous_sid, publication.sid())
             }
             RoomEvent::Reconnecting => self.emit(EngineEvent::Reconnecting(connection)),
             RoomEvent::Reconnected => {
@@ -952,9 +940,8 @@ impl Actor {
     }
 
     fn republished(&mut self, previous: &TrackSid, new: TrackSid) {
-        let frames = Arc::clone(&self.frames);
         let renamed = |preview: &camera::Preview| {
-            frames.open(track_id(&new));
+            self.frames.open(track_id(&new));
             *preview.lock().unwrap_or_else(PoisonError::into_inner) = Some(track_id(&new));
         };
         if let Some(camera) = &mut self.camera
@@ -995,13 +982,7 @@ impl Actor {
     async fn set_microphone(&mut self, permit: Option<audio::MicPermit>) {
         self.microphone_wanted = permit.filter(audio::MicPermit::active);
         if self.microphone_wanted.is_none() {
-            if let Some(microphone) = &mut self.microphone {
-                microphone.capture = None;
-                if let Some(track) = &microphone.track {
-                    track.mute();
-                }
-            }
-            return self.emit(EngineEvent::Microphone(false));
+            return self.release_microphone();
         }
         let microphone = self.microphone.get_or_insert_with(|| Microphone {
             generation: 0,
@@ -1047,6 +1028,16 @@ impl Actor {
         self.emit(EngineEvent::Microphone(on));
     }
 
+    fn release_microphone(&mut self) {
+        if let Some(microphone) = &mut self.microphone {
+            microphone.capture = None;
+            if let Some(track) = &microphone.track {
+                track.mute();
+            }
+        }
+        self.emit(EngineEvent::Microphone(false));
+    }
+
     /// Open the selected device, returning `false` on failure.
     fn restart_microphone_capture(&mut self) -> bool {
         let generation = self.next_generation();
@@ -1078,11 +1069,8 @@ impl Actor {
                 true
             }
             Err(failure) => {
-                if let Some(track) = &self.microphone.as_ref().and_then(|one| one.track.as_ref()) {
-                    track.mute();
-                }
                 self.problem(failure);
-                self.emit(EngineEvent::Microphone(false));
+                self.release_microphone();
                 false
             }
         }
@@ -1116,15 +1104,7 @@ impl Actor {
         match direction {
             Direction::Capture if retry => self.restart_microphone(),
             Direction::Render if retry => self.start_speaker(),
-            Direction::Capture => {
-                if let Some(microphone) = &mut self.microphone {
-                    microphone.capture = None;
-                    if let Some(track) = &microphone.track {
-                        track.mute();
-                    }
-                }
-                self.emit(EngineEvent::Microphone(false));
-            }
+            Direction::Capture => self.release_microphone(),
             Direction::Render => {
                 if let Some((worker, _)) = &mut self.speaker {
                     *worker = None;
@@ -1261,7 +1241,7 @@ impl Actor {
         if let Some(camera) = self.camera.take()
             && let Some(sid) = camera.published
         {
-            // Stop the thread first to prevent a late preview from reappearing.
+            // Release the camera before waiting for the unpublish.
             drop(camera._capture);
             self.frames.remove(&track_id(&sid));
             self.unpublish(&sid).await;

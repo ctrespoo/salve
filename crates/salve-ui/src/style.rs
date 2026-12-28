@@ -353,7 +353,6 @@ impl Salve {
             .justify_center()
             .flex_none()
             .size(px(40.))
-            .text_color(rgb(self.p.sub))
             .child(icon(ic, 20., color))
             .when(self.dialog.is_none(), |d| self.with_tip(d, n))
     }

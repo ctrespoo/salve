@@ -3,8 +3,6 @@
 Maintainer tool only. Run from a checkout with Rust, Python 3.10+ and the JS
 bridge installed. Release and contributor builds use the checked-in outputs.
 """
-from __future__ import annotations
-
 import argparse
 import json
 from pathlib import Path

@@ -42,17 +42,19 @@ impl Salve {
             Pending::Voice(id, rec, reply),
         )
     }
+    fn preview_status(&self) -> Option<PlayerStatus> {
+        self.platform.player().status().filter(|s| &*s.id == "salve-preview")
+    }
     pub(super) fn stop_preview(&mut self) {
         self.desk.preview_seq += 1;
-        if self.platform.player().status().is_some_and(|s| &*s.id == "salve-preview") {
+        if self.preview_status().is_some() {
             self.platform.player().pause()
         }
     }
     pub(super) fn discard_preview(&mut self) {
         self.desk.preview_seq += 1;
-        let player = self.platform.player();
-        if player.status().is_some_and(|s| s.id.as_ref() == "salve-preview") {
-            player.stop();
+        if self.preview_status().is_some() {
+            self.platform.player().stop();
         }
     }
 
@@ -87,12 +89,7 @@ impl Salve {
         .detach()
     }
     pub(super) fn recording_wave(&self, total: u64, paused: bool) -> Div {
-        let position = self
-            .platform
-            .player()
-            .status()
-            .filter(|s| paused && s.id.as_ref() == "salve-preview")
-            .map(|s| s.position_ms.min(total));
+        let position = self.preview_status().filter(|_| paused).map(|s| s.position_ms.min(total));
         let bars = if self.small() {
             25
         } else if self.width < 1080. {
@@ -146,11 +143,7 @@ impl Salve {
         let t = self.t;
         let Some(rec) = &self.recorder else { return div() };
         let paused = rec.paused();
-        let playing = self
-            .platform
-            .player()
-            .status()
-            .is_some_and(|v| &*v.id == "salve-preview" && v.state == PlayerState::Playing);
+        let playing = self.preview_status().is_some_and(|v| v.state == PlayerState::Playing);
         row()
             .gap_1()
             .child(self.tool(
@@ -176,14 +169,11 @@ impl Salve {
                                 s.stop_preview()
                             } else {
                                 let from = s
-                                    .platform
-                                    .player()
-                                    .status()
+                                    .preview_status()
                                     .filter(|status| {
-                                        status.id.as_ref() == "salve-preview"
-                                            && s.recorder
-                                                .as_ref()
-                                                .is_some_and(|r| status.position_ms < r.elapsed_ms())
+                                        s.recorder
+                                            .as_ref()
+                                            .is_some_and(|r| status.position_ms < r.elapsed_ms())
                                     })
                                     .map_or(0, |s| s.position_ms);
                                 s.play_preview(from, cx)

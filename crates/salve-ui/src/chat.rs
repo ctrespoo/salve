@@ -1,7 +1,6 @@
 use super::*;
 use gpui_kit::TestSupportExt as _;
 
-#[derive(Clone)]
 pub(super) enum Pick {
     Attachment(FileFilter),
     Sticker(RoomId),
@@ -84,7 +83,6 @@ impl Salve {
         {
             self.resolve_reply(&t);
         }
-        self.local_drafts.prefilled = Some(draft.text.clone());
         self.desk.extra = draft.extra;
         self.desk.tagged = draft.tagged;
         self.set_attachment(draft.file, cx);
@@ -385,13 +383,7 @@ impl Salve {
                             match kind {
                                 Pick::Room(room) => {
                                     if matches!(&s.dialog,Some(Dialog::Settings(id)) if id==&room) {
-                                        if let Some(old) = s.form.preview.take() {
-                                            old.remove_asset(cx);
-                                        }
-                                        s.form.preview =
-                                            ImageFormat::from_mime_type(&file.mime).map(|format| {
-                                                Arc::new(Image::from_bytes(format, file.bytes.to_vec()))
-                                            });
+                                        s.replace_preview(&file, cx);
                                         s.form.photo = Some(file);
                                         s.form.remove_photo = false;
                                     }
@@ -399,13 +391,7 @@ impl Salve {
                                 Pick::Avatar => s.send(Command::SetAvatar(Some(file))),
                                 Pick::Sticker(id) => {
                                     if matches!(&s.dialog,Some(Dialog::Stickers(room)) if id==*room) {
-                                        if let Some(old) = s.form.preview.take() {
-                                            old.remove_asset(cx);
-                                        }
-                                        s.form.preview =
-                                            ImageFormat::from_mime_type(&file.mime).map(|format| {
-                                                Arc::new(Image::from_bytes(format, file.bytes.to_vec()))
-                                            });
+                                        s.replace_preview(&file, cx);
                                         s.error =
                                             s.form.preview.is_none().then_some(FailureKind::InvalidSticker);
                                         s.form.photo = s.form.preview.is_some().then_some(file);
@@ -413,13 +399,7 @@ impl Salve {
                                 }
                                 Pick::Community => {
                                     if matches!(s.dialog, Some(Dialog::Community | Dialog::Group)) {
-                                        if let Some(old) = s.form.preview.take() {
-                                            old.remove_asset(cx)
-                                        }
-                                        s.form.preview =
-                                            ImageFormat::from_mime_type(&file.mime).map(|format| {
-                                                Arc::new(Image::from_bytes(format, file.bytes.to_vec()))
-                                            });
+                                        s.replace_preview(&file, cx);
                                         s.form.photo = Some(file)
                                     }
                                 }
@@ -433,6 +413,12 @@ impl Salve {
             });
         })
         .detach()
+    }
+    /// Swap the image shown by the open form for the picked file.
+    fn replace_preview(&mut self, file: &Upload, cx: &mut App) {
+        self.drop_preview(cx);
+        self.form.preview = ImageFormat::from_mime_type(&file.mime)
+            .map(|format| Arc::new(Image::from_bytes(format, file.bytes.to_vec())));
     }
     fn record(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.recording_pending.is_some()
@@ -1067,7 +1053,7 @@ impl Salve {
                     .border_t_1()
                     .border_color(rgb(p.line))
                     .pt_2()
-                    .when(!matches!(tl.newer, History::Complete), |d| match &tl.newer {
+                    .map(|d| match &tl.newer {
                         History::Loading => d.child(self.hint(t.loading)),
                         History::Failed(_) => {
                             d.child(self.btn("refresh-cw", t.retry, send(Command::LoadNewer(id.clone()))))
@@ -1153,7 +1139,7 @@ impl Salve {
         let t = self.t;
         let narrow = side || self.small();
         let previews = self.requests.previews.borrow();
-        let small = side || self.width < 1030. || self.desk.pane.is_some() && self.width < 1430.;
+        let small = self.compact_rows(side);
         let avatar = if small { 32. } else { 40. };
         let now = self.platform.now_ms();
         let mut grouped = self
@@ -1520,8 +1506,7 @@ impl Salve {
                 )
                 .size(px(if tight { 34. } else { 40. }))
                 .rounded_full()
-                .bg(rgb(SUN))
-                .text_color(rgb(INK)),
+                .bg(rgb(SUN)),
             ),
         )
     }

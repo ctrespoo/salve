@@ -128,9 +128,7 @@ impl Salve {
                         .child(self.btn("arrow-left", t.back, |s, w, cx| {
                             s.error = None;
                             s.form.photo = None;
-                            if let Some(old) = s.form.preview.take() {
-                                old.remove_asset(cx);
-                            }
+                            s.drop_preview(cx);
                             s.set(Field::StickerDescription, "", w, cx);
                         }))
                         .child(self.primary("send-horizontal", t.sticker_send, Self::post_sticker_image)),
@@ -163,7 +161,7 @@ impl Salve {
             let current = picker.page.min(pack.items.len().saturating_sub(1) / page);
             let start = current * page;
             let end = (start + page).min(pack.items.len());
-            let items = pack.items.get(start..end).unwrap_or_default();
+            let items = &pack.items[start..end];
             for chunk in items.chunks(cols) {
                 grid = grid.child(
                     row()

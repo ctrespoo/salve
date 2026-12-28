@@ -63,14 +63,6 @@ export function prefers_dark() {
   return matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
-export function now_ms() {
-  return Date.now();
-}
-
-export function utc_offset_minutes(timestamp) {
-  return -new Date(timestamp).getTimezoneOffset();
-}
-
 export function app_ready() {
   window.dispatchEvent(new Event('salve-ready'));
 }
@@ -86,8 +78,6 @@ export function locate_once() {
     }, () => resolve(null), { maximumAge: 0, enableHighAccuracy: false, timeout: 12000 });
   });
 }
-
-// File selection and download
 
 export function pick_files(accept, multiple, camera, maxFiles, maxBytes) {
   // Create and click synchronously while the user gesture is active.
@@ -129,8 +119,6 @@ export function save_file(name, bytes) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
-
-// Application sounds
 
 let context;
 const sounds = new Map();
@@ -219,10 +207,8 @@ export function stop_sound(id) {
   }
 }
 
-// Received media
-
 let voice; // { id, audio, url, failed }
-let video; // { element, url, onKey }
+let video; // { element, player, url, onKey }
 
 function release_voice() {
   if (!voice) return;
@@ -272,7 +258,7 @@ export function audio_status() {
   return [id, state, audio.ended ? 0 : audio.currentTime * 1000];
 }
 
-export function close_video() {
+function close_video() {
   if (!video) return;
   removeEventListener('keydown', video.onKey, true);
   video.player.pause();
@@ -317,8 +303,6 @@ export function open_video(mime, bytes, closeLabel) {
   element.showModal();
 }
 
-// Voice recording
-
 const RECORDING_TYPES = ['audio/ogg;codecs=opus', 'audio/webm;codecs=opus', 'audio/mp4'];
 
 // A browser may leave a permission prompt open after a chat has closed.
@@ -331,7 +315,7 @@ export function cancel_recording_request() {
   request?.stream?.getTracks().forEach(track => track.stop());
 }
 
-export async function start_recording(echoCancellation = true, noiseSuppression = true, microphone = '') {
+export async function start_recording(echoCancellation, noiseSuppression, microphone) {
   cancel_recording_request();
   const request = {};
   microphoneRequest = request;
@@ -463,8 +447,6 @@ async function recorded(session, duration) {
   }
   return [session.recorder.mimeType, new Uint8Array(await blob.arrayBuffer()), duration, waveform];
 }
-
-// Notifications
 
 // Some platforms expose the API only for installed apps. The tab title still
 // works without asking for a notification permission here.

@@ -1,7 +1,6 @@
-//! Simulate refused, delayed and interrupted requests for reactions, edits, deletions, forwards, messages,
-//! community creation and missed calls. A local proxy controls failures. Set `SALVE_E2E=localhost:18008`.
+//! Simulate refused, delayed and interrupted requests for reactions, edits, deletions, forwards and
+//! messages. A local proxy controls failures. Set `SALVE_E2E=localhost:18008`.
 #![cfg(windows)]
-#![allow(dead_code)]
 
 #[path = "support/proxy.rs"]
 mod proxy;
@@ -10,14 +9,13 @@ mod support;
 use proxy::Proxy;
 use salve_api::*;
 use std::time::{Duration, Instant};
-use support::{Device, PASSWORD, Raw, data_dir, register, say, server, step};
+use support::{Device, Raw, data_dir, register, register_on, say, server, step};
 
 const SLOW: Duration = Duration::from_secs(3);
 
 struct Account {
     proxy: Proxy,
     device: Device,
-    user: String,
     dir: support::DataDir,
 }
 
@@ -26,20 +24,12 @@ fn account(tag: &'static str) -> Account {
     let stamp = std::time::UNIX_EPOCH.elapsed().expect("clock").as_millis();
     let user = format!("{tag}{stamp}");
     let dir = data_dir(tag);
-    let mut device = Device::start(tag, &dir);
-    device.ok(Command::Register {
-        server: proxy.address.as_str().into(),
-        user: user.as_str().into(),
-        password: Secret::new(PASSWORD),
-        token: None,
-    });
-    device.signed_in();
-    device.online();
-    Account { proxy, device, user, dir }
+    let (device, _) = register_on(proxy.address.as_str().into(), tag, &user, &dir);
+    Account { proxy, device, dir }
 }
 
 fn group(device: &mut Device, invite: Vec<UserId>) -> RoomId {
-    let room = device.room(Command::CreateGroup { name: "Falhas".into(), avatar: None, invite });
+    let room = device.room(Command::CreateGroup { name: "Failures".into(), avatar: None, invite });
     device.wait("group", |state| state.room(&room).map(|_| ()));
     device.ok(Command::OpenTimeline(room.clone()));
     room
@@ -60,11 +50,6 @@ fn edit(room: &RoomId, message: &Message, text: &str) -> Command {
 
 fn delete(room: &RoomId, message: &Message) -> Command {
     Command::DeleteMessage { room: room.clone(), message: message.id.clone(), reason: None }
-}
-
-fn send(room: &RoomId, text: &str) -> Command {
-    let mentions = Mentions::default();
-    Command::SendText { room: room.clone(), text: text.into(), mentions, reply_to: None }
 }
 
 /// Find the message with this identifier once it satisfies the predicate.
@@ -99,19 +84,17 @@ fn say_sent(device: &mut Device, room: &RoomId, text: &str) -> Message {
     sent(device, room, text)
 }
 
-/// Check that the request is still pending after a short delay.
 fn still_waiting(device: &mut Device, request: RequestId) {
     std::thread::sleep(Duration::from_millis(1200));
-    device.wait("events", |_| Some(()));
     assert!(!device.finished(request), "request completed before the provider responded");
 }
 
 #[test]
 #[ignore = "requires infra/dev"]
 fn reactions_wait_for_the_provider_and_never_block_the_room() {
-    let Account { proxy, mut device, .. } = account("reagir");
+    let Account { proxy, mut device, .. } = account("react");
     let room = group(&mut device, Vec::new());
-    let message = say_sent(&mut device, &room, "alvo");
+    let message = say_sent(&mut device, &room, "target");
 
     step("rejected reaction disappears, request fails and queue advances");
     proxy.fail("/send/m.reaction", 403);
@@ -119,7 +102,7 @@ fn reactions_wait_for_the_provider_and_never_block_the_room() {
     assert_eq!(failure.kind, FailureKind::PermissionDenied, "{failure}");
     when(&mut device, &room, &message.id, "reaction undone", |m| m.reactions.is_empty());
     proxy.clear();
-    say_sent(&mut device, &room, "depois da recusa");
+    say_sent(&mut device, &room, "after the refusal");
 
     step("delayed reaction stays pending until the response");
     proxy.delay("/send/m.reaction", SLOW);
@@ -169,14 +152,14 @@ fn reactions_wait_for_the_provider_and_never_block_the_room() {
 #[test]
 #[ignore = "requires infra/dev"]
 fn edits_and_deletions_show_what_the_provider_has_not_accepted() {
-    let Account { proxy, mut device, .. } = account("apagar");
+    let Account { proxy, mut device, .. } = account("delete");
     let room = group(&mut device, Vec::new());
     let message = say_sent(&mut device, &room, "original");
 
     step("restore the message on rejected deletion");
     proxy.fail_after("/redact/", 403, SLOW);
     let request = device.send(delete(&room, &message));
-    let deleting = when(&mut device, &room, &message.id, "apagando", |m| m.change == Some(Change::Deleting));
+    let deleting = when(&mut device, &room, &message.id, "deleting", |m| m.change == Some(Change::Deleting));
     assert_eq!(body(&deleting), "original");
     still_waiting(&mut device, request);
     let failure = device.result(request).expect_err("403");
@@ -187,34 +170,34 @@ fn edits_and_deletions_show_what_the_provider_has_not_accepted() {
 
     step("restore original on rejected edit");
     proxy.fail_after("/send/", 403, SLOW);
-    let request = device.send(edit(&room, &message, "recusado"));
-    when(&mut device, &room, &message.id, "editando", |m| {
-        m.change == Some(Change::Editing) && body(m) == "recusado"
+    let request = device.send(edit(&room, &message, "refused edit"));
+    when(&mut device, &room, &message.id, "editing", |m| {
+        m.change == Some(Change::Editing) && body(m) == "refused edit"
     });
     still_waiting(&mut device, request);
     device.result(request).expect_err("403");
-    when(&mut device, &room, &message.id, "texto antigo", |m| {
+    when(&mut device, &room, &message.id, "old text", |m| {
         m.change.is_none() && body(m) == "original" && !m.edited
     });
     proxy.clear();
 
     step("delayed edit acceptance");
     proxy.delay("/send/", SLOW);
-    let request = device.send(edit(&room, &message, "editado"));
-    when(&mut device, &room, &message.id, "editando", |m| m.change == Some(Change::Editing));
+    let request = device.send(edit(&room, &message, "edited text"));
+    when(&mut device, &room, &message.id, "editing", |m| m.change == Some(Change::Editing));
     still_waiting(&mut device, request);
     device.result(request).expect("accepted");
-    when(&mut device, &room, &message.id, "editada", |m| m.change.is_none() && m.edited);
+    when(&mut device, &room, &message.id, "edit accepted", |m| m.change.is_none() && m.edited);
     proxy.clear();
 
     step("provider accepts the deletion after a delay");
     proxy.delay("/redact/", SLOW);
     let request = device.send(delete(&room, &message));
-    let deleting = when(&mut device, &room, &message.id, "apagando", |m| m.change == Some(Change::Deleting));
-    assert_eq!(body(&deleting), "editado");
+    let deleting = when(&mut device, &room, &message.id, "deleting", |m| m.change == Some(Change::Deleting));
+    assert_eq!(body(&deleting), "edited text");
     still_waiting(&mut device, request);
     device.result(request).expect("accepted");
-    when(&mut device, &room, &message.id, "apagada", |m| m.body == Body::Deleted && m.change.is_none());
+    when(&mut device, &room, &message.id, "deleted", |m| m.body == Body::Deleted && m.change.is_none());
     proxy.clear();
     device.assert_one_reply_each();
 }
@@ -222,10 +205,10 @@ fn edits_and_deletions_show_what_the_provider_has_not_accepted() {
 #[test]
 #[ignore = "requires infra/dev"]
 fn refused_and_failing_messages_stay_visible() {
-    let Account { proxy, mut device, .. } = account("texto");
+    let Account { proxy, mut device, .. } = account("refused-text");
     let room = group(&mut device, Vec::new());
     let target = group(&mut device, Vec::new());
-    let original = say_sent(&mut device, &room, "para encaminhar");
+    let original = say_sent(&mut device, &room, "to be forwarded");
     let forward = Command::Forward {
         from: room.clone(),
         messages: vec![original.id.clone()],
@@ -248,11 +231,11 @@ fn refused_and_failing_messages_stay_visible() {
 
     step("a rejected message does not obscure the following one");
     proxy.fail("/send/", 403);
-    device.ok(send(&room, "primeira"));
+    say(&mut device, &room, "first one");
     let failed = |m: &Message| matches!(m.delivery, Delivery::Failed(_));
-    let first = device.wait("failure", |state| state.text(&room, "primeira").filter(failed));
-    device.ok(send(&room, "segunda"));
-    device.wait("blocked with a notification", |state| state.text(&room, "segunda").filter(failed));
+    let first = device.wait("failure", |state| state.text(&room, "first one").filter(failed));
+    say(&mut device, &room, "second one");
+    device.wait("blocked with a notification", |state| state.text(&room, "second one").filter(failed));
     let preview = device.wait("pending preview", |state| state.room(&room)?.latest.clone());
     assert!(preview.pending, "{preview:?}");
     let stuck = device.call(react(&room, &original, "👍")).expect_err("previously rejected message");
@@ -261,28 +244,28 @@ fn refused_and_failing_messages_stay_visible() {
 
     step("retry immediately restores Sending");
     proxy.delay("/send/", SLOW);
-    let second = device.wait("second", |state| state.text(&room, "segunda"));
+    let second = device.wait("second", |state| state.text(&room, "second one"));
     device.ok(Command::RetrySend { room: room.clone(), message: second.id.clone() });
     let sending = |m: &Message| matches!(m.delivery, Delivery::Sending { .. });
     when(&mut device, &room, &first.id, "first message sending", sending);
     when(&mut device, &room, &second.id, "second message sending", sending);
     proxy.clear();
-    sent(&mut device, &room, "primeira");
-    sent(&mut device, &room, "segunda");
+    sent(&mut device, &room, "first one");
+    sent(&mut device, &room, "second one");
     device.wait("accepted preview", |state| (!state.room(&room)?.latest.as_ref()?.pending).then_some(()));
 
     step("HTTP 500 is distinct from a network error");
     proxy.fail("/send/", 500);
-    device.ok(send(&room, "com o servidor mal"));
+    say(&mut device, &room, "while the server is down");
     let broken = device.wait("server unavailable", |state| {
-        state.text(&room, "com o servidor mal").filter(|m| {
+        state.text(&room, "while the server is down").filter(|m| {
             matches!(&m.delivery, Delivery::Failed(failure) if failure.kind == FailureKind::ServerUnavailable)
         })
     });
     device.wait("pending preview", |state| state.room(&room)?.latest.as_ref()?.pending.then_some(()));
     proxy.clear();
     device.ok(Command::RetrySend { room: room.clone(), message: broken.id });
-    sent(&mut device, &room, "com o servidor mal");
+    sent(&mut device, &room, "while the server is down");
 
     step("other requests distinguish server and network failures too");
     proxy.fail("/user_directory/search", 502);
@@ -295,31 +278,30 @@ fn refused_and_failing_messages_stay_visible() {
 #[test]
 #[ignore = "requires infra/dev"]
 fn pending_changes_survive_a_restart() {
-    let Account { proxy, mut device, dir, .. } = account("reabrir");
+    let Account { proxy, mut device, dir, .. } = account("reopen");
     let room = group(&mut device, Vec::new());
-    let edited = say_sent(&mut device, &room, "vai mudar");
-    let deleted = say_sent(&mut device, &room, "vai sumir");
-    let liked = say_sent(&mut device, &room, "curtida");
-    let loved = say_sent(&mut device, &room, "amada");
+    let edited = say_sent(&mut device, &room, "will change");
+    let deleted = say_sent(&mut device, &room, "will vanish");
+    let liked = say_sent(&mut device, &room, "liked");
+    let loved = say_sent(&mut device, &room, "loved");
     device.ok(react(&room, &loved, "🎉"));
 
     proxy.cut(true);
     device.wait("disconnected", |state| (state.connection == Some(Connection::Offline)).then_some(()));
     let waiting = [
-        device.send(edit(&room, &edited, "mudou")),
+        device.send(edit(&room, &edited, "changed")),
         device.send(delete(&room, &deleted)),
         device.send(react(&room, &liked, "👍")),
         device.send(react(&room, &loved, "🎉")),
     ];
-    device.ok(send(&room, "in the dark"));
+    say(&mut device, &room, "in the dark");
     std::thread::sleep(Duration::from_secs(2));
-    device.wait("events", |_| Some(()));
     assert!(waiting.iter().all(|request| !device.finished(*request)), "requests wait offline");
     drop(device);
     std::thread::sleep(Duration::from_secs(2));
 
     step("pending remains pending after reopening offline");
-    let mut device = Device::start("reabrir", &dir);
+    let mut device = Device::start("reopen", &dir);
     device.signed_in();
     device.wait("room", |state| state.room(&room).map(|_| ()));
     device.ok(Command::OpenTimeline(room.clone()));
@@ -328,14 +310,14 @@ fn pending_changes_survive_a_restart() {
         state
             .messages(&room)
             .find(|m| is(m, &edited))
-            .filter(|m| m.change == Some(Change::Editing) && body(m) == "mudou")
+            .filter(|m| m.change == Some(Change::Editing) && body(m) == "changed")
             .map(|_| ())
     });
     device.wait("pending deletion retains text", |state| {
         state
             .messages(&room)
             .find(|m| is(m, &deleted))
-            .filter(|m| m.change == Some(Change::Deleting) && body(m) == "vai sumir")
+            .filter(|m| m.change == Some(Change::Deleting) && body(m) == "will vanish")
             .map(|_| ())
     });
     device.wait("pending reaction", |state| {
@@ -362,7 +344,6 @@ fn pending_changes_survive_a_restart() {
     device.assert_one_reply_each();
 }
 
-/// All requests have completed successfully.
 fn accepted(device: &mut Device, requests: &[RequestId]) {
     for request in requests {
         device.result(*request).expect("accepted");
@@ -372,7 +353,7 @@ fn accepted(device: &mut Device, requests: &[RequestId]) {
 #[test]
 #[ignore = "requires infra/dev"]
 fn quick_repetitions_keep_the_last_intention() {
-    let Account { proxy, mut device, .. } = account("repetir");
+    let Account { proxy, mut device, .. } = account("repeat");
     let (mut peer, account) = register("observer", &format!("observer{}", unique_stamp()));
     let room = group(&mut device, vec![account.user_id.clone()]);
     peer.wait("invitation", |s| s.room(&room).map(|_| ()));
@@ -419,7 +400,7 @@ fn quick_repetitions_keep_the_last_intention() {
 
     step("restore a reaction while removal is in flight");
     device.ok(react(&room, &message, "🎉"));
-    when(&mut device, &room, &message.id, "reagiu", |m| m.reactions.iter().any(|r| r.mine && !r.pending));
+    when(&mut device, &room, &message.id, "reacted", |m| m.reactions.iter().any(|r| r.mine && !r.pending));
     proxy.delay("/redact/", SLOW);
     let off = device.send(react(&room, &message, "🎉"));
     std::thread::sleep(Duration::from_secs(1));
@@ -431,29 +412,29 @@ fn quick_repetitions_keep_the_last_intention() {
     step("two edits to an unsent message");
     proxy.cut(true);
     device.wait("disconnected", |state| (state.connection == Some(Connection::Offline)).then_some(()));
-    device.ok(send(&room, "rascunho"));
-    let draft = device.wait("queued", |state| state.text(&room, "rascunho"));
-    let first = device.send(edit(&room, &draft, "segundo texto"));
-    let draft = device.wait("first edit", |state| state.text(&room, "segundo texto"));
-    let second = device.send(edit(&room, &draft, "terceiro texto"));
-    device.wait("second edit", |state| state.text(&room, "terceiro texto").map(|_| ()));
+    say(&mut device, &room, "draft");
+    let draft = device.wait("queued", |state| state.text(&room, "draft"));
+    let first = device.send(edit(&room, &draft, "second text"));
+    let draft = device.wait("first edit", |state| state.text(&room, "second text"));
+    let second = device.send(edit(&room, &draft, "third text"));
+    device.wait("second edit", |state| state.text(&room, "third text").map(|_| ()));
     assert!(!device.finished(first), "the first edit completed before the provider responded");
     proxy.cut(false);
     accepted(&mut device, &[first, second]);
-    sent(&mut device, &room, "terceiro texto");
+    sent(&mut device, &room, "third text");
     device.assert_one_reply_each();
 }
 
 #[test]
 #[ignore = "requires infra/dev"]
 fn a_failing_destination_does_not_leave_the_others_behind() {
-    let Account { proxy, mut device, .. } = account("destinos");
+    let Account { proxy, mut device, .. } = account("destinations");
     let room = group(&mut device, Vec::new());
     let target = group(&mut device, Vec::new());
-    let original = say_sent(&mut device, &room, "para encaminhar");
+    let original = say_sent(&mut device, &room, "to be forwarded");
 
     proxy.fail_after("/send/", 403, SLOW);
-    let to = vec![target.clone(), RoomId::new("!nada:localhost")];
+    let to = vec![target.clone(), RoomId::new("!nowhere:localhost")];
     let request = device.send(Command::Forward { from: room.clone(), messages: vec![original.id], to });
     device.result(request).expect_err("all destinations rejected the forward");
     std::thread::sleep(Duration::from_secs(1));
@@ -465,15 +446,15 @@ fn a_failing_destination_does_not_leave_the_others_behind() {
 #[test]
 #[ignore = "requires infra/dev"]
 fn a_provider_error_never_leaves_the_queue_stuck_in_silence() {
-    let Account { proxy, mut device, .. } = account("erro500");
+    let Account { proxy, mut device, .. } = account("error500");
     let room = group(&mut device, Vec::new());
-    let message = say_sent(&mut device, &room, "alvo");
+    let message = say_sent(&mut device, &room, "target");
     let unavailable = |m: &Message| matches!(&m.delivery, Delivery::Failed(failure) if failure.kind == FailureKind::ServerUnavailable);
 
     step("a message with HTTP 500 remains failed during retries, then sends automatically");
     proxy.fail_after("/send/", 500, SLOW);
-    device.ok(send(&room, "insiste"));
-    let failed = device.wait("failure", |state| state.text(&room, "insiste").filter(unavailable));
+    say(&mut device, &room, "persists");
+    let failed = device.wait("failure", |state| state.text(&room, "persists").filter(unavailable));
     let until = Instant::now() + Duration::from_secs(12);
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(200));
@@ -482,11 +463,11 @@ fn a_provider_error_never_leaves_the_queue_stuck_in_silence() {
         assert!(unavailable(&shown), "{:?}", shown.delivery);
     }
     proxy.clear();
-    sent(&mut device, &room, "insiste");
+    sent(&mut device, &room, "persists");
 
     for (label, path, command) in [
         ("reaction", "/send/m.reaction", react(&room, &message, "👍")),
-        ("edit", "/send/m.room.encrypted", edit(&room, &message, "mudou")),
+        ("edit", "/send/m.room.encrypted", edit(&room, &message, "changed")),
         ("deletion", "/redact/", delete(&room, &message)),
     ] {
         step(&format!("{label} with HTTP 500 stops, reports the cause and advances the queue"));
@@ -496,7 +477,7 @@ fn a_provider_error_never_leaves_the_queue_stuck_in_silence() {
         let behind = format!("following {label}");
         // Edits and new messages use the same encrypted event endpoint. The second request must wait for
         // the first.
-        device.ok(send(&room, &behind));
+        say(&mut device, &room, &behind);
         let failure = device.result(request).expect_err("500");
         assert_eq!(failure.kind, FailureKind::ServerUnavailable, "{failure}");
         if label == "edit" {
@@ -505,8 +486,8 @@ fn a_provider_error_never_leaves_the_queue_stuck_in_silence() {
         sent(&mut device, &room, &behind);
         proxy.clear();
     }
-    let unchanged = when(&mut device, &room, &message.id, "desfeito", |m| m.change.is_none());
-    assert_eq!(body(&unchanged), "alvo");
+    let unchanged = when(&mut device, &room, &message.id, "undone", |m| m.change.is_none());
+    assert_eq!(body(&unchanged), "target");
     assert!(unchanged.reactions.is_empty(), "{unchanged:?}");
     device.assert_one_reply_each();
 }
@@ -514,7 +495,7 @@ fn a_provider_error_never_leaves_the_queue_stuck_in_silence() {
 #[test]
 #[ignore = "requires infra/dev"]
 fn a_refused_message_does_not_hide_newer_ones() {
-    let Account { proxy, mut device, .. } = account("previa");
+    let Account { proxy, mut device, .. } = account("preview");
     let (mut other, other_account) = register("bia", &format!("bia{}", unique_stamp()));
     let room = group(&mut device, vec![other_account.user_id]);
     other.wait("invitation", |state| state.room(&room).map(|_| ()));
@@ -522,9 +503,9 @@ fn a_refused_message_does_not_hide_newer_ones() {
     other.ok(Command::OpenTimeline(room.clone()));
 
     proxy.fail("/send/", 403);
-    device.ok(send(&room, "recusada"));
+    say(&mut device, &room, "refused message");
     device.wait("preview of the rejected message", |state| {
-        let delivery = state.text(&room, "recusada")?.delivery;
+        let delivery = state.text(&room, "refused message")?.delivery;
         let latest = state.room(&room)?.latest.as_ref()?;
         (matches!(delivery, Delivery::Failed(_)) && latest.mine && latest.pending).then_some(())
     });

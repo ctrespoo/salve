@@ -145,7 +145,6 @@ impl Salve {
             Command::OpenTimeline(_)
                 | Command::LoadMedia(_)
                 | Command::SearchMessages { .. }
-                | Command::ListThreads { .. }
                 | Command::LoadPinned(_)
                 | Command::LoadBookmarks { .. }
                 | Command::BrowseShared { .. }

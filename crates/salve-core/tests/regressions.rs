@@ -2,20 +2,21 @@
 #![cfg(windows)]
 #![allow(dead_code)]
 
+#[path = "support/proxy.rs"]
+mod proxy;
 mod support;
 
+use proxy::Proxy;
 use salve_api::*;
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::atomic::{AtomicU32, Ordering},
     time::Duration,
 };
-use support::{Device, PASSWORD, Raw, data_dir, register, request, say, see, server, step};
+use support::{
+    Device, Raw, channel_names, data_dir, now_ms, png, register, register_on, request, say, see, server,
+    sign_in, step,
+};
 
 /// Use unique names on each run because the shared Synapse instance retains state.
 fn unique(name: &str) -> String {
@@ -32,12 +33,6 @@ fn community(name: &str, with_default_channels: bool) -> Command {
     }
 }
 
-fn channel_names(device: &Device, community: &RoomId) -> Vec<String> {
-    let community = device.state.community(community);
-    let categories = community.into_iter().flat_map(|community| community.categories.iter());
-    categories.flat_map(|category| category.channels.iter()).map(|c| c.name.to_string()).collect()
-}
-
 fn pause(seconds: u64) {
     std::thread::sleep(Duration::from_secs(seconds));
 }
@@ -45,11 +40,11 @@ fn pause(seconds: u64) {
 #[test]
 #[ignore = "requires infra/dev"]
 fn community_with_default_channels() {
-    let name = unique("dona");
+    let name = unique("owner");
     let (mut ana, _) = register("ana", &name);
 
     step("community with initial channels");
-    let command = community("Clube", true);
+    let command = community("Club", true);
     let club = ana.room(command);
     ana.wait("three channels", |state| {
         let community = state.community(&club)?;
@@ -66,92 +61,15 @@ fn community_with_default_channels() {
     assert_eq!(raw.get("/joined_rooms")["joined_rooms"].as_array().map(Vec::len), Some(4));
 }
 
-/// Proxy requests to Synapse and reject the nth `createRoom`.
-fn failing_proxy(upstream: String, fail: u32) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("available port");
-    let address = format!("localhost:{}", listener.local_addr().expect("port").port());
-    let creations = Arc::new(AtomicU32::new(0));
-    std::thread::spawn(move || {
-        for client in listener.incoming().flatten() {
-            let (upstream, creations) = (upstream.clone(), Arc::clone(&creations));
-            std::thread::spawn(move || forward(client, &upstream, &creations, fail));
-        }
-    });
-    address
-}
-
-fn forward(mut client: TcpStream, upstream: &str, creations: &AtomicU32, fail: u32) -> Option<()> {
-    let mut reader = BufReader::new(client.try_clone().ok()?);
-    let mut head = String::new();
-    let mut length = 0;
-    let mut first = true;
-    let mut create = false;
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line).ok()? == 0 {
-            return None;
-        }
-        if line == "\r\n" {
-            break;
-        }
-        let lower = line.to_ascii_lowercase();
-        if let Some(value) = lower.strip_prefix("content-length:") {
-            length = value.trim().parse().ok()?;
-        }
-        create |= first && line.contains("/createRoom");
-        // Discovery would direct the client to Synapse and bypass the proxy.
-        if first && line.contains("/.well-known/") {
-            let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            return client.write_all(response.as_bytes()).ok();
-        }
-        first = false;
-        if !lower.starts_with("connection:") {
-            head.push_str(&line);
-        }
-    }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body).ok()?;
-    // The server address in the login response would bypass the proxy.
-    let login = head.contains("/login");
-    if create && creations.fetch_add(1, Ordering::SeqCst) + 1 == fail {
-        let error = r#"{"errcode":"M_FORBIDDEN","error":"falha de teste"}"#;
-        let response = format!(
-            "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-             Connection: close\r\n\r\n{error}",
-            error.len()
-        );
-        return client.write_all(response.as_bytes()).ok();
-    }
-    let mut server = TcpStream::connect(upstream).ok()?;
-    server.write_all(format!("{head}Connection: close\r\n\r\n").as_bytes()).ok()?;
-    server.write_all(&body).ok()?;
-    if !login {
-        return std::io::copy(&mut server, &mut client).ok().map(|_| ());
-    }
-    let mut response = Vec::new();
-    server.read_to_end(&mut response).ok()?;
-    let text = String::from_utf8_lossy(&response).replace("\"well_known\"", "\"ignored___\"");
-    client.write_all(text.as_bytes()).ok()
-}
-
 #[test]
 #[ignore = "requires infra/dev"]
 fn a_channel_that_fails_is_reported_and_leaves_no_nameless_room() {
-    let name = unique("falha");
-    let upstream = server().replace("localhost", "127.0.0.1");
-    let proxy = failing_proxy(upstream, 4);
-    let mut ana = Device::start("ana", &data_dir("ana"));
-    ana.ok(Command::Register {
-        server: proxy.into(),
-        user: name.clone().into(),
-        password: Secret::new(PASSWORD),
-        token: None,
-    });
-    ana.signed_in();
-    ana.online();
+    let name = unique("failure");
+    let proxy = Proxy::start(server().to_string());
+    let (mut ana, _) = register_on(proxy.address.as_str().into(), "ana", &name, &data_dir("ana"));
 
-    let command = community("Meio", true);
-    // Channel creation runs concurrently. Reject whichever request arrives last.
+    let command = community("Midway", true);
+    proxy.fail(r#""name":"announcements""#, 403);
     let outcome = ana.ok(command);
     let Outcome::Community { id: club, missing } = outcome else { panic!("{outcome:?}") };
     assert_eq!(missing.len(), 1, "{missing:?}");
@@ -191,7 +109,7 @@ fn who_accepts_sees_the_members_and_the_channel_names() {
     assert!(both.iter().all(|id| listed.contains(&(id.clone(), MemberState::Joined))), "{listed:?}");
 
     step("community");
-    let command = community("Bairro", true);
+    let command = community("District", true);
     let club = ana.room(command);
     ana.wait("channels", |state| (state.rooms.len() == 4).then_some(()));
     ana.ok(Command::Invite { room: club.clone(), users: vec![rui_account.user_id] });
@@ -231,7 +149,7 @@ fn short_conversations_reach_their_start() {
     let (mut rui, rui_account) = register("rui", &rui_name);
 
     step("new group");
-    let group = ana.room(Command::CreateGroup { name: "Novo".into(), avatar: None, invite: vec![] });
+    let group = ana.room(Command::CreateGroup { name: "New".into(), avatar: None, invite: vec![] });
     complete(&mut ana, &group, "new group");
 
     step("short direct chat");
@@ -239,36 +157,26 @@ fn short_conversations_reach_their_start() {
     rui.wait("invitation", |state| state.room(&direct).map(|_| ()));
     rui.ok(Command::Join(direct.clone()));
     ana.ok(Command::OpenTimeline(direct.clone()));
-    for text in ["um", "dois", "três"] {
+    for text in ["one", "two", "three"] {
         say(&mut ana, &direct, text);
     }
-    see(&mut ana, &direct, "três");
-    complete(&mut ana, &direct, "conversa");
+    see(&mut ana, &direct, "three");
+    complete(&mut ana, &direct, "chat");
     complete(&mut rui, &direct, "new member's chat");
 
     step("new channel");
     let command = community("Praça", true);
     let club = ana.room(command);
-    let general = ana.wait("channel", |state| state.channel(&club, "geral").map(|c| c.id.clone()));
+    let general = ana.wait("channel", |state| state.channel(&club, "general").map(|c| c.id.clone()));
     complete(&mut ana, &general, "new channel");
 
     step("long history loads page by page to the beginning");
-    let raw = Raw::login(&ana_name);
-    let long = RoomId::new(
-        request("POST", "/createRoom", &raw.token, &json!({ "name": "Longa" }))["room_id"].as_str().unwrap(),
-    );
-    let mut raw = raw;
+    let mut raw = Raw::login(&ana_name);
+    let long = raw.create_room(&json!({ "name": "Long" }));
     for number in 0..120 {
         raw.text(&long, &format!("m{number}"));
     }
-    let mut late = Device::start("late", &data_dir("late"));
-    late.ok(Command::SignInWithPassword {
-        server: server(),
-        user: ana_name.as_str().into(),
-        password: Secret::new(PASSWORD),
-    });
-    late.signed_in();
-    late.online();
+    let (mut late, _) = sign_in("late", &ana_name);
     late.wait("room", |state| state.room(&long).map(|_| ()));
     late.ok(Command::OpenTimeline(long.clone()));
     pause(3);
@@ -290,17 +198,6 @@ fn short_conversations_reach_their_start() {
     });
 }
 
-fn png() -> Upload {
-    let picture = image::RgbImage::from_pixel(32, 32, image::Rgb([10, 120, 200]));
-    let mut bytes = std::io::Cursor::new(Vec::new());
-    picture.write_to(&mut bytes, image::ImageFormat::Png).expect("in-memory PNG");
-    Upload { file_name: "foto.png".into(), mime: "image/png".into(), bytes: bytes.into_inner().into() }
-}
-
-fn now_ms() -> i64 {
-    i64::try_from(std::time::UNIX_EPOCH.elapsed().expect("clock").as_millis()).expect("time")
-}
-
 #[test]
 #[ignore = "requires infra/dev"]
 fn the_list_orders_by_activity_and_shows_previews() {
@@ -314,19 +211,20 @@ fn the_list_orders_by_activity_and_shows_previews() {
     };
 
     step("long conversation ending with events without previews");
-    let busy = create("Café das seis");
+    let busy = create("Six o'clock café");
     for number in 0..60 {
         raw.text(&busy, &format!("m{number}"));
     }
     for number in 0..25 {
         let path = format!("/rooms/{}/state/m.room.topic", busy.as_str());
-        request("PUT", &path, &raw.token, &json!({ "topic": format!("assunto {number}") }));
+        request("PUT", &path, &raw.token, &json!({ "topic": format!("topic {number}") }));
     }
 
     step("a new group appears first with its creation time");
     pause(1);
     let before = now_ms() - 30_000;
-    let group = ana.room(Command::CreateGroup { name: "Pedal".into(), avatar: Some(png()), invite: vec![] });
+    let group =
+        ana.room(Command::CreateGroup { name: "Pedal".into(), avatar: Some(png(32, 32)), invite: vec![] });
     let ordered = |state: &support::State| {
         let room = state.room(&group)?;
         room.avatar.as_ref()?;
@@ -335,14 +233,7 @@ fn the_list_orders_by_activity_and_shows_previews() {
     ana.wait("group with photo at the top", ordered);
 
     step("first login on a different device");
-    let mut late = Device::start("late", &data_dir("late"));
-    late.ok(Command::SignInWithPassword {
-        server: server(),
-        user: ana_name.as_str().into(),
-        password: Secret::new(PASSWORD),
-    });
-    late.signed_in();
-    late.online();
+    let (mut late, _) = sign_in("late", &ana_name);
     late.wait("group at the top and preview in the other chat", |state| {
         ordered(state)?;
         let preview = state.room(&busy)?.latest.as_ref()?;
@@ -358,7 +249,7 @@ fn formatted_messages_arrive_as_markdown() {
     ana.ok(Command::SetDisplayName("Ana Lima".into()));
     let (mut rui, rui_account) = register("rui", &rui_name);
     let group = ana.room(Command::CreateGroup {
-        name: "Fotos".into(),
+        name: "Photos".into(),
         avatar: None,
         invite: vec![rui_account.user_id],
     });
@@ -368,7 +259,7 @@ fn formatted_messages_arrive_as_markdown() {
     ana.ok(Command::OpenTimeline(group.clone()));
 
     step("Salve preserves its own outgoing text");
-    let typed = "**negrito** e 2 * 3\n\n- um\n- dois";
+    let typed = "**bold** and 2 * 3\n\n- one\n- two";
     say(&mut ana, &group, typed);
     see(&mut rui, &group, typed);
 
@@ -377,26 +268,26 @@ fn formatted_messages_arrive_as_markdown() {
     let mut raw = Raw::login(&ana_name);
     let user = ana_account.user_id.as_str();
     let html = format!(
-        "<mx-reply><blockquote>citada</blockquote></mx-reply><p>Lista 🎉</p><ul><li>pão</li><li>café</li></ul>\
-         <pre><code>let a = 1;\n</code></pre><blockquote><p>disse ela</p></blockquote>\
+        "<mx-reply><blockquote>quoted</blockquote></mx-reply><p>List 🎉</p><ul><li>crème</li><li>café</li></ul>\
+         <pre><code>let a = 1;\n</code></pre><blockquote><p>she said</p></blockquote>\
          <p><a href=\"https://matrix.to/#/{user}\">{user}</a> ok</p>"
     );
     raw.message(
         &group,
         json!({
-            "msgtype": "m.text", "body": format!("Lista {user}"),
+            "msgtype": "m.text", "body": format!("List {user}"),
             "format": "org.matrix.custom.html", "formatted_body": html,
             "m.mentions": { "user_ids": [user] },
         }),
     );
-    let markdown = "Lista 🎉\n\n- pão\n- café\n\n```\nlet a = 1;\n```\n\n> disse ela\n\n@Ana Lima ok";
+    let markdown = "List 🎉\n\n- crème\n- café\n\n```\nlet a = 1;\n```\n\n> she said\n\n@Ana Lima ok";
     let message = see(&mut rui, &group, markdown);
     assert_eq!(&*message.mentions[0].name, "Ana Lima");
     rui.wait("preview without markup", |state| {
         let preview = state.room(&group)?.latest.as_ref()?;
         let PreviewContent::Text(text) = &preview.content else { return None };
-        (text.contains("Lista 🎉")
-            && text.contains("• pão")
+        (text.contains("List 🎉")
+            && text.contains("• crème")
             && text.contains("@Ana Lima")
             && !text.contains('`'))
         .then_some(())
@@ -418,10 +309,10 @@ impl Ringer {
     }
 
     fn member(raw: &Raw, room: &RoomId, joined: bool) -> String {
-        let key = format!("_{}_TESTE_m.call", raw.user);
+        let key = format!("_{}_TEST_m.call", raw.user);
         let path = format!("/rooms/{}/state/org.matrix.msc3401.call.member/{key}", room.as_str());
         let content = if joined {
-            json!({ "application": "m.call", "call_id": "", "device_id": "TESTE", "expires": 60_000,
+            json!({ "application": "m.call", "call_id": "", "device_id": "TEST", "expires": 60_000,
                     "focus_active": { "type": "livekit", "focus_selection": "multi_sfu" },
                     "foci_preferred": [] })
         } else {
@@ -472,13 +363,9 @@ fn unanswered_calls_are_missed_or_declined() {
     let (mut rui, rui_account) = register("rui", &rui_name);
     let (_ana, _) = register("ana", &ana_name);
     let raw = Raw::login(&ana_name);
-    let response = request(
-        "POST",
-        "/createRoom",
-        &raw.token,
-        &json!({ "name": "Toques", "preset": "trusted_private_chat", "invite": [rui_account.user_id.as_str()] }),
+    let room = raw.create_room(
+        &json!({ "name": "Rings", "preset": "trusted_private_chat", "invite": [rui_account.user_id.as_str()] }),
     );
-    let room = RoomId::new(response["room_id"].as_str().expect("room"));
     rui.wait("invitation", |state| state.room(&room).map(|_| ()));
     rui.ok(Command::Join(room.clone()));
     let rui_raw = Raw::login(&rui_name);
@@ -490,7 +377,6 @@ fn unanswered_calls_are_missed_or_declined() {
     ana.hang_up();
     rui.wait("missed call mention", |state| state.room(&room).filter(|r| r.mentions > 0).map(|_| ()));
     pause(2);
-    rui.wait("nothing", |_| Some(()));
     rui.ok(Command::OpenTimeline(room.clone()));
     expect_calls(&mut rui, &room, &[Missed]);
     rui.ok(Command::MarkRead(room.clone()));
@@ -548,15 +434,15 @@ fn accepted_invites_arrive_complete() {
     let direct = ana.room(Command::StartDirect(rui_account.user_id.clone()));
     ana.wait("chat", |state| state.room(&direct).map(|_| ()));
     ana.ok(Command::OpenTimeline(direct.clone()));
-    say(&mut ana, &direct, "oi, tudo bem?");
-    see(&mut ana, &direct, "oi, tudo bem?");
+    say(&mut ana, &direct, "hi, how are you?");
+    see(&mut ana, &direct, "hi, how are you?");
     rui.wait("invitation", |state| state.room(&direct).map(|_| ()));
     accept(&mut rui, &direct);
     let preview = rui.wait("preview", |state| state.room(&direct)?.latest.clone());
-    assert_eq!(preview.content, PreviewContent::Text("oi, tudo bem?".into()));
+    assert_eq!(preview.content, PreviewContent::Text("hi, how are you?".into()));
 
     step("the community stays invited until its channels arrive");
-    let club = ana.room(community("Clube", true));
+    let club = ana.room(community("Club", true));
     ana.wait("channels", |state| (state.rooms.len() == 4).then_some(()));
     ana.ok(Command::Invite { room: club.clone(), users: vec![rui_account.user_id] });
     rui.wait("invitation", |state| state.community(&club).map(|_| ()));

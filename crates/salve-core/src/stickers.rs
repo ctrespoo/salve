@@ -3,7 +3,7 @@ use crate::{
     actor::Ctx,
     error::{self, Result},
     manage::{parse_event, parse_room},
-    media, rooms,
+    media, messages,
     session::Session,
 };
 use matrix_sdk::{
@@ -150,10 +150,7 @@ impl Session {
         let image = normalize(&bytes);
         let (data, info) = image.ok_or_else(invalid_sticker)?;
         media::check_size(&self.client, data.len()).await?;
-        let encryption = room.latest_encryption_state().await.map_err(error::sdk)?;
-        if encryption.is_unknown() {
-            return Err(Failure::new(FailureKind::Offline, "Room encryption is not known"));
-        }
+        let encryption = messages::known_encryption(room).await?;
         let source = if encryption.is_encrypted() {
             let file = self.client.upload_encrypted_file(&mut data.as_slice()).await.map_err(error::sdk)?;
             StickerMediaSource::Encrypted(Box::new(file))
@@ -167,7 +164,8 @@ impl Session {
     pub(crate) async fn sticker_room(&self, id: &RoomId) -> Result<Room> {
         let room = self.writable_room(id)?;
         if room.state() != RoomState::Joined
-            || !rooms::power_levels(&room)
+            || !room
+                .power_levels_or_default()
                 .await
                 .user_can_send_message(self.own_user()?, MessageLikeEventType::Sticker)
         {

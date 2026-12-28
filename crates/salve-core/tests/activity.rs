@@ -3,7 +3,7 @@
 mod support;
 
 use salve_api::*;
-use support::{Device, register, say, see};
+use support::{Device, join_and_open, register, say, see};
 
 fn page(client: &mut Device, from: Option<std::sync::Arc<str>>) -> ActivityPage {
     let Outcome::Activity(list) = client.ok(Command::LoadActivity { from }) else { panic!("notifications") };
@@ -17,12 +17,7 @@ fn encrypted_mentions_and_older_pages_without_reading_the_chat() {
     let (mut lia, owner) = register("activity-a", &format!("owner{tag}"));
     let (mut bia, guest) = register("activity-b", &format!("viewer{tag}"));
     let room = lia.room(Command::StartDirect(guest.user_id.clone()));
-    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
-    bia.ok(Command::Join(room.clone()));
-    for client in [&mut bia, &mut lia] {
-        client.wait("joined", |s| (s.room(&room)?.member_count == 2).then_some(()));
-        client.ok(Command::OpenTimeline(room.clone()));
-    }
+    join_and_open(&mut lia, &mut bia, &room);
     let message = format!("Hi {}, two minutes?", guest.user_id);
     say(&mut lia, &room, &message);
     let id = see(&mut bia, &room, &message).event.unwrap();
@@ -70,15 +65,10 @@ fn keyword_rules_sync_without_overwriting_other_clients_and_highlight_encrypted_
     let (mut lia, _) = register("alerts-a", &username);
     let (mut bia, guest) = register("alerts-b", &format!("alerts{tag}"));
     let room = lia.room(Command::StartDirect(guest.user_id));
-    bia.wait("invitation", |s| s.room(&room).map(|_| ()));
-    bia.ok(Command::Join(room.clone()));
-    for client in [&mut bia, &mut lia] {
-        client.wait("both present", |s| (s.room(&room)?.member_count == 2).then_some(()));
-        client.ok(Command::OpenTimeline(room.clone()));
-    }
+    join_and_open(&mut lia, &mut bia, &room);
     lia.ok(Command::SetNotifications { room: room.clone(), mode: NotifyMode::MentionsOnly });
     lia.wait("highlights only", |s| (s.room(&room)?.notify == NotifyMode::MentionsOnly).then_some(()));
-    let word = AlertWord::new("ensaio").unwrap();
+    let word = AlertWord::new("rehearsal").unwrap();
     let raw = support::Raw::login(&username);
     let external = "/pushrules/global/content/other-client";
     support::request(
@@ -86,14 +76,14 @@ fn keyword_rules_sync_without_overwriting_other_clients_and_highlight_encrypted_
         external,
         &raw.token,
         &serde_json::json!({
-            "pattern": "ensaio", "actions": ["notify"]
+            "pattern": "rehearsal", "actions": ["notify"]
         }),
     );
-    assert_eq!(raw.get(external)["pattern"], "ensaio");
+    assert_eq!(raw.get(external)["pattern"], "rehearsal");
     assert!(keywords(&mut lia, KeywordChange::Inspect).is_empty());
     let saved = keywords(&mut lia, KeywordChange::Add(word.clone()));
     assert_eq!(&*saved, std::slice::from_ref(&word));
-    let duplicate = AlertWord::new("ENSAIO").unwrap();
+    let duplicate = AlertWord::new("REHEARSAL").unwrap();
     assert_eq!(keywords(&mut lia, KeywordChange::Add(duplicate)), saved);
     assert!(keywords(&mut bia, KeywordChange::Inspect).is_empty());
     let rules = raw.get("/pushrules/");
@@ -105,16 +95,16 @@ fn keyword_rules_sync_without_overwriting_other_clients_and_highlight_encrypted_
             rule["rule_id"].as_str().is_some_and(|s| s.starts_with("io.github.ctrespoo.salve.keyword."))
         })
         .unwrap();
-    assert_eq!(rule["pattern"], "ensaio");
-    assert!(!rule["rule_id"].as_str().unwrap().contains("ensaio"));
+    assert_eq!(rule["pattern"], "rehearsal");
+    assert!(!rule["rule_id"].as_str().unwrap().contains("rehearsal"));
     assert!(keywords(&mut lia, KeywordChange::Remove(word.clone())).is_empty());
-    assert_eq!(raw.get(external)["pattern"], "ensaio");
+    assert_eq!(raw.get(external)["pattern"], "rehearsal");
     support::request("DELETE", external, &raw.token, &serde_json::Value::Null);
     assert_eq!(keywords(&mut lia, KeywordChange::Add(word.clone())), saved);
-    say(&mut bia, &room, "ensaios da banda");
-    let other = see(&mut lia, &room, "ensaios da banda").event.unwrap();
-    say(&mut bia, &room, "O ENSAIO começa às nove");
-    let hit = see(&mut lia, &room, "O ENSAIO começa às nove").event.unwrap();
+    say(&mut bia, &room, "rehearsals of the band");
+    let other = see(&mut lia, &room, "rehearsals of the band").event.unwrap();
+    say(&mut bia, &room, "The REHEARSAL starts at nine");
+    let hit = see(&mut lia, &room, "The REHEARSAL starts at nine").event.unwrap();
     lia.wait("highlight the keyword after local decryption", |s| {
         s.notifications.iter().any(|n| n.event == hit && n.mention).then_some(())
     });
@@ -122,8 +112,8 @@ fn keyword_rules_sync_without_overwriting_other_clients_and_highlight_encrypted_
     assert!(keywords(&mut lia, KeywordChange::Remove(word)).is_empty());
     lia.ok(Command::SetNotifications { room: room.clone(), mode: NotifyMode::All });
     lia.wait("alert on all", |s| (s.room(&room)?.notify == NotifyMode::All).then_some(()));
-    say(&mut bia, &room, "Ensaio de domingo");
-    let later = see(&mut lia, &room, "Ensaio de domingo").event.unwrap();
+    say(&mut bia, &room, "Rehearsal on Sunday");
+    let later = see(&mut lia, &room, "Rehearsal on Sunday").event.unwrap();
     lia.wait("ordinary alert after removal", |s| {
         s.notifications.iter().any(|n| n.event == later).then_some(())
     });

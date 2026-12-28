@@ -357,7 +357,7 @@ impl VideoOutput for Frames {
         if flag("overlay") { VideoMethod::Overlay } else { VideoMethod::Frames }
     }
     fn latest_frame(&self, t: &TrackId) -> Option<Frame> {
-        if t.as_str() == "sem-imagem"
+        if t.as_str() == "no-image"
             || (flag("first-frame") && t.as_str() == "race" && self.start.elapsed().as_secs() < 6)
         {
             return None;

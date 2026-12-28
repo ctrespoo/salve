@@ -350,18 +350,15 @@ impl SpaceTree {
                 (_, Some(summary)) => summary.name.clone().unwrap_or_default().into(),
                 _ => continue,
             };
-            let nested = match children.get(&child.id) {
-                Some(nested) => nested.clone(),
-                None => summary.map(|summary| summary.children.clone()).unwrap_or_default(),
-            };
+            let nested = children.get(&child.id).or(summary.map(|summary| &summary.children));
             let mut inside = Vec::new();
-            for channel in nested {
+            for channel in nested.into_iter().flatten() {
                 // Deeper Spaces, including a cycle back to the community, are not channels.
                 if self.is_space(session, root, &channel.id) {
                     continue;
                 }
                 channels.insert(channel.id.clone(), root.clone());
-                inside.extend(self.channel(session, root, &channel).await);
+                inside.extend(self.channel(session, root, channel).await);
             }
             categories.push(Category {
                 id: Some(RoomId::new(child.id.as_str())),
@@ -391,7 +388,7 @@ impl SpaceTree {
         let synced = joined && local.as_ref().is_some_and(|room| room.create_content().is_some());
         let (name, kind, restricted, open) = match (&local, summary) {
             (Some(room), _) if synced || (joined && summary.is_none()) => {
-                let levels = rooms::power_levels(room).await;
+                let levels = room.power_levels_or_default().await;
                 let kind = if is_call_type(room.room_type().as_ref()) {
                     ChannelKind::Voice
                 } else if levels.events_default > levels.users_default {
@@ -454,7 +451,7 @@ fn joinable(session: &Session, rule: &JoinRuleSummary) -> bool {
 }
 
 async fn community(session: &Session, room: &SdkRoom, categories: Vec<Category>) -> Community {
-    let levels = rooms::power_levels(room).await;
+    let levels = room.power_levels_or_default().await;
     let joining = session.joining.borrow().get(room.room_id()).cloned();
     let permissions = match session.client.user_id() {
         Some(me) if joining.is_none() && room.state() == RoomState::Joined => {

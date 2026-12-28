@@ -15,8 +15,7 @@ impl AlertWord {
     }
 
     pub fn valid(value: &str) -> bool {
-        !value.is_empty()
-            && value.len() <= Self::MAX_CHARS * 4
+        value.len() <= Self::MAX_CHARS * 4
             && value.chars().count() <= Self::MAX_CHARS
             && value.chars().any(char::is_alphanumeric)
             && !value.contains(['*', '?', '\\', '[', ']'])
@@ -28,12 +27,7 @@ impl AlertWord {
     }
 
     pub fn same_text(&self, value: &str) -> bool {
-        self.as_str().eq_ignore_ascii_case(value)
-            || self
-                .as_str()
-                .chars()
-                .flat_map(char::to_lowercase)
-                .eq(value.chars().flat_map(char::to_lowercase))
+        self.as_str().chars().flat_map(char::to_lowercase).eq(value.chars().flat_map(char::to_lowercase))
     }
 }
 

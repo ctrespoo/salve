@@ -170,12 +170,12 @@ mod tests {
 
     #[test]
     fn surrounding_markdown_pasted_tags_and_multiple_hidden_phrases() {
-        let body = "**Final** ||Lia & Bia|| e ||</span>nada||.";
+        let body = "**Final** ||Lia & Bia|| and ||</span>nothing||.";
         let rendered = html(body, str::to_owned);
         assert!(rendered.contains("<strong>Final</strong> <span data-mx-spoiler=\"\">Lia &amp; Bia</span>"));
         assert_eq!(rendered.matches("</span>").count(), 2);
         let content = MessageType::text_html("unsafe fallback", rendered);
-        assert_eq!(preview(&content).as_deref(), Some("Final [Spoiler] e [Spoiler]."));
+        assert_eq!(preview(&content).as_deref(), Some("Final [Spoiler] and [Spoiler]."));
         let source = formatted::text(&content, Style::Markdown, &Names::new()).unwrap();
         assert!(source.contains("||Lia & Bia||"));
         assert_eq!(formatted::text(&content, Style::Plain, &Names::new()), preview(&content));

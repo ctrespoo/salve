@@ -79,17 +79,10 @@ fn switch(current: &Path, staging: &Path, previous: &Path) -> Result<()> {
 fn adopt_helper(root: &Path) -> Result<()> {
     let [helper, old] = [HELPER, OLD_HELPER].map(|name| root.join(name));
     remove(&old).context("remove the old helper")?;
-    let replacing = helper.exists();
-    if replacing {
-        rename(&helper, &old)?;
-    }
-    let result = rename(&root.join(CURRENT).join(HELPER), &helper).context("install the helper");
-    if result.is_err() && replacing {
-        rename(&old, &helper)?;
-    }
+    switch(&helper, &root.join(CURRENT).join(HELPER), &old).context("install the helper")?;
     // This fails while the old helper is the running program. The next update removes it.
     let _ = fs::remove_file(&old);
-    result
+    Ok(())
 }
 
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
@@ -236,10 +229,11 @@ mod tests {
         let fixture = Fixture::new();
         fixture.deploy(&fixture.first).unwrap();
         fs::rename(fixture.root.join(CURRENT), fixture.root.join(PREVIOUS)).unwrap();
-        fs::create_dir(fixture.root.join(STAGING)).unwrap();
         let (info, bytes) = &fixture.second;
         assert!(deploy(&fixture.root, info, &bytes[..9], || Ok(())).is_err());
         fixture.assert_version("1.0.0");
+        // An interrupted extraction leaves its directory behind.
+        fs::create_dir(fixture.root.join(STAGING)).unwrap();
         fixture.deploy(&fixture.second).unwrap();
         fixture.assert_version("2.0.0");
     }
