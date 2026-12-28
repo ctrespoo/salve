@@ -91,15 +91,14 @@ pub(crate) fn sign(mut args: Args) -> Result<()> {
     let key = args.required("key")?;
     let feed_path = args.required("feed")?;
     let app = args.required("app")?;
-    let channel = args.optional("channel").unwrap_or_else(|| "win".to_owned());
     let expected = args.optional("pubkey");
     args.finish()?;
 
     let secret = load_secret(&key, password())?;
     let public = matching_public_key(&secret, expected.as_deref())?;
     let bytes = fs::read(&feed_path).with_context(|| format!("read {feed_path}"))?;
-    let signature = signature_for(&secret, &bytes, &app, &channel)?;
-    feed::verify_feed(&bytes, &signature, &public, &app, &channel)
+    let signature = signature_for(&secret, &bytes, &app)?;
+    feed::verify_feed(&bytes, &signature, &public, &app)
         .with_context(|| format!("the application would reject {feed_path}"))?;
     let signature_path = format!("{feed_path}.minisig");
     fs::write(&signature_path, signature).with_context(|| format!("write {signature_path}"))?;
@@ -107,8 +106,8 @@ pub(crate) fn sign(mut args: Args) -> Result<()> {
     Ok(())
 }
 
-fn signature_for(secret: &SecretKey, bytes: &[u8], app: &str, channel: &str) -> Result<String> {
-    let comment = feed::trusted_comment(app, channel);
+fn signature_for(secret: &SecretKey, bytes: &[u8], app: &str) -> Result<String> {
+    let comment = feed::trusted_comment(app);
     Ok(minisign::sign(None, secret, bytes, Some(&comment), None)?.into_string())
 }
 
@@ -116,13 +115,20 @@ pub(crate) fn verify(mut args: Args) -> Result<()> {
     let feed_path = args.required("feed")?;
     let public = public_key(&args.required("pubkey")?)?;
     let app = args.required("app")?;
-    let channel = args.optional("channel").unwrap_or_else(|| "win".to_owned());
     args.finish()?;
 
     let bytes = fs::read(&feed_path).with_context(|| format!("read {feed_path}"))?;
     let signature_path = format!("{feed_path}.minisig");
     let signature = fs::read_to_string(&signature_path).with_context(|| format!("read {signature_path}"))?;
-    feed::verify_feed(&bytes, &signature, &public, &app, &channel)?;
+    let release = feed::verify_feed(&bytes, &signature, &public, &app)?;
+    let package = Path::new(&feed_path).with_file_name(&release.file);
+    if package.try_exists()? {
+        let digest = salve_package::sha256(fs::File::open(&package)?)?;
+        if package.metadata()?.len() != release.size || !digest.eq_ignore_ascii_case(&release.sha256) {
+            bail!("{} does not match the signed feed", package.display());
+        }
+        println!("verified: {}", package.display());
+    }
     println!("verified: {feed_path}");
     Ok(())
 }
@@ -145,10 +151,12 @@ mod tests {
         let public = public_key(&dir.join("update.pub").to_string_lossy())?;
         assert_eq!(matching_public_key(&secret, Some(&public))?, public);
         assert!(matching_public_key(&secret, Some("invalid")).is_err());
-        let bytes = br#"{"Assets":[]}"#;
-        let signature = signature_for(&secret, bytes, "SalveE2E", "win")?;
-        assert!(feed::verify_feed(bytes, &signature, &public, "SalveE2E", "win").is_ok());
-        assert!(feed::verify_feed(br#"{"Assets":[] }"#, &signature, &public, "SalveE2E", "win").is_err());
+        let digest = "ab".repeat(32);
+        let feed = format!(r#"{{"version":"1.0.0","file":"a.tar.zst","size":1,"sha256":"{digest}"}}"#);
+        let signature = signature_for(&secret, feed.as_bytes(), "SalveE2E")?;
+        assert!(feed::verify_feed(feed.as_bytes(), &signature, &public, "SalveE2E").is_ok());
+        let altered = format!("{feed} ");
+        assert!(feed::verify_feed(altered.as_bytes(), &signature, &public, "SalveE2E").is_err());
         fs::remove_dir_all(dir)?;
         Ok(())
     }

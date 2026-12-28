@@ -1,7 +1,8 @@
-//! Automatic Windows updates using Velopack and a minisign-signed feed.
+//! Automatic Windows updates from a minisign-signed feed.
 //!
-//! Call the bootstrap function at the start of `main`. Velopack runs
-//! `salve.exe` for installation events and may exit or restart the process.
+//! Call the bootstrap function at the start of `main`. The installed
+//! `Update.exe` ([`salve-setup`](../../../apps/setup)) replaces the files and
+//! opens the app again.
 //!
 //! ```ignore
 //! let updates = salve_update::bootstrap();
@@ -16,7 +17,7 @@
 //!
 //! The build reads the feed URL and public key from `SALVE_UPDATE_URL` and
 //! `SALVE_UPDATE_PUBKEY`. The updater is disabled in development builds and
-//! outside a Velopack installation. Once startup is complete, only
+//! outside an installation. Once startup is complete, only
 //! [`restart_and_apply`](salve_api::Updater::restart_and_apply) restarts the app.
 
 pub mod feed;
@@ -35,4 +36,4 @@ mod updates;
 #[cfg(windows)]
 pub use startup::{StartupStep, Timing};
 #[cfg(windows)]
-pub use updates::{Updates, bootstrap, bootstrap_with, bootstrap_with_cleanup};
+pub use updates::{Updates, bootstrap, bootstrap_with};

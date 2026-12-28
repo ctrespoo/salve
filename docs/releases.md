@@ -6,38 +6,32 @@ The website and the Web client are static files. The Windows app gets signed upd
 
 Download the installer from [Salve releases](https://github.com/ctrespoo/salve/releases/latest). Compare its SHA-256 with the value in the release notes before running it. You can compute it on Windows with `Get-FileHash .\Salve-win-Setup.exe -Algorithm SHA256`. The installer does not currently carry a Windows publisher certificate.
 
-To verify the update independently, use a trusted copy of the [public update key](update.pub). Download `releases.win.json`, `releases.win.json.minisig` and the corresponding full package into one directory. From the source checkout, set `$download` to that directory and run the commands below.
+To verify the update independently, use a trusted copy of the [public update key](update.pub). Download `update.win.json`, `update.win.json.minisig` and the `.tar.zst` package into one directory. From the source checkout, set `$download` to that directory and run the command below. It checks the signature and then the size and SHA-256 of the package.
 
 ```powershell
-cargo run --locked -p xtask -- verify --feed "$download/releases.win.json" --pubkey docs/update.pub --app Salve
-if ($LASTEXITCODE) { throw "Invalid update signature" }
-$asset = (Get-Content -Raw -LiteralPath "$download/releases.win.json" | ConvertFrom-Json).Assets[0]
-$package = Get-Item -LiteralPath (Join-Path $download $asset.FileName)
-if ($package.Length -ne $asset.Size -or (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash -ne $asset.SHA256) {
-    throw "Package does not match the signed update"
-}
+cargo run --locked -p xtask -- verify --feed "$download/update.win.json" --pubkey docs/update.pub --app Salve
 ```
 
 ## Verify a local package
 
-On Windows x64 with the desktop prerequisites and the .NET SDK, run the following from the repository root.
+On Windows x64 with the desktop prerequisites, run the following from the repository root.
 
 ```powershell
 ./scripts/release.ps1 -TestPackage
 ```
 
-This command generates disposable keys, runs checks, builds the Windows release, runs Velopack, signs the update feed and checks the signature, package size, hash, Windows version information and contents of the packaged executable and notices. Everything specific to this run stays under `target/pack-*/` (or `CARGO_TARGET_DIR`). This mode cannot upload or read release keys. Never distribute test packages. The optional `-SkipTests` flag speeds up repeated local checks. Draft uploads always run the checks.
+This command generates disposable keys, runs checks, builds the Windows release, packs the installer, signs the update feed and checks the signature, package size, hash, Windows version information and every file inside the finished installer. Everything specific to this run stays under `target/pack-*/` (or `CARGO_TARGET_DIR`). This mode cannot upload or read release keys. Never distribute test packages. The optional `-SkipTests` flag speeds up repeated local checks. Draft uploads always run the checks.
 
-### Test the updater without installing Salve
+### Test the installer and updater without installing Salve
 
 On Windows with Node.js, run the following commands.
 
 ```powershell
-./scripts/setup.ps1 -Package
+./scripts/setup.ps1
 node scripts/test-update.mjs
 ```
 
-The test builds a small portable application twice with a unique ID and a disposable signing key. It uses `target/probe-*` locally and the runner’s temporary directory in CI to keep keys and installers out of the build cache. A local HTTP server redirects the latest release URLs to test assets. The test rejects an altered feed even with a complete cached package, rejects damaged downloads, retries, reuses a verified package and checks that the app restarts on version 2.0.0 with a local preferences file intact. It never runs the installer or contacts a GitHub release.
+The test packs a small application twice with a unique ID and a disposable signing key. It installs that application for the current user, without a desktop icon, and uninstalls it at the end. Keys and installers stay under `target/probe-*` locally and in the runner’s temporary directory in CI. A local HTTP server redirects the latest release URLs to test assets. The test covers a truncated installer, a repair, the startup preference, an altered feed with a complete cached package, damaged downloads, reuse of a verified package, a restart on version 2.0.0, an older installer over a newer version and removal without leftovers. It never contacts a GitHub release.
 
 ## Build paths and privacy
 
@@ -71,20 +65,35 @@ node scripts/test-site.mjs
 ./scripts/release.ps1 -KeyDirectory $keys
 ```
 
-Only when a remote draft is intended, run `./scripts/release.ps1 -KeyDirectory $keys -Draft` with an authenticated GitHub CLI. The script requires a clean checkout, checks the previous stable feed against the public key if present, enforces version growth and creates a draft for the exact commit. Review the release notes, target commit and these four files together.
+Only when a remote draft is intended, run `./scripts/release.ps1 -KeyDirectory $keys -Draft` with an authenticated GitHub CLI. The script requires a clean checkout, checks the signing key against `docs/update.pub`, enforces version growth over the latest stable release and creates a draft for the exact commit. Review the release notes, target commit and these four files together.
 
 | Release asset | Use |
 | --- | --- |
 | `Salve-win-Setup.exe` | Initial Windows installation linked from the landing page |
-| `Salve-<version>-full.nupkg` or the full package name from the feed | Complete Windows update, including bundled notices |
-| `releases.win.json` | Velopack metadata, package size and SHA-256 |
-| `releases.win.json.minisig` | Detached signature for the exact feed bytes, app ID and Windows channel |
+| `Salve-<version>-win-x64.tar.zst` | Complete Windows update, including bundled notices |
+| `update.win.json` | Version, package name, size and SHA-256 |
+| `update.win.json.minisig` | Detached signature for the exact feed bytes, app ID and platform |
 
 The feed signature protects updates for clients that already trust the embedded key. It does not sign the installer with a Windows Authenticode certificate. The default script does not supply one. Review installer provenance and Windows reputation warnings separately before public distribution.
 
+## How the installer works
+
+[salve-setup](../apps/setup) is one program with two names. `Salve-win-Setup.exe` carries the package after its last PE section, so it can be code signed once complete. Opening it installs Salve for the current user without questions, turns on startup at Windows sign-in for a new installation and opens the app. The copy named `Update.exe` stays in the installation to apply updates and uninstall.
+
+| Location | Contents |
+| --- | --- |
+| `%LOCALAPPDATA%\Salve\current` | Application files. A new version is extracted next to it and replaces the whole directory. If anything fails, the previous version stays |
+| `%LOCALAPPDATA%\Salve\packages` | Downloaded updates |
+| `%APPDATA%\Salve` | Accounts and preferences. The installer never touches them |
+| `%TEMP%\Salve-setup.log` | Installer, update and removal errors |
+
+The current user's registry holds the entry in Windows Settings and the startup command. Running the same installer again repairs the files and keeps the startup choice. An installer older than the installed version only opens the app. For managed computers, `--silent` installs without a window and without opening the app, and `--no-desktop-shortcut` omits the desktop icon. `Update.exe uninstall --silent` removes everything except accounts and preferences.
+
+The installed `Update.exe` applies the next version. Keep its `update` arguments compatible, as described in [salve-package](../crates/salve-package/src/update.rs).
+
 ## Publish and validate
 
-Publish the reviewed draft as the latest stable release. The Windows client uses the [latest-release download path](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases) and verifies the feed with the embedded public key. It checks at startup, periodically while open and on request. On each launch the updater needs a signed online feed before it can reuse a cached package. It compares the file size and SHA-256 with the signed metadata before reusing the file and again before restarting. If the provider is offline, Salve opens the installed version. If the network is slow the splash screen can finish before the download. Test the upgrade from an older signed installation and check that preferences and account data survive a restart. A development binary outside a Velopack installation has updates disabled.
+Publish the reviewed draft as the latest stable release. The Windows client uses the [latest-release download path](https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases) and verifies the feed with the embedded public key. It checks at startup, periodically while open and on request. On each launch the updater needs a signed online feed before it can reuse a cached package. It compares the file size and SHA-256 with the signed metadata before reusing the file and again before restarting. If the provider is offline, Salve opens the installed version. If the network is slow the splash screen can finish before the download. Test the upgrade from an older signed installation and check that preferences and account data survive a restart. A development binary outside an installation has updates disabled.
 
 The [Web workflow](../.github/workflows/pages.yml) tests relevant pushes and pull requests. Only a published stable release or a manual dispatch can upload a Pages artifact and deploy it. The deploy job alone receives Pages write and OIDC permissions. Keep release signing keys off the runner.
 

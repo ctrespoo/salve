@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 LICENSES = ROOT / "licenses"
 BRIDGE = ROOT / "crates/salve-calls/js"
 APPS = {
-    "Windows": ("salve-desktop", "x86_64-pc-windows-msvc"),
-    "Web": ("salve-web", "wasm32-unknown-unknown"),
+    "Windows": (("salve-desktop", "salve-setup"), "x86_64-pc-windows-msvc"),
+    "Web": (("salve-web",), "wasm32-unknown-unknown"),
 }
 HEADER = """Salve · third-party notices
 Generated with scripts/notices.py. See THIRD_PARTY.md in the source repository.
@@ -46,10 +46,11 @@ def cargo(*args: str) -> str:
 def rust_packages():
     packages = {}
     targets = {}
-    for label, (app, target) in APPS.items():
-        tree = cargo("tree", "-p", app, "--target", target, "--edges",
+    for label, (apps, target) in APPS.items():
+        selected = [arg for app in apps for arg in ("-p", app)]
+        tree = cargo("tree", *selected, "--target", target, "--edges",
                      "normal,no-proc-macro", "--prefix", "none", "--format", "{p}")
-        rows = {line.split(" (", 1)[0] for line in tree.splitlines()}
+        rows = {line.split(" (", 1)[0] for line in tree.splitlines() if line}
         meta = json.loads(cargo("metadata", "--format-version", "1", "--filter-platform", target))
         for pkg in meta["packages"]:
             ident = f"{pkg['name']} v{pkg['version']}"

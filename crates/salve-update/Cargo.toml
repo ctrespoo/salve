@@ -10,6 +10,8 @@ repository.workspace = true
 # The portable feed verifier is shared with xtask. Updating the app requires Windows.
 [dependencies]
 minisign-verify.workspace = true
+salve-package.workspace = true
+semver.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -19,7 +21,6 @@ url.workspace = true
 log.workspace = true
 salve-api.workspace = true
 ureq.workspace = true
-velopack.workspace = true
 
 [dev-dependencies]
 log.workspace = true

@@ -1,4 +1,5 @@
-//! Opt-in, per-user Windows sign-in. Never overwrite a different installation's entry.
+//! Per-user startup at Windows sign-in. The installer turns it on and removes it. Never overwrite a different
+//! installation's entry.
 
 use crate::system;
 use std::path::Path;
@@ -79,12 +80,6 @@ pub(super) fn set_enabled(on: bool) -> bool {
         return false;
     }
     true
-}
-
-pub(super) fn on_uninstall() {
-    if enabled() == Some(true) {
-        set_enabled(false);
-    }
 }
 
 #[cfg(test)]

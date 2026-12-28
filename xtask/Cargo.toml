@@ -7,13 +7,20 @@ publish.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Regenerate the brand icons. Not needed for releases.
+icons = ["dep:resvg", "dep:tiny-skia"]
+
 [dependencies]
 anyhow.workspace = true
 minisign.workspace = true
+resvg = { version = "0.49", default-features = false, optional = true }
+salve-package.workspace = true
 salve-update.workspace = true
 semver.workspace = true
-serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
+tiny-skia = { workspace = true, optional = true }
 
 [lints]
 workspace = true

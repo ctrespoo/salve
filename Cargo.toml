@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/desktop", "apps/web", "xtask"]
+members = ["crates/*", "apps/desktop", "apps/setup", "apps/web", "xtask"]
 exclude = ["vendor"]
 
 [workspace.package]
@@ -25,17 +25,21 @@ windows-sys = "0.61"
 salve-api = { path = "crates/salve-api" }
 salve-core = { path = "crates/salve-core" }
 salve-calls = { path = "crates/salve-calls" }
+salve-package = { path = "crates/salve-package" }
 salve-i18n = { path = "crates/salve-i18n" }
 salve-ui = { path = "crates/salve-ui" }
 salve-update = { path = "crates/salve-update" }
 
 anyhow = "1"
-# Windows updates and release tooling (salve-update, xtask)
+# Windows installer, updates and release tooling (apps/setup, salve-package, salve-update, xtask)
 minisign = "=0.11.0"
 minisign-verify = "=0.3.2"
-semver = "1"
+semver = { version = "1", features = ["serde"] }
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
+tiny-skia = "0.12"
+zstd = "0.13"
 ureq = "3"
-velopack = { version = "=1.2.161", features = ["public-utils"] }
 # Platform applications (apps/desktop, apps/web)
 jiff = "1.1.1"
 embed-resource = "3"

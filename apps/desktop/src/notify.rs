@@ -17,15 +17,12 @@ use windows::{
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
     UI::Notifications::{ToastNotification, ToastNotificationManager},
-    Win32::{
-        System::Com::CoTaskMemFree,
-        UI::Shell::{GetCurrentProcessExplicitAppUserModelID, SetCurrentProcessExplicitAppUserModelID},
-    },
+    Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID,
     core::{HSTRING, IInspectable},
 };
 
-/// Fallback identity when the installer has not registered one.
-const DEFAULT_AUMID: &str = "Salve.Desktop";
+/// Taskbar and notification identity. The installer writes the same one to the shortcuts.
+const IDENTITY: &str = "Salve.Desktop";
 /// Keep earlier toasts alive to handle clicks on them.
 const KEPT: usize = 20;
 
@@ -48,26 +45,22 @@ impl Drop for Toast {
     }
 }
 
-fn explicit_aumid() -> Option<HSTRING> {
-    // SAFETY: The API returns an allocated string. Copy it and free it exactly once.
-    unsafe {
-        let raw = GetCurrentProcessExplicitAppUserModelID().ok()?;
-        let text = raw.to_hstring();
-        CoTaskMemFree(Some(raw.0.cast_const().cast()));
-        (!text.is_empty()).then_some(text)
+/// Group windows with the installed shortcut. Call before opening the first window.
+pub fn set_identity() {
+    // SAFETY: The string lives for the duration of the call.
+    if let Err(error) = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(IDENTITY)) } {
+        log::warn!(error:? = error; "Could not set the application identity");
     }
 }
 
-/// Register the notification name and icon for an app without a Start menu shortcut.
-fn register(aumid: &str, directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
+/// Register the notification name and icon. They also work without a Start menu shortcut.
+fn register(directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let icon = directory.join("salve.png");
     fs::create_dir_all(directory)?;
     fs::write(&icon, include_bytes!("../../../design/brand/icon-64.png"))?;
-    let key = format!("Software\\Classes\\AppUserModelId\\{aumid}");
+    let key = format!("Software\\Classes\\AppUserModelId\\{IDENTITY}");
     set_user_string(&key, "DisplayName", "Salve")?;
     set_user_string(&key, "IconUri", &icon.to_string_lossy())?;
-    // SAFETY: The string lives for the duration of the call.
-    unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(aumid))? };
     Ok(())
 }
 
@@ -111,15 +104,13 @@ impl Notifier {
     }
 
     // A disabled notification preference or a quiet session should leave the
-    // user's registry and icon files alone. Reuse the installer identity first.
+    // user's registry and icon files alone.
     fn identity(&self) -> &HSTRING {
         self.aumid.get_or_init(|| {
-            explicit_aumid().unwrap_or_else(|| {
-                if let Err(error) = register(DEFAULT_AUMID, &self.directory) {
-                    log::warn!(error:? = error; "System notifications may be unavailable");
-                }
-                HSTRING::from(DEFAULT_AUMID)
-            })
+            if let Err(error) = register(&self.directory) {
+                log::warn!(error:? = error; "System notifications may be unavailable");
+            }
+            HSTRING::from(IDENTITY)
         })
     }
 

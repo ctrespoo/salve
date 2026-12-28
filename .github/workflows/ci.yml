@@ -10,6 +10,7 @@ on:
       - 'rust-toolchain*'
       - 'rustfmt.toml'
       - 'apps/desktop/**'
+      - 'apps/setup/**'
       - 'apps/web/Cargo.toml'
       - 'crates/**'
       - '!crates/salve-calls/js/**'
@@ -57,7 +58,7 @@ jobs:
           cache-bin: false
           key: ${{ hashFiles('.github/ci.toml', 'scripts/setup.ps1') }}
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-      - run: ./scripts/setup.ps1 -Package
+      - run: ./scripts/setup.ps1
       - run: cargo clippy --config .github/ci.toml --locked --workspace --all-targets -- -D warnings
       - run: cargo --config .github/ci.toml test --locked --workspace
       - run: cargo --config .github/ci.toml test --locked --workspace --example demo --features salve-ui/driver

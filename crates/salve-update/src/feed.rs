@@ -1,16 +1,22 @@
 //! Update feed trust policy.
 //!
-//! Velopack verifies package SHA-256 digests against the feed. Authenticity depends on verifying the feed
-//! signature. The signed comment (`app=<id> channel=<channel>`) binds the feed to its application and
-//! channel.
+//! The feed is a small JSON file that describes the latest release. Its signature proves authenticity and its
+//! SHA-256 covers the package. The signed comment (`app=<id> channel=win`) binds the feed to its application
+//! and platform.
 
 use minisign_verify::{PublicKey, Signature};
-use serde::Deserialize;
+use salve_package::is_stable;
+use semver::Version;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
 
-/// Maximum size of `releases.<channel>.json`.
-pub const MAX_FEED_BYTES: u64 = 4 * 1024 * 1024;
+/// Name of the feed among the release files. Its signature adds `.minisig`.
+pub const FEED_NAME: &str = "update.win.json";
+/// Extension of update packages.
+pub const PACKAGE_EXTENSION: &str = ".tar.zst";
+/// Maximum size of the feed and of its signature.
+pub const MAX_FEED_BYTES: u64 = 1024 * 1024;
 /// Maximum package size accepted from the feed.
 pub const MAX_PACKAGE_BYTES: u64 = 1024 * 1024 * 1024;
 
@@ -26,69 +32,59 @@ pub enum FeedError {
     Audience { found: String, expected: String },
     #[error("unreadable feed: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("rejected feed entry: '{0}'")]
-    Entry(String),
+    #[error("rejected release: {0} {1}")]
+    Release(Version, String),
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Feed {
-    assets: Vec<Asset>,
+/// The latest published version.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct Release {
+    pub version: Version,
+    /// Package next to the feed.
+    pub file: String,
+    pub size: u64,
+    pub sha256: String,
+    /// Markdown shown before restarting. May be empty.
+    #[serde(default)]
+    pub notes: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "PascalCase")]
-struct Asset {
-    package_id: String,
-    file_name: String,
-    #[serde(rename = "SHA256", default)]
-    sha256: String,
-    size: u64,
+/// Signed comment that binds the feed to its application.
+pub fn trusted_comment(app_id: &str) -> String {
+    format!("app={app_id} channel=win")
 }
 
-/// Signed comment that binds the feed to its application and channel.
-pub fn trusted_comment(app_id: &str, channel: &str) -> String {
-    format!("app={app_id} channel={channel}")
-}
-
-/// Verify the signature, target and entries. Return verified JSON without the BOM.
+/// Verify the signature, target and contents of a feed.
 ///
 /// # Errors
-/// Any mismatch rejects the entire feed.
-pub fn verify_feed<'a>(
-    feed: &'a [u8],
+/// Any mismatch rejects the feed.
+pub fn verify_feed(
+    feed: &[u8],
     signature: &str,
     public_key: &str,
     app_id: &str,
-    channel: &str,
-) -> Result<&'a str, FeedError> {
+) -> Result<Release, FeedError> {
     let key = PublicKey::from_base64(public_key.trim()).map_err(FeedError::PublicKey)?;
     let signature = Signature::decode(signature).map_err(FeedError::Signature)?;
     key.verify(feed, &signature, false).map_err(FeedError::Signature)?;
 
-    let expected = trusted_comment(app_id, channel);
+    let expected = trusted_comment(app_id);
     if signature.trusted_comment() != expected {
         return Err(FeedError::Audience { found: signature.trusted_comment().to_owned(), expected });
     }
 
-    let text = std::str::from_utf8(feed).map_err(|_| FeedError::Entry("invalid UTF-8 text".to_owned()))?;
-    let text = text.trim_start_matches('\u{feff}');
-    for asset in serde_json::from_str::<Feed>(text)?.assets {
-        let trusted = asset.package_id == app_id
-            && is_package_file_name(&asset.file_name)
-            && asset.sha256.len() == 64
-            && asset.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && (1..=MAX_PACKAGE_BYTES).contains(&asset.size);
-        if !trusted {
-            return Err(FeedError::Entry(asset.file_name));
-        }
-    }
-    Ok(text)
+    let release: Release = serde_json::from_slice(feed)?;
+    let trusted = is_stable(&release.version)
+        && is_package_file_name(&release.file)
+        && release.sha256.len() == 64
+        && release.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && (1..=MAX_PACKAGE_BYTES).contains(&release.size);
+    if trusted { Ok(release) } else { Err(FeedError::Release(release.version, release.file)) }
 }
 
-/// Keep package names inside the package directory. Velopack 1.2 does not check this.
+/// Keep package names inside the package directory.
 pub fn is_package_file_name(name: &str) -> bool {
-    name.ends_with(".nupkg")
+    name.ends_with(PACKAGE_EXTENSION)
         && !name.starts_with('.')
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
 }

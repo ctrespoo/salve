@@ -1,5 +1,9 @@
+//! Brand icons for the desktop, installer and Web clients.
+
+use crate::args::Args;
 use std::{fs, path::Path};
 use tiny_skia::{Pixmap, Transform};
+
 fn render(name: &str, w: u32, h: u32) -> anyhow::Result<Vec<u8>> {
     let tree = resvg::usvg::Tree::from_data(&fs::read(format!("{name}.svg"))?, &Default::default())?;
     let mut map = Pixmap::new(w, h).ok_or_else(|| anyhow::anyhow!("invalid dimensions"))?;
@@ -10,6 +14,7 @@ fn render(name: &str, w: u32, h: u32) -> anyhow::Result<Vec<u8>> {
     );
     Ok(map.encode_png()?)
 }
+
 fn ico(name: &str, sizes: &[u32]) -> anyhow::Result<()> {
     let mut out = vec![0, 0, 1, 0, sizes.len() as u8, 0];
     let mut data = Vec::new();
@@ -24,8 +29,10 @@ fn ico(name: &str, sizes: &[u32]) -> anyhow::Result<()> {
     fs::write(name, out)?;
     Ok(())
 }
-fn main() -> anyhow::Result<()> {
-    std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../design/brand"))?;
+
+pub(crate) fn generate(args: Args) -> anyhow::Result<()> {
+    args.finish()?;
+    std::env::set_current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../design/brand"))?;
     for n in [16, 20, 24, 32, 40, 48, 64, 128, 180, 192, 256, 512] {
         let f = format!("icon-{n}.png");
         fs::write(&f, render("icon", n, n)?)?;

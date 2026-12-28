@@ -1,13 +1,14 @@
 use crate::{
-    feed::parse_base_url,
+    feed::{Release, parse_base_url},
     instance, package,
-    source::SignedHttpSource,
+    source::{Source, UpdateError},
     startup::{StartupStep, Timing, decide},
 };
 use salve_api::{Failure, FailureKind, UpdateState, Updater};
+use salve_package::{HELPER, Installation, UpdateRequest};
 use std::{
-    io,
-    path::{Path, PathBuf},
+    path::Path,
+    process::Command,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
@@ -16,7 +17,6 @@ use std::{
     thread,
     time::Instant,
 };
-use velopack::{Error, UpdateCheck, UpdateManager, VelopackApp, VelopackAsset};
 
 const URL: Option<&str> = option_env!("SALVE_UPDATE_URL");
 const PUBLIC_KEY: Option<&str> = option_env!("SALVE_UPDATE_PUBKEY");
@@ -34,9 +34,8 @@ pub struct Updates {
 
 #[derive(Clone)]
 struct Engine {
-    manager: UpdateManager,
+    installation: Installation,
     wake: mpsc::Sender<()>,
-    root: PathBuf,
     /// Last version a previous process tried to apply.
     attempted: Option<Arc<str>>,
     /// False if another window was already open.
@@ -46,7 +45,7 @@ struct Engine {
 struct Status {
     state: UpdateState,
     /// Downloaded, verified package awaiting installation.
-    ready: Option<VelopackAsset>,
+    ready: Option<Release>,
 }
 
 struct Splash {
@@ -57,30 +56,17 @@ struct Splash {
     done: bool,
 }
 
-/// Call at the start of `main` to handle installation events and start checking for updates.
+/// Call at the start of `main` to start checking for updates.
 ///
-/// Install a `log` logger first to capture Velopack messages.
+/// Install a `log` logger first to capture messages.
 pub fn bootstrap() -> Updates {
     bootstrap_with(Timing::default())
 }
 
 /// [`bootstrap`] with custom timeouts.
 pub fn bootstrap_with(timing: Timing) -> Updates {
-    bootstrap_with_cleanup(timing, || {})
-}
-
-/// Run a short local cleanup before Velopack removes this installation.
-/// The callback must not start the UI or wait for the network.
-pub fn bootstrap_with_cleanup(timing: Timing, cleanup: impl FnOnce()) -> Updates {
-    let root = install_root();
-    let alone = root.as_deref().is_some_and(instance::register);
-    // Installation hooks may exit. Never let a local package alone trigger
-    // an update. Reconcile it with the signed release feed on every launch.
-    VelopackApp::build()
-        .on_before_uninstall_fast_callback(move |_| cleanup())
-        .set_auto_apply_on_startup(false)
-        .run();
-
+    let installation = std::env::current_exe().ok().and_then(|exe| Installation::containing(&exe));
+    let alone = installation.as_ref().is_some_and(|installation| instance::register(&installation.root));
     let now = Instant::now();
     let mut updates = Updates {
         status: Arc::new(Mutex::new(Status { state: UpdateState::Disabled, ready: None })),
@@ -89,21 +75,14 @@ pub fn bootstrap_with_cleanup(timing: Timing, cleanup: impl FnOnce()) -> Updates
         engine: None,
         timing,
     };
-    if let Some(root) = root {
-        updates.start(root, alone);
+    if let Some(installation) = installation {
+        updates.start(installation, alone);
     }
     updates
 }
 
-/// Directory containing `Update.exe` and `current/`. `None` outside an installation.
-fn install_root() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    let root = exe.parent()?.parent()?;
-    root.join("Update.exe").is_file().then(|| root.to_owned())
-}
-
 impl Updates {
-    fn start(&mut self, root: PathBuf, alone: bool) {
+    fn start(&mut self, installation: Installation, alone: bool) {
         let (Some(url), Some(key)) = (URL, PUBLIC_KEY) else {
             log::info!("Updates disabled because the feed or signing key is absent");
             return;
@@ -112,24 +91,16 @@ impl Updates {
             Ok(base) => base,
             Err(error) => return self.fail(Failure::new(FailureKind::Unexpected, error.to_string())),
         };
-        let source = SignedHttpSource::new(base, key, Arc::clone(&self.received));
-        let manager = match UpdateManager::new(source, None, None) {
-            Ok(manager) => manager,
-            Err(error) => {
-                return log::info!(error:? = error; "Updates disabled outside a Velopack installation");
-            }
-        };
-        {
-            let mut status = lock(&self.status);
-            status.state = UpdateState::Checking;
-        }
+        let source = Source::new(base, key, installation.info.id.clone());
+        lock(&self.status).state = UpdateState::Checking;
 
         let (wake, woken) = mpsc::channel();
-        let worker = (manager.clone(), Arc::clone(&self.status), self.timing.period, root.clone());
+        let worker =
+            (installation.clone(), Arc::clone(&self.status), Arc::clone(&self.received), self.timing.period);
         let spawned = thread::Builder::new().name("salve-update".to_owned()).spawn(move || {
-            let (manager, status, period, root) = worker;
+            let (installation, status, received, period) = worker;
             loop {
-                check(&manager, &status, &root);
+                check(&source, &installation, &status, &received);
                 match woken.recv_timeout(period) {
                     // Coalesce repeated requests while a check is running.
                     Ok(()) => while woken.try_recv().is_ok() {},
@@ -140,9 +111,9 @@ impl Updates {
         });
         match spawned {
             Ok(_) => {
-                let attempted = std::fs::read_to_string(root.join(ATTEMPT_FILE)).ok();
+                let attempted = std::fs::read_to_string(installation.root.join(ATTEMPT_FILE)).ok();
                 let attempted = attempted.map(|text| text.trim().into());
-                self.engine = Some(Engine { manager, wake, root, attempted, alone });
+                self.engine = Some(Engine { installation, wake, attempted, alone });
             }
             Err(error) => self.fail(Failure::new(FailureKind::Unexpected, error.to_string())),
         }
@@ -155,7 +126,7 @@ impl Updates {
 
     /// Installed version, if any.
     pub fn installed_version(&self) -> Option<String> {
-        self.engine.as_ref().map(|engine| engine.manager.get_current_version_as_string())
+        self.engine.as_ref().map(|engine| engine.installation.info.version.to_string())
     }
 
     /// Advance startup. Once [`StartupStep::Done`] is reached, remain there.
@@ -213,23 +184,32 @@ impl Updater for Updates {
 
     fn restart_and_apply(&self) {
         let Some(engine) = &self.engine else { return };
-        let asset = {
+        let release = {
             let status = lock(&self.status);
             match (&status.state, &status.ready) {
-                (UpdateState::Ready { .. }, Some(asset)) => asset.clone(),
+                (UpdateState::Ready { .. }, Some(release)) => release.clone(),
                 _ => return,
             }
         };
-        if let Err(error) = package::verify(&engine.root, &asset) {
-            lock(&self.status).ready = None;
-            self.fail(failure(&error));
-            return;
-        }
-        record_attempt(&engine.root, &asset.Version);
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        // Return only on failure. Success terminates this process.
-        if let Err(error) = engine.manager.apply_updates_and_restart_with_args(&asset, &args) {
-            self.fail(failure(&error));
+        let root = &engine.installation.root;
+        let started = package::path(root, &release).and_then(|package| {
+            package::verify(&package, &release)?;
+            record_attempt(root, &release.version.to_string());
+            let request = UpdateRequest {
+                package,
+                sha256: release.sha256,
+                process: std::process::id(),
+                args: std::env::args_os().skip(1).collect(),
+            };
+            Ok(Command::new(root.join(HELPER)).args(request.into_args()).current_dir(root).spawn()?)
+        });
+        match started {
+            // The helper waits for this process, replaces its files and opens it again.
+            Ok(_) => std::process::exit(0),
+            Err(error) => {
+                lock(&self.status).ready = None;
+                self.fail(failure(&error));
+            }
         }
     }
 }
@@ -244,10 +224,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn ready_state(asset: &VelopackAsset) -> UpdateState {
-    let notes = asset.NotesMarkdown.trim();
+fn ready_state(release: &Release) -> UpdateState {
+    let notes = release.notes.trim();
     UpdateState::Ready {
-        version: asset.Version.as_str().into(),
+        version: release.version.to_string().into(),
         notes: (!notes.is_empty()).then(|| notes.into()),
     }
 }
@@ -259,74 +239,65 @@ fn settle(status: &Mutex<Status>, otherwise: UpdateState) {
 }
 
 /// Check for and download updates. This blocks the updater thread.
-fn check(manager: &UpdateManager, status: &Mutex<Status>, root: &Path) {
+fn check(source: &Source, installation: &Installation, status: &Mutex<Status>, received: &AtomicU64) {
     {
         let mut status = lock(status);
         if status.ready.is_none() {
             status.state = UpdateState::Checking;
         }
     }
-    let info = match manager.check_for_updates() {
-        Ok(UpdateCheck::UpdateAvailable(info)) => info,
-        Ok(UpdateCheck::NoUpdateAvailable | UpdateCheck::RemoteIsEmpty) => {
-            return settle(status, UpdateState::UpToDate);
-        }
+    let release = match source.latest() {
+        Ok(release) if release.version > installation.info.version => release,
+        Ok(_) => return settle(status, UpdateState::UpToDate),
         Err(error) => {
             log::warn!(error:? = error; "Update check failed");
             return settle(status, UpdateState::Failed(failure(&error)));
         }
     };
-    let target = &info.TargetFullRelease;
-    let version: Arc<str> = target.Version.as_str().into();
+    let version: Arc<str> = release.version.to_string().into();
+    let downloading = |percent| UpdateState::Downloading { version: Arc::clone(&version), percent };
     {
         let mut status = lock(status);
-        if status.ready.as_ref().is_some_and(|ready| {
-            ready.Version == target.Version
-                && ready.FileName == target.FileName
-                && ready.SHA256 == target.SHA256
-        }) {
-            status.state = ready_state(target);
+        if status.ready.as_ref() == Some(&release) {
+            status.state = ready_state(&release);
             return;
         }
-        status.state = UpdateState::Downloading { version: Arc::clone(&version), percent: 0 };
+        status.state = downloading(0);
     }
-    if let Err(error) = package::prepare(root, target) {
-        return settle(status, UpdateState::Failed(failure(&error)));
-    }
-    log::info!("Downloading update");
 
-    let (progress, percents) = mpsc::channel::<i16>();
-    let result = thread::scope(|scope| {
-        scope.spawn(move || {
-            for percent in percents {
-                let percent = percent.clamp(0, 100) as u8;
-                lock(status).state = UpdateState::Downloading { version: Arc::clone(&version), percent };
+    let mut last = 0;
+    let result = package::obtain(&installation.root, &release, |file| {
+        log::info!("Downloading update");
+        source.download(&release, file, |done| {
+            received.store(done, Ordering::Relaxed);
+            let percent = (done * 100 / release.size).min(100) as u8;
+            if percent != last {
+                last = percent;
+                lock(status).state = downloading(percent);
             }
-        });
-        manager.download_updates(&info, Some(progress))
+        })
     });
+    let mut current = lock(status);
     match result {
         Ok(()) => {
-            let mut status = lock(status);
-            status.state = ready_state(target);
-            status.ready = Some(info.TargetFullRelease);
+            current.state = ready_state(&release);
+            current.ready = Some(release);
         }
         Err(error) => {
             log::warn!(error:? = error; "Update download failed");
-            settle(status, UpdateState::Failed(failure(&error)));
+            // Downloading a newer version discards the package that was ready before.
+            current.ready = None;
+            current.state = UpdateState::Failed(failure(&error));
         }
     }
 }
 
-fn failure(error: &Error) -> Failure {
+fn failure(error: &UpdateError) -> Failure {
     let kind = match error {
-        Error::Io(error) => match error.kind() {
-            io::ErrorKind::NotConnected => FailureKind::Offline,
-            io::ErrorKind::NotFound => FailureKind::NotFound,
-            io::ErrorKind::InvalidData => FailureKind::Unexpected,
-            _ => FailureKind::Storage,
-        },
-        _ => FailureKind::Unexpected,
+        UpdateError::Offline(_) => FailureKind::Offline,
+        UpdateError::NotFound(_) => FailureKind::NotFound,
+        UpdateError::Rejected(_) => FailureKind::Unexpected,
+        UpdateError::Storage(_) => FailureKind::Storage,
     };
     Failure::new(kind, error.to_string())
 }

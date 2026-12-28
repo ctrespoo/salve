@@ -132,9 +132,8 @@ pub fn run() {
     let folders = Folders::find();
     // Keep running if logging is unavailable. There is no other diagnostic sink yet.
     let logging = logger::init(&folders.home.join("logs"));
-    // Handle Velopack first because the installer and updater run this same executable and can exit here.
-    let updates =
-        salve_update::bootstrap_with_cleanup(salve_update::Timing::default(), crate::startup::on_uninstall);
+    let updates = salve_update::bootstrap();
+    crate::notify::set_identity();
     log::info!("Starting Salve");
     if let Err(error) = logging {
         log::warn!(error:? = error; "Could not open the log file");

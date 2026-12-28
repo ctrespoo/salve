@@ -24,28 +24,6 @@ function Invoke-Checked([scriptblock]$Command) {
     if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Command" }
 }
 
-function Test-PackageContents([string]$Path, [string]$Application) {
-    # A successful pack can still exclude a notice or use a stale executable.
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Path).Path)
-    try {
-        $base = (Resolve-Path -LiteralPath $Application).Path
-        foreach ($file in Get-ChildItem -LiteralPath $base -File -Recurse) {
-            $name = $file.FullName.Substring($base.Length + 1).Replace('\', '/')
-            $entry = $archive.GetEntry("lib/app/$name")
-            if (!$entry) { throw "Missing package file: $name" }
-            $stream = $entry.Open()
-            try {
-                $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash
-                $actual = (Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash
-                if ($expected -ne $actual) { throw "Mismatched package file: $name" }
-            }
-            finally { $stream.Dispose() }
-        }
-    }
-    finally { $archive.Dispose() }
-}
-
 Push-Location $root
 $oldUrl = $env:SALVE_PUBLIC_URL
 $oldFeed = $env:SALVE_UPDATE_URL
@@ -73,10 +51,7 @@ try {
         Invoke-Checked { & $xtask check-key --key $key --pubkey $public }
     }
     finally { $env:SALVE_UPDATE_KEY_PASSWORD = $null }
-    & "$PSScriptRoot/setup.ps1" -Package
-    $lock = Get-Content -LiteralPath 'Cargo.lock' -Raw
-    if ($lock -notmatch 'name = "velopack"\r?\nversion = "([^"]+)"') { throw 'Missing Velopack dependency' }
-    $vpk = Join-Path $root ".tools/vpk-$($Matches[1])/vpk.exe"
+    & "$PSScriptRoot/setup.ps1"
     $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE) { throw 'Cargo metadata failed' }
     $version = ($metadata.packages | Where-Object { $_.name -eq 'salve-desktop' }).version
@@ -86,8 +61,8 @@ try {
     $app = Join-Path $stage 'app'
     $out = Join-Path $stage 'releases'
     New-Item -ItemType Directory -Path $app,$out,"$app/licenses" | Out-Null
-    $feed = Join-Path $out 'releases.win.json'
-    $previous = Join-Path $stage 'releases.win.json'
+    $feed = Join-Path $out 'update.win.json'
+    $published = @()
     if ($Draft) {
         if ($SkipTests) { throw 'Draft uploads require tests' }
         $publishedKey = (Get-Content -Raw -LiteralPath 'docs/update.pub').Trim()
@@ -100,12 +75,9 @@ try {
         if ($LASTEXITCODE) { throw 'Missing release commit' }
         $latest = gh release list --repo $Repository --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty'
         if ($LASTEXITCODE) { throw 'Cannot check the previous release' }
-        if ($latest) {
-            Invoke-Checked { gh release download $latest --repo $Repository --pattern 'releases.win.json*' --dir $stage }
-            Invoke-Checked { & $xtask verify --feed $previous --pubkey $public --app Salve }
-        }
+        if ($latest) { $published = @('--published', $latest) }
     }
-    Invoke-Checked { & $xtask check-version --version $version --feed $previous }
+    Invoke-Checked { & $xtask check-version --version $version @published }
     if (!$SkipTests) {
         Invoke-Checked { cargo fmt --all --check }
         Invoke-Checked { cargo clippy --locked --workspace --all-targets -- -D warnings }
@@ -115,7 +87,7 @@ try {
     $env:SALVE_PUBLIC_URL = $PublicUrl
     $env:SALVE_UPDATE_URL = "$feedUrl/"
     $env:SALVE_UPDATE_PUBKEY = (Get-Content -Raw -LiteralPath $public).Trim()
-    Invoke-Checked { cargo build --locked --release -p salve-desktop }
+    Invoke-Checked { cargo build --locked --release -p salve-desktop -p salve-setup }
     $binary = Get-Item -LiteralPath "$target/release/salve.exe"
     $details = $binary.VersionInfo
     if ($details.ProductName -cne 'Salve' -or $details.ProductVersion -cne $version -or $details.FileVersion -cne $version) {
@@ -124,19 +96,15 @@ try {
     Copy-Item -LiteralPath $binary.FullName -Destination $app
     Copy-Item -LiteralPath 'LICENSE','THIRD_PARTY.md','licenses/Rust.txt','design/fonts/OFL.txt','crates/salve-ui/EMOJIBASE-LICENSE','.tools/webrtc/LICENSE.md' -Destination "$app/licenses"
     Copy-Item -LiteralPath 'design/icons/LICENSE' -Destination "$app/licenses/Lucide.txt"
-    Invoke-Checked { & $vpk pack --packId Salve --packVersion $version --packDir $app --mainExe salve.exe --packTitle Salve --packAuthors Salve --icon 'design/brand/salve.ico' --channel win --runtime win-x64 --outputDir $out }
+    # This also reads the finished installer back and compares every packed file.
+    Invoke-Checked { & $xtask pack --dir $app --setup "$target/release/salve-setup.exe" --app Salve --version $version --exe salve.exe --out $out }
     try {
         if (!$TestPackage) { $env:SALVE_UPDATE_KEY_PASSWORD = $signingPassword }
         Invoke-Checked { & $xtask sign --key $key --feed $feed --app Salve --pubkey $public }
     }
     finally { $env:SALVE_UPDATE_KEY_PASSWORD = $null }
     Invoke-Checked { & $xtask verify --feed $feed --app Salve --pubkey $public }
-    $assets = (Get-Content -LiteralPath $feed -Raw | ConvertFrom-Json).Assets
-    if ($assets.Count -ne 1 -or $assets[0].Version -ne $version -or $assets[0].Type -ne 'Full') { throw 'Unexpected package feed' }
-    $package = Join-Path $out $assets[0].FileName
-    if ((Get-Item -LiteralPath $package).Length -ne $assets[0].Size) { throw 'Invalid package size' }
-    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash -ne $assets[0].SHA256) { throw 'Invalid package hash' }
-    Test-PackageContents $package $app
+    $package = Join-Path $out (Get-Content -LiteralPath $feed -Raw | ConvertFrom-Json).file
     if ($TestPackage) {
         Write-Host "Verified test package in $out. Do not distribute it."
         return

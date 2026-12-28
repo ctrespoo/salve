@@ -10,7 +10,7 @@ Use the repository root as your working directory. The examples use PowerShell. 
 | Windows client | Same, plus the pinned libwebrtc build | `./scripts/setup.ps1` |
 | Web client only | Stable Rust via rustup and PowerShell. The first build compiles the matching wasm-bindgen CLI | `./scripts/setup.ps1 -WebOnly` |
 | Windows and Web | Both toolchains above | `./scripts/setup.ps1 -Web` |
-| Local release check | Windows prerequisites and .NET SDK | `./scripts/setup.ps1 -Package` |
+| Local release check | Windows prerequisites | `./scripts/setup.ps1` |
 | Browser and integration tests | See [the test lab](../infra/dev/README.md) | `npm ci --prefix crates/salve-calls/tests/interop` |
 
 The workspace requires Rust 1.101 or newer, as declared in [Cargo.toml](../Cargo.toml). The release profile uses [Cargo path trimming](https://doc.rust-lang.org/cargo/reference/profiles.html#trim-paths). Use the current stable compiler and commit [Cargo.lock](../Cargo.lock) with dependency changes. The native client targets x86-64 Windows. Windows scripts work with Windows PowerShell 5.1 or PowerShell 7. On Linux use `pwsh` for the Web scripts.
@@ -33,6 +33,13 @@ cargo run --locked -p salve-desktop
 ```
 
 Each data directory has a separate instance lock. Never share an active data directory between two processes or post its contents. Startup registration is disabled for a custom home.
+
+Review the installer window without installing anything by rendering its frames to an existing directory. After changing the brand SVGs, regenerate the PNG and ICO files with the second command.
+
+```powershell
+$env:SALVE_SETUP_PNG = New-Item -ItemType Directory -Force target/setup-frames; cargo test --locked -p salve-setup scene
+cargo run --locked -p xtask --features icons -- icons
+```
 
 ## Build and serve the Web client
 
@@ -76,7 +83,7 @@ Pushes to the default branch and pull requests run checks based on the files tha
 
 | Change | Checks |
 | --- | --- |
-| Desktop, native media or updater | [Windows](../.github/workflows/ci.yml) |
+| Desktop, native media, installer or updater | [Windows](../.github/workflows/ci.yml) |
 | Web client, landing page or its previews | [Web](../.github/workflows/pages.yml) |
 | Shared Rust code, bundled art or the lockfile | Windows and Web |
 | New or translated locale | [Translations](../.github/workflows/translations.yml) |

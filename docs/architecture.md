@@ -26,7 +26,9 @@ Salve is a Rust workspace. The Windows executable and the WebAssembly bundle eac
 | [salve-calls](../crates/salve-calls) | Windows capture, playback and WebRTC. The Web version delegates to the bundled LiveKit client and its encryption worker. |
 | [salve-ui](../crates/salve-ui) | GPUI rendering and interaction. The demo backend can exercise the same views without connecting to Matrix. |
 | [salve-i18n](../crates/salve-i18n) | Validated locale catalogs, language selection, localized dates and verification symbols. |
-| [salve-update](../crates/salve-update) | Velopack startup, update checks, signature verification and package downloads on installed Windows clients. |
+| [salve-update](../crates/salve-update) | Update checks, signature verification and package downloads on installed Windows clients. |
+| [salve-package](../crates/salve-package) | Windows package format and installation layout shared by the installer, updater and release tools. |
+| [setup](../apps/setup) | Windows installer, update helper and uninstaller. |
 | [desktop](../apps/desktop) | Window, instance lock, OS notifications, background mode, preferences, local files, voice messages and process lifecycle. |
 | [web](../apps/web) | WebAssembly startup, media devices, notifications, browser storage and OAuth callback. |
 | [site](../apps/site) | Bilingual static landing page, product tour and privacy summary. |
@@ -64,6 +66,6 @@ On Windows, local screen preview reads a recent frame from the capture pipeline.
 
 ## Build and distribution
 
-The desktop app compiles without Velopack's packaging CLI. Only installer packaging needs `vpk`. A Web build needs a `wasm-bindgen` CLI version matching the lockfile. Neither tool is a service for end users. See [development](development.md) and [releases](releases.md).
+The Windows installer and its packaging are part of this workspace. A Web build needs a `wasm-bindgen` CLI version matching the lockfile. See [development](development.md) and [releases](releases.md).
 
 The native mobile plan is documented in [product direction](product.md). Shared Rust contracts allow reuse of session logic. A platform still needs working input, rendering, audio, camera, capture permissions and system integration.

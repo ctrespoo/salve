@@ -3,7 +3,6 @@
 [CmdletBinding()]
 param(
     [switch]$Web,
-    [switch]$Package,
     [switch]$WithSfu,
     [switch]$WebOnly
 )
@@ -59,13 +58,6 @@ if ($Web -or $WebOnly) {
     $exe = if ($env:OS -eq 'Windows_NT') { 'wasm-bindgen.exe' } else { 'wasm-bindgen' }
     if (!(Test-Path -LiteralPath (Join-Path $path "bin/$exe"))) {
         Invoke-Tool { cargo install wasm-bindgen-cli --locked --version $version --root $path }
-    }
-}
-if ($Package) {
-    $version = Get-LockedVersion 'velopack'
-    $path = Join-Path $tools "vpk-$version"
-    if (!(Test-Path -LiteralPath (Join-Path $path 'vpk.exe'))) {
-        Invoke-Tool { dotnet tool install vpk --version $version --tool-path $path }
     }
 }
 if ($WithSfu -and !(Test-Path -LiteralPath (Join-Path $tools 'livekit/livekit-server.exe'))) {

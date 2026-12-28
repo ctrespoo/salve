@@ -8,7 +8,6 @@ The [MIT License](LICENSE) covers Salve's original code. The components below re
 | Web media | The compiled LiveKit client and media worker come from [the Web bridge](crates/salve-calls/js/) and its [Bun lockfile](crates/salve-calls/js/bun.lock). See the [JavaScript notices](licenses/JavaScript.txt). |
 | Web text rendering | [Patched gpui_platform_web](vendor/README.md), [Apache 2.0](vendor/gpui_platform_web/LICENSE-APACHE). |
 | Windows media | The Windows installation includes the libwebrtc redistribution notice under `licenses/LICENSE.md`. The [setup script](scripts/setup.ps1) pins the downloaded archive. |
-| Windows updates | The Velopack Rust client, installer and update tools use the [upstream distribution terms](licenses/upstream/velopack.txt). |
 | Manrope | The original font, its static instances and embedded data are distributed with the [SIL Open Font License](design/fonts/OFL.txt). |
 | Lucide and Feather | The SVG subset and adapted illustrations include [ISC and MIT notices](design/icons/LICENSE). |
 | Emojibase | Localized emoji names and search terms from `emojibase-data` 18.0.0, [MIT](crates/salve-ui/EMOJIBASE-LICENSE). |
