@@ -4,6 +4,7 @@ on:
     branches: [main, master]
     paths: &web
       - '.github/workflows/pages.yml'
+      - '.github/actions/web-client-key/**'
       - '.cargo/**'
       - 'Cargo.*'
       - 'rust-toolchain*'
@@ -47,6 +48,62 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 jobs:
+  # Nothing here needs the finished bundle, so it runs beside the build.
+  # The timing-sensitive voice test also keeps this runner's CPU to itself.
+  checks:
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: client-checks-${{ github.sha }}
+      cancel-in-progress: false
+    env:
+      CARGO_INCREMENTAL: '0'
+      BROWSER_CHANNEL: chrome
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Identify Web client inputs
+        id: client
+        uses: ./.github/actions/web-client-key
+      # An empty marker records that these inputs passed. It is separate from the
+      # bundle, which the build job can save even if a check here fails.
+      - name: Look for a passing check of the same inputs
+        id: passed
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .web-checks-passed
+          key: salve-web-checks-v1-${{ steps.client.outputs.digest }}
+      - name: Install Web toolchain
+        if: steps.passed.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+          rustup default stable
+      - name: Restore Rust dependencies
+        if: steps.passed.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Check both Web configurations
+        if: steps.passed.outputs.cache-hit != 'true'
+        run: |
+          cargo fmt --all --check
+          cargo test --locked -p salve-web --lib
+          cargo clippy --locked -p salve-web --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p salve-web --target wasm32-unknown-unknown --features pages -- -D warnings
+          touch .web-checks-passed
+      - run: npm ci --prefix crates/salve-calls/tests/interop --ignore-scripts --no-audit --no-fund
+      - run: node --test crates/salve-calls/js/microphone.test.js crates/salve-calls/js/activity.test.js apps/web/js/navigation.test.mjs
+      - run: node scripts/test-voice.mjs
+      - name: Record the passing check on the default branch
+        if: steps.passed.outputs.cache-hit != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .web-checks-passed
+          key: salve-web-checks-v1-${{ steps.client.outputs.digest }}
+
   build:
     if: github.event_name != 'release' || !github.event.release.prerelease
     runs-on: ubuntu-latest
@@ -63,31 +120,19 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      # Only client inputs affect the bundle. Deployment tooling, static
-      # site files and tests can change independently. Bump the key version
-      # if the build flags change outside the tracked build scripts.
       - name: Identify Web client inputs
         id: client
-        shell: bash
-        run: |
-          digest=$(git ls-files --stage -z -- .cargo Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml \
-            scripts/setup.ps1 scripts/web.ps1 scripts/cache-web.ps1 \
-            apps/web apps/desktop/Cargo.toml apps/setup/Cargo.toml crates xtask/Cargo.toml vendor LICENSE \
-            design/art design/brand design/fonts design/icons design/sounds design/stickers \
-            ':!crates/salve-calls/src/native' ':!crates/salve-update/src' ':!crates/salve-package/src' \
-            ':!crates/*/tests/**' ':!crates/*/examples/**' ':!*.test.js' ':!*.test.mjs' ':!*.md' \
-            | sha256sum | cut -d' ' -f1)
-          echo "key=salve-pages-v2-$digest" >> "$GITHUB_OUTPUT"
+        uses: ./.github/actions/web-client-key
       - name: Restore tested client
         id: bundle
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: dist/pages/web
-          key: ${{ steps.client.outputs.key }}
+          key: salve-pages-v2-${{ steps.client.outputs.digest }}
       - name: Install Web toolchain
         if: steps.bundle.outputs.cache-hit != 'true'
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
           rustup default stable
       - name: Restore Rust dependencies and wasm-bindgen CLI
         if: steps.bundle.outputs.cache-hit != 'true'
@@ -96,13 +141,6 @@ jobs:
           cache-bin: false
           cache-directories: .tools
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-      - name: Check both Web configurations
-        if: steps.bundle.outputs.cache-hit != 'true'
-        run: |
-          cargo fmt --all --check
-          cargo test --locked -p salve-web --lib
-          cargo clippy --locked -p salve-web --target wasm32-unknown-unknown -- -D warnings
-          cargo clippy --locked -p salve-web --target wasm32-unknown-unknown --features pages -- -D warnings
       - name: Build client and site
         if: steps.bundle.outputs.cache-hit != 'true'
         shell: pwsh
@@ -112,16 +150,22 @@ jobs:
         shell: pwsh
         run: ./scripts/site.ps1
       - run: npm ci --prefix crates/salve-calls/tests/interop --ignore-scripts --no-audit --no-fund
-      - run: node --test crates/salve-calls/js/microphone.test.js crates/salve-calls/js/activity.test.js apps/web/js/navigation.test.mjs
-      - run: node scripts/test-voice.mjs
-      - run: node scripts/test-site.mjs
-      - run: node scripts/test-offline.mjs
+      # Each test starts its own server and browser.
+      - name: Test site and offline startup
+        shell: bash
+        run: |
+          node scripts/test-site.mjs & site=$!
+          node scripts/test-offline.mjs & offline=$!
+          status=0
+          wait "$site" || { echo '::error::test-site.mjs failed'; status=1; }
+          wait "$offline" || { echo '::error::test-offline.mjs failed'; status=1; }
+          exit "$status"
       - name: Save tested client on the default branch
         if: steps.bundle.outputs.cache-hit != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: dist/pages/web
-          key: ${{ steps.client.outputs.key }}
+          key: salve-pages-v2-${{ steps.client.outputs.digest }}
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
         with:
@@ -130,7 +174,7 @@ jobs:
 
   deploy:
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
-    needs: build
+    needs: [checks, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
