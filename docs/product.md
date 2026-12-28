@@ -35,7 +35,7 @@ The local integration suite uses disposable accounts, a controlled network and s
 4. Share a moving game window with at least two viewers. Compare preview and remote readability. Check whether both hear speech and program audio, whether headphones change echo and how the preview behaves when hidden and restored.
 5. Stop and restart sharing, close the source window and interrupt the network. Check that capture never resumes unexpectedly. Exercise denial of capture permission.
 6. Repeat from different residential and mobile networks. Record visible delay, freezes, intelligibility, frame rate, resolution and provider limits. Avoid publishing performance promises based on lab fixtures.
-7. Test an upgrade from a signed previous Windows build, opt-in tray behavior after reboot, browser storage on a dedicated HTTPS origin, narrow screens, keyboard navigation and both locales. Use accounts and machines reserved for testing.
+7. Test an upgrade from a signed previous Windows build, default and opted-out tray behavior after reboot, browser storage on a dedicated HTTPS origin, narrow screens, keyboard navigation and both locales. Use accounts and machines reserved for testing.
 
 ## After desktop and Web
 

@@ -1576,16 +1576,7 @@ impl Render for Salve {
         }
         self.video.end(w, cx);
         if self.platform.kind() == PlatformKind::Windows {
-            col()
-                .size_full()
-                .child(surface::caption(
-                    p,
-                    self.t,
-                    Some(self.desk.maximized),
-                    status,
-                    Some(Rc::clone(&self.platform)),
-                ))
-                .child(root.flex_1().min_h_0())
+            col().size_full().child(surface::caption(self, status)).child(root.flex_1().min_h_0())
         } else {
             root
         }

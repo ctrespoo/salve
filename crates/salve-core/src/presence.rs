@@ -84,26 +84,20 @@ impl Presences {
         response.await.map_err(|_| cancelled())?
     }
 
-    fn can_track(&self) -> bool {
-        let own = self.own.borrow();
-        // An invisible device cannot confirm support by going online itself.
-        self.supported.get() || (own.mode == Availability::Invisible && own.observed == Presence::Offline)
-    }
-
     fn observe(&self, presence: Presence) {
         if matches!(presence, Presence::Online | Presence::Away) {
             self.supported.set(true);
         }
     }
 
+    fn confirmed(&self, snapshot: Snapshot) -> Snapshot {
+        self.observe(snapshot.0);
+        if self.supported.get() { snapshot } else { (Presence::Unknown, None) }
+    }
+
     pub(crate) async fn profile(&self, client: &Client, user: &UserId) -> Snapshot {
-        if self.can_track()
-            && let Ok(value) = read(client, user).await
-        {
-            self.observe(value.0);
-            if self.supported.get() {
-                return value;
-            }
+        if let Ok(value) = read(client, user).await {
+            return self.confirmed(value);
         }
         (Presence::Unknown, None)
     }
@@ -301,30 +295,28 @@ async fn run(session: Rc<Session>, mut pokes: UnboundedReceiver<()>) {
             && let Ok(me) = session.own_user()
         {
             let client = &session.client;
-            let mut found = HashMap::new();
-            if session.presence.can_track() {
-                let targets = session
-                    .presence
-                    .targets()
-                    .into_iter()
-                    .filter(|user| *user != me && !session.is_ignored(user));
-                found = stream::iter(targets)
-                    .map(|user| async move { read(client, &user).await.ok().map(|value| (user, value)) })
-                    .buffer_unordered(PARALLEL)
-                    .filter_map(std::future::ready)
-                    .collect()
-                    .await;
-                for (presence, _) in found.values() {
-                    session.presence.observe(*presence);
-                }
-                // Until there is evidence of support, offline responses are
-                // indistinguishable from a provider with presence disabled.
-                if !session.presence.supported.get() {
-                    found.clear();
-                }
+            // A peer may be online even if our own heartbeat was not confirmed.
+            let targets = session
+                .presence
+                .targets()
+                .into_iter()
+                .filter(|user| *user != me && !session.is_ignored(user));
+            let mut found: HashMap<_, _> = stream::iter(targets)
+                .map(|user| async move { read(client, &user).await.ok().map(|value| (user, value)) })
+                .buffer_unordered(PARALLEL)
+                .filter_map(std::future::ready)
+                .collect()
+                .await;
+            for (presence, _) in found.values() {
+                session.presence.observe(*presence);
+            }
+            // Until there is evidence of support, offline responses are
+            // indistinguishable from a provider with presence disabled.
+            if !session.presence.supported.get() {
+                found.clear();
             }
             let own = session.presence.own.borrow();
-            found.insert(me.to_owned(), (own.observed, own.status.clone()));
+            found.insert(me.to_owned(), session.presence.confirmed((own.observed, own.status.clone())));
             if *session.presence.known.borrow() != found {
                 session.presence.known.replace(found);
                 let _ = session.presence.changed.send(());
@@ -343,5 +335,18 @@ async fn run(session: Rc<Session>, mut pokes: UnboundedReceiver<()>) {
                 while let Some(Some(())) = pokes.next().now_or_never() {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_online_peer_can_confirm_support_even_without_our_heartbeat() {
+        let (presence, _) = Presences::new(Availability::Online);
+        assert_eq!(presence.confirmed((Presence::Offline, None)).0, Presence::Unknown);
+        assert_eq!(presence.confirmed((Presence::Away, None)).0, Presence::Away);
+        assert_eq!(presence.confirmed((Presence::Offline, None)).0, Presence::Offline);
     }
 }

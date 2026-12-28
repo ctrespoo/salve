@@ -146,14 +146,11 @@ impl Desk {
         }
     }
 }
-pub(super) fn caption(
-    p: Palette,
-    t: &'static Texts,
-    max: Option<bool>,
-    status: Option<Div>,
-    platform: Option<Rc<dyn Platform>>,
-) -> Div {
+pub(super) fn caption(view: &Salve, status: Option<Div>) -> Div {
     use WindowControlArea::*;
+    let p = view.p;
+    let t = view.t;
+    let max = view.desk.maximized;
     row()
         .w_full()
         .flex_none()
@@ -167,40 +164,48 @@ pub(super) fn caption(
                 .pl_4()
                 .gap_2()
                 .min_w_0()
+                .child(div().size(px(9.)).rounded_full().bg(rgb(SUN)))
                 .child(bold("Salve", 14., p.fg))
                 .children(status.map(|bar| bar.min_w_0().flex_1().overflow_hidden())),
         )
+        .when(view.account().is_some() && view.dialog.is_none() && !view.small(), |d| {
+            d.child(view.tool("search", t.find_messages, show(Dialog::Finder)).size(px(30.)))
+        })
         .children(
             [
                 (Min, "minus", t.minimize),
                 (
                     Max,
-                    if max == Some(true) { "minimize" } else { "square" },
-                    if max == Some(true) { t.restore_window } else { t.maximize },
+                    if max { "minimize" } else { "square" },
+                    if max { t.restore_window } else { t.maximize },
                 ),
                 (Close, "x", t.close),
             ]
             .into_iter()
-            .filter(move |(area, _, _)| max.is_some() || !matches!(area, Max))
             .map(move |(area, ic, title)| {
-                let close = if ic == "x" { platform.clone() } else { None };
+                let close = Rc::clone(&view.platform);
                 center()
                     .id(ic)
                     .aria_label(title)
                     .w(px(46.))
                     .h_full()
                     .window_control_area(area)
-                    .hover(move |d| d.bg(rgb(if ic == "x" { RED } else { p.hover })))
+                    .text_color(rgb(p.fg))
+                    .hover(
+                        move |d| {
+                            if ic == "x" { d.bg(rgb(RED)).text_color(rgb(WHITE)) } else { d.bg(rgb(p.hover)) }
+                        },
+                    )
                     .on_click(move |_, w, _| match ic {
                         "minus" => w.minimize_window(),
                         "x" => {
-                            if !close.as_ref().is_some_and(|p| p.hide_to_tray()) {
+                            if !close.hide_to_tray() {
                                 w.remove_window()
                             }
                         }
                         _ => w.zoom_window(),
                     })
-                    .child(icon(ic, 15., p.fg))
+                    .child(svg().path(format!("icons/{ic}.svg")).size(px(15.)))
             }),
         )
 }
