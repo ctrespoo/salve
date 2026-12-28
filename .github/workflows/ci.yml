@@ -24,7 +24,8 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: cargo test --locked -p salve-i18n
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable test --locked -p salve-i18n
 
   windows:
     runs-on: windows-latest
