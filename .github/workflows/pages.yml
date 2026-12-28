@@ -61,18 +61,21 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      # Hash names and contents from the Git tree. Site copy, previews and
-      # notices are always assembled from the checkout, outside this cache.
+      # Only client inputs affect the bundle. Deployment tooling, static
+      # site files and tests can change independently. Bump the key version
+      # if the build flags change outside the tracked build scripts.
       - name: Identify Web client inputs
         id: client
         shell: bash
         run: |
-          digest=$(git ls-tree -r -z HEAD -- .cargo Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml \
-            .github/workflows/pages.yml scripts/setup.ps1 scripts/web.ps1 scripts/cache-web.ps1 \
+          digest=$(git ls-files --stage -z -- .cargo Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml \
+            scripts/setup.ps1 scripts/web.ps1 scripts/cache-web.ps1 \
             apps/web apps/desktop/Cargo.toml crates xtask/Cargo.toml vendor LICENSE \
-            design/art design/brand design/fonts design/icons \
-            design/sounds design/stickers | sha256sum | cut -d' ' -f1)
-          echo "key=salve-pages-v1-$digest" >> "$GITHUB_OUTPUT"
+            design/art design/brand design/fonts design/icons design/sounds design/stickers \
+            ':!crates/salve-calls/src/native' ':!crates/salve-update/src' \
+            ':!crates/*/tests/**' ':!crates/*/examples/**' ':!*.test.js' ':!*.test.mjs' ':!*.md' \
+            | sha256sum | cut -d' ' -f1)
+          echo "key=salve-pages-v2-$digest" >> "$GITHUB_OUTPUT"
       - name: Restore tested client
         id: bundle
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -117,7 +120,7 @@ jobs:
         with:
           path: dist/pages/web
           key: ${{ steps.client.outputs.key }}
-      - uses: actions/upload-pages-artifact@v4
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
         with:
           path: dist/pages
@@ -137,4 +140,4 @@ jobs:
     steps:
       - name: Publish verified files
         id: publish
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
