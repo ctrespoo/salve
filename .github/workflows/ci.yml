@@ -74,12 +74,25 @@ jobs:
             run: node scripts/test-update.mjs
     env:
       CARGO_INCREMENTAL: '0'
+      # Unpacking thousands of small files is much slower on the C: drive.
+      CARGO_HOME: D:\cargo
+      RUSTUP_HOME: D:\rustup
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy
-      - run: rustup default stable
+      - name: Install Rust and WebRTC
+        env:
+          WEBRTC: ${{ matrix.webrtc }}
+        run: |
+          if ($env:WEBRTC) {
+            $webrtc = Start-ThreadJob { Set-Location $using:PWD; ./scripts/setup.ps1 }
+          }
+          rustup toolchain install stable --profile minimal --component clippy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default stable
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($webrtc) { Receive-Job $webrtc -Wait -ErrorAction Stop }
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
@@ -87,6 +100,4 @@ jobs:
           # version when changing the CI profile or the native WebRTC ABI.
           key: v1-${{ matrix.check }}
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-      - run: ./scripts/setup.ps1
-        if: matrix.webrtc
       - run: ${{ matrix.run }}
