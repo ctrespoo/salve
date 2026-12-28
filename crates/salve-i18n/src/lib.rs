@@ -45,7 +45,7 @@ impl Language {
             if let Some(lang) = Self::ALL.iter().copied().find(|l| l.tag().eq_ignore_ascii_case(tag)) {
                 return lang;
             }
-            let Some((prefix, _)) = tag.rsplit_once(['-', '_']) else { break };
+            let Some((prefix, _)) = tag.rsplit_once('-') else { break };
             tag = prefix;
         }
         if tag.eq_ignore_ascii_case("pt") {

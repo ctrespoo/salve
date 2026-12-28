@@ -1,10 +1,9 @@
 //! Two real encrypted clients. Neither participant has to type to refresh a receipt.
 #![cfg(windows)]
-#![allow(dead_code)]
 
 mod support;
 use salve_api::*;
-use support::{Device, data_dir, register, register_at, say, see};
+use support::{Device, data_dir, join_and_open, register, register_at, say, see, sign_in};
 
 #[test]
 #[ignore = "requires infra/dev"]
@@ -116,12 +115,7 @@ fn private_receipts_clear_badges_without_disclosing_reads_or_typing() {
     let mut privacy = ChatPrivacy { public_read: false, acknowledge_delivery: false, show_typing: false };
     rui.ok(Command::SetChatPrivacy(privacy));
     let room = ana.room(Command::StartDirect(account.user_id.clone()));
-    rui.wait("invite", |s| s.room(&room).map(|_| ()));
-    rui.ok(Command::Join(room.clone()));
-    for client in [&mut ana, &mut rui] {
-        client.wait("both joined", |s| (s.room(&room)?.member_count == 2).then_some(()));
-        client.ok(Command::OpenTimeline(room.clone()));
-    }
+    join_and_open(&mut ana, &mut rui, &room);
     say(&mut ana, &room, "private");
     let event = see(&mut rui, &room, "private").event.unwrap();
     rui.wait("unread", |s| (s.room(&room)?.unread > 0).then_some(()));
@@ -204,14 +198,8 @@ fn fresh_device_acknowledges_an_existing_dm_before_opening_it() {
     sender.wait("contact joined", |s| (s.room(&room)?.member_count == 2).then_some(()));
     drop(first);
 
-    let mut fresh = Device::start("fresh-inbox", &data_dir("fresh-inbox"));
-    fresh.ok(Command::SignInWithPassword {
-        server: support::server(),
-        user: user.into(),
-        password: Secret::new(support::PASSWORD),
-    });
-    assert_eq!(fresh.signed_in().user_id, contact.user_id);
-    fresh.online();
+    let (mut fresh, account) = sign_in("fresh-inbox", &user);
+    assert_eq!(account.user_id, contact.user_id);
     fresh.wait("direct chat in the new inbox", |s| {
         matches!(s.room(&room)?.kind, RoomKind::Direct { .. }).then_some(())
     });

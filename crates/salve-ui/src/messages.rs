@@ -35,28 +35,36 @@ fn allowed(url: &str) -> bool {
         _ => false,
     }
 }
+/// Wraps bare addresses in angle brackets, which makes `matrix:` ones clickable.
+/// Code and raw HTML stay exactly as written.
 fn markdown(text: &str) -> String {
+    use ::markdown::mdast::Node;
     let mut result = String::with_capacity(text.len());
-    let mut fence = None;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if let Some(mark) = fence {
-            result.push_str(line);
-            if trimmed.trim_end() == mark {
-                fence = None
+    let mut done = 0;
+    // Most messages have no address and need no second parse. The parser panics
+    // on some inputs (wooorm/markdown-rs#275), which must not take the app down.
+    if text.contains(':')
+        && let Ok(Ok(tree)) =
+            std::panic::catch_unwind(|| ::markdown::to_mdast(text, &::markdown::ParseOptions::gfm()))
+    {
+        let mut nodes = vec![&tree];
+        while let Some(node) = nodes.pop() {
+            match (node, node.position()) {
+                (Node::Code(_) | Node::InlineCode(_) | Node::Html(_), Some(at)) => {
+                    link_text(&text[done..at.start.offset], &mut result);
+                    done = at.end.offset;
+                    result.push_str(&text[at.start.offset..done]);
+                }
+                _ => nodes.extend(node.children().into_iter().flatten().rev()),
             }
-        } else if let Some(mark) = ["```", "~~~"].into_iter().find(|m| trimmed.starts_with(m)) {
-            fence = Some(mark);
-            result.push_str(line);
-        } else {
-            link_line(line, &mut result);
         }
     }
+    link_text(&text[done..], &mut result);
     result
 }
-fn link_line(text: &str, result: &mut String) {
+fn link_text(text: &str, result: &mut String) {
     for token in text.split_inclusive(char::is_whitespace) {
-        let url = token.trim_end_matches(|c: char| c.is_whitespace() || ".,;!?".contains(c));
+        let url = trim_url(token);
         if allowed(url) && !url.contains(['<', '>']) {
             result.push('<');
             result.push_str(url);
@@ -66,6 +74,32 @@ fn link_line(text: &str, result: &mut String) {
             result.push_str(token)
         }
     }
+}
+/// Drops the punctuation and Markdown markers that follow an address in a
+/// sentence. A closing bracket stays when the address also opens it.
+fn trim_url(token: &str) -> &str {
+    let unmatched =
+        |open: char, close: char| token.matches(close).count().saturating_sub(token.matches(open).count());
+    let mut round = unmatched('(', ')');
+    let mut square = unmatched('[', ']');
+    token.trim_end_matches(|c: char| {
+        let extra = match c {
+            ')' => &mut round,
+            ']' => &mut square,
+            _ => return c.is_whitespace() || ".,;!?>\"'`*~".contains(c),
+        };
+        if *extra == 0 {
+            return false;
+        }
+        *extra -= 1;
+        true
+    })
+}
+/// The addresses that the message menu can open or copy.
+fn addresses(text: &str) -> impl Iterator<Item = &str> {
+    text.split_whitespace()
+        .map(|s| trim_url(s.split_once("](").map_or(s, |(_, v)| v).trim_start_matches('<')))
+        .filter(|v| allowed(v))
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Layout {
@@ -208,18 +242,11 @@ pub(super) fn update_result(row: &mut FoundMessage, body: &Body) -> bool {
 }
 
 pub(super) fn project(t: Arc<Timeline>) -> Arc<Timeline> {
-    let last_message = t.items.iter().rposition(|v| matches!(v, TimelineItem::Message(_)));
-    let trailing_marker = |i, v: &TimelineItem| {
-        matches!(v, TimelineItem::NewMessages) && last_message.is_none_or(|last| i > last)
-    };
-    if !t.items.iter().enumerate().any(|(i, v)| locked(v) || setup(v) || trailing_marker(i, v)) {
+    if !t.items.iter().any(|v| locked(v) || setup(v)) {
         return t;
     }
     let mut items = Vec::new();
-    for (i, item) in t.items.iter().enumerate() {
-        if trailing_marker(i, item) {
-            continue;
-        }
+    for item in t.items.iter() {
         if let Some(prev) = items.last_mut()
             && ((locked(prev) && locked(item)) || (setup(prev) && setup(item)))
         {
@@ -241,6 +268,12 @@ pub(super) fn sent(m: &Message) -> bool {
         && m.event.is_some()
         && m.change.is_none()
         && matches!(m.delivery, Delivery::Sent | Delivery::Delivered | Delivery::Read { .. })
+}
+pub(super) fn message_by_event<'a>(items: &'a [TimelineItem], event: &EventId) -> Option<&'a Arc<Message>> {
+    items.iter().find_map(|item| match item {
+        TimelineItem::Message(message) if message.event.as_ref() == Some(event) => Some(message),
+        _ => None,
+    })
 }
 pub(super) fn same_message(a: &Message, b: &Message) -> bool {
     match (&a.event, &b.event) {
@@ -346,6 +379,14 @@ fn consecutive(previous: &TimelineItem, current: &Message) -> bool {
         && (0..300_000).contains(&current.timestamp_ms.saturating_sub(before.timestamp_ms))
 }
 
+/// Whether a message being sent now goes under `previous`'s header, as its echo will in `consecutive`.
+pub(super) fn continues_header(previous: &TimelineItem, now: i64) -> bool {
+    matches!(previous, TimelineItem::Message(m) if m.mine
+        && m.thread.is_none()
+        && !matches!(m.delivery, Delivery::Failed(_))
+        && (0..300_000).contains(&now.saturating_sub(m.timestamp_ms)))
+}
+
 impl Salve {
     fn activity(&self, id: &MessageId) -> Div {
         let t = self.t;
@@ -392,7 +433,8 @@ impl Salve {
                 Notice::TopicChanged(n) => (t.changed, n.as_ref()),
                 Notice::EncryptionEnabled => (t.secured, ""),
                 Notice::Call(_) => continue,
-                Notice::NameChanged { new, .. } => (t.rename_detail, new.as_deref().unwrap_or(t.unknown)),
+                Notice::NameChanged { new: Some(new), .. } => (t.rename_detail, new.as_ref()),
+                Notice::NameChanged { new: None, .. } => (t.removed_name, ""),
                 Notice::AvatarChanged => (t.changed_picture, ""),
                 Notice::RoomAvatarChanged => (t.changed_avatar, ""),
                 Notice::SettingsChanged => (t.changed_settings, ""),
@@ -459,7 +501,7 @@ impl Salve {
             }
             text
         } else {
-            // Show a real event in the preview, omitting room setup events.
+            // Preview the first and last events, or only the first when both would be too long.
             let first = lines[0].2.trim_end();
             let last = lines.last().map_or(first, |line| line.2.trim_end());
             if first == last || first.chars().count() + last.chars().count() > 82 {
@@ -468,7 +510,15 @@ impl Salve {
                 format!("{first} · {last}")
             }
         };
-        let open = self.desk.expanded.contains(id);
+        // The summary takes the newest notice's id, so any earlier one keeps it open.
+        let run: Vec<_> = raw.items[start..=end]
+            .iter()
+            .filter_map(|v| match v {
+                TimelineItem::Notice { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let open = run.iter().any(|id| self.desk.expanded.contains(id));
         let key = id.clone();
         col()
             .w_full()
@@ -478,7 +528,11 @@ impl Salve {
             .when(open, |d| d.bg(rgb(p.panel)).pb_2())
             .child(
                 self.hit(format!("activity-{id}"), summary.clone(), move |s, _, _| {
-                    if !s.desk.expanded.remove(&key) {
+                    let mut was_open = false;
+                    for id in &run {
+                        was_open |= s.desk.expanded.remove(id);
+                    }
+                    if !was_open {
                         s.desk.expanded.insert(key.clone());
                     }
                     let offset = s.history.logical_scroll_top();
@@ -598,7 +652,7 @@ impl Salve {
                 .min_w_0()
                 .whitespace_normal()
         };
-        col().gap_2().min_w_0().max_w_full().child(content).child(
+        col().gap_2().max_w_full().child(content).child(
             self.btn(symbol, action, move |s, _, _| {
                 s.desk.revealed = if shown { None } else { Some((id.clone(), saved.clone())) };
                 s.resize_spoiler();
@@ -617,7 +671,6 @@ impl Salve {
             };
             if let Some(content) = content {
                 return col()
-                    .min_w_0()
                     .max_w_full()
                     .gap_1()
                     .border_l_2()
@@ -644,6 +697,11 @@ impl Salve {
             Body::Poll(poll) => self.poll_card(m, poll, small),
             Body::Deleted | Body::Unsupported | Body::Undecryptable => self.hint(self.summary(m)),
         }
+    }
+
+    /// Whether message rows are too tight for the full-size avatar and controls.
+    pub(super) fn compact_rows(&self, side: bool) -> bool {
+        side || self.width < 1030. || self.desk.pane.is_some() && self.width < 1430.
     }
 
     pub(super) fn item(&self, index: usize, side: bool, layout: Layout) -> Div {
@@ -703,7 +761,7 @@ impl Salve {
             }
             TimelineItem::Notice { id, .. } => item.items_center().child(self.activity(id)),
             TimelineItem::Message(m) => {
-                let small = side || self.width < 1030. || self.desk.pane.is_some() && self.width < 1430.;
+                let small = self.compact_rows(side);
                 if m.mentions_me
                     || matches!(&self.desk.jump,Some(Jump::Shown(id,_)) if m.event.as_ref()==Some(id))
                 {
@@ -937,8 +995,7 @@ impl Salve {
                         d.child(
                             self.shortcuts(m, index, small)
                                 .when(m.mine, |d| d.right(gpui_kit::relative(1.)).mr_1())
-                                .when(!m.mine, |d| d.left(gpui_kit::relative(1.)).ml_1())
-                                .top_0(),
+                                .when(!m.mine, |d| d.left(gpui_kit::relative(1.)).ml_1()),
                         )
                     });
                 item = self
@@ -960,9 +1017,7 @@ impl Salve {
                     })
                     .when(quick, |d| d.group("message"))
                     .child(block)
-                    .when(quick && !bubbles, |d| {
-                        d.child(self.shortcuts(m, index, small).right(px(inset)).top_0())
-                    });
+                    .when(quick && !bubbles, |d| d.child(self.shortcuts(m, index, small).right(px(inset))));
                 if matches!(m.thread, Some(ThreadRelation::Root { .. }))
                     && let Some((go, name)) = self.discussion(m)
                 {
@@ -974,7 +1029,6 @@ impl Salve {
                         .py_1()
                         .px_2()
                         .bg(rgb(p.tint))
-                        .rounded(px(12.))
                         .child(icon("messages-square", 15., p.accent))
                         .child(bold(name, 13., p.accent))
                         .child(icon("chevron-right", 15., p.accent));
@@ -1203,7 +1257,6 @@ impl Salve {
                     if automatic {
                         col()
                             .gap_1()
-                            .min_w_0()
                             .max_w(px(360.))
                             .child(
                                 row()
@@ -1300,8 +1353,7 @@ impl Salve {
                         .child(
                             self.tinted_tool(glyph, action, INK, move |s, _, _| s.control_voice(&play, None))
                                 .id(("listen", index))
-                                .bg(rgb(SUN))
-                                .text_color(rgb(INK)),
+                                .bg(rgb(SUN)),
                         )
                         .child(row().children((0..bars).map(|i| {
                             let n = waveform.get(i * waveform.len() / bars).copied().unwrap_or(32);
@@ -1375,7 +1427,7 @@ impl Salve {
             }
         });
     }
-    fn reply_to(message: &Arc<Message>) -> impl Click + use<> {
+    pub(super) fn reply_to(message: &Arc<Message>) -> impl Click + use<> {
         let message = message.clone();
         move |s, w, cx| {
             s.cancel_compose(w, cx);
@@ -1387,6 +1439,10 @@ impl Salve {
         let msg = message.clone();
         move |s, w, cx| {
             let Some(text) = editable_text(&msg) else { return };
+            // The recording bar replaces the composer, so an edit cannot be typed there.
+            if s.recording_here() {
+                return;
+            }
             if matches!(s.compose, Compose::Edit(..)) {
                 s.cancel_compose(w, cx)
             }
@@ -1440,10 +1496,8 @@ impl Salve {
                     .child(key)
                 }))
             })
-            .when(!small && self.current().is_some_and(|r| r.permissions.send), |d| {
-                d.child(self.shortcut(index, "reply", t.reply, Self::reply_to(m)))
-            })
-            .when(!small && editable_text(m).is_some(), |d| {
+            .when(!small, |d| d.child(self.shortcut(index, "reply", t.reply, Self::reply_to(m))))
+            .when(!small && editable_text(m).is_some() && !self.recording_here(), |d| {
                 d.child(self.shortcut(index, "pencil", edit_label(m, t), Self::edit_message(m)))
             })
             .when(!small, |d| {
@@ -1471,17 +1525,7 @@ impl Salve {
             ));
         }
         if let Body::Text(text) = &m.body {
-            for (i, url) in text
-                .split_whitespace()
-                .map(|s| {
-                    s.split_once("](")
-                        .map_or(s, |(_, v)| v)
-                        .trim_start_matches('<')
-                        .trim_end_matches(['>', ')', ',', '.', ';', '!', '?'])
-                })
-                .filter(|v| allowed(v))
-                .enumerate()
-            {
+            for (i, url) in addresses(text).enumerate() {
                 let address = url.to_owned();
                 let copy = address.clone();
                 d = d
@@ -1525,7 +1569,9 @@ impl Salve {
         }
         let editable = editable_text(m).is_some();
         if editable {
-            d = d.child(self.menu("pencil", edit_label(m, t), Self::edit_message(m)));
+            d = d.when(!self.recording_here(), |d| {
+                d.child(self.menu("pencil", edit_label(m, t), Self::edit_message(m)))
+            });
             if let Body::Image(v) | Body::Video(v) | Body::File(v) = &m.body
                 && v.caption.is_some()
             {
@@ -1644,7 +1690,7 @@ impl Salve {
             }
             return d;
         }
-        if m.can_delete || (!m.mine && m.event.is_some()) {
+        if m.can_delete || !m.mine {
             d = d.child(self.rule())
         }
         if !m.mine
@@ -1657,18 +1703,15 @@ impl Salve {
             ))
         }
         if m.can_delete {
-            d = d.child(
-                self.menu(
-                    "trash-2",
-                    t.delete,
-                    show(Dialog::Confirm {
-                        title: t.delete.into(),
-                        detail: format!("{} · {}\n{}", self.chat_title(room), m.sender.name, self.summary(m)),
-                        action: Command::DeleteMessage { room: id, message: m.id.clone(), reason: None },
-                    }),
-                )
-                .text_color(rgb(p.bad)),
-            )
+            d = d.child(self.menu(
+                "trash-2",
+                t.delete,
+                show(Dialog::Confirm {
+                    title: t.delete.into(),
+                    detail: format!("{} · {}\n{}", self.chat_title(room), m.sender.name, self.summary(m)),
+                    action: Command::DeleteMessage { room: id, message: m.id.clone(), reason: None },
+                }),
+            ))
         }
         d
     }
@@ -1736,9 +1779,29 @@ mod tests {
     }
 
     #[test]
-    fn code_fences_preserve_urls() {
-        let source = "~~~sh\ncurl https://matrix.org\n~~~\n```\nhttps://matrix.org\n```";
+    fn code_preserves_urls() {
+        for source in [
+            "~~~sh\ncurl https://matrix.org\n~~~\n```\nhttps://matrix.org\n```",
+            "run `curl https://matrix.org -v` or `curl https://example.org`",
+            "> ```\n> curl https://matrix.org\n> ```",
+            "    curl https://matrix.org",
+        ] {
+            assert_eq!(markdown(source), source);
+        }
+        assert_eq!(markdown("`a` https://matrix.org `b`"), "`a` <https://matrix.org> `b`");
+    }
+    #[test]
+    fn text_the_parser_panics_on_stays_as_written() {
+        let source = "a:\n===\n---\nb\n===";
         assert_eq!(markdown(source), source);
+    }
+    #[test]
+    fn urls_keep_only_the_brackets_they_open() {
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        assert_eq!(markdown("(see https://example.org/page)"), "(see <https://example.org/page>)");
+        assert_eq!(markdown(wiki), format!("<{wiki}>"));
+        let source = format!("see {wiki}, [a]({wiki}) <{wiki}> or https://example.org/page).");
+        assert!(addresses(&source).eq([wiki, wiki, wiki, "https://example.org/page"]));
     }
     #[test]
     fn each_new_echo_replaces_one_preview_before_finished() {
@@ -1888,22 +1951,6 @@ mod tests {
         assert_eq!(visible.items[1], call);
     }
     #[test]
-    fn markers_require_a_message_below() {
-        let msg = TimelineItem::Message(Arc::new(example()));
-        let day = TimelineItem::Day { timestamp_ms: 1 };
-        let raw = Arc::new(Timeline {
-            focus: None,
-            newer: History::Complete,
-            room: RoomId::new("r"),
-            items: Arc::from([TimelineItem::NewMessages, msg, TimelineItem::NewMessages, day.clone()]),
-            history: History::Complete,
-        });
-        let visible = project(raw);
-        assert_eq!(visible.items.len(), 3);
-        assert_eq!(visible.items[0], TimelineItem::NewMessages);
-        assert_eq!(visible.items[2], day);
-    }
-    #[test]
     fn pagination_not_confused_with_new_messages() {
         let message = |id: &str| {
             TimelineItem::Message(Arc::new(Message { id: MessageId::new(id.to_owned()), ..example() }))
@@ -2013,6 +2060,14 @@ mod tests {
             can_edit: false,
             can_delete: false,
         }
+    }
+    #[test]
+    fn a_pending_message_shows_its_header_after_a_thread_reply() {
+        let mut msg = example();
+        msg.mine = true;
+        assert!(continues_header(&TimelineItem::Message(Arc::new(msg.clone())), 100));
+        msg.thread = Some(ThreadRelation::Reply { root: EventId::new("$root") });
+        assert!(!continues_header(&TimelineItem::Message(Arc::new(msg)), 100));
     }
     #[test]
     fn grouping_respects_sender_time_and_read_marker() {

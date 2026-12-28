@@ -3,17 +3,21 @@ use crate::{
     actor::Ctx,
     error::{self, Result},
     manage::{parse_event, parse_room},
-    media, rooms,
+    media, messages,
     session::Session,
 };
 use matrix_sdk::{
     Room, RoomState,
+    room::reply::{EnforceThread, Reply},
     ruma::{
         UInt,
         events::{
             MessageLikeEventType,
-            relation::{InReplyTo, Reply},
-            room::{ImageInfo, image_pack::ImagePackImage, message::Relation},
+            room::{
+                ImageInfo,
+                image_pack::ImagePackImage,
+                message::{AddMentions, Relation, RoomMessageEventContentWithoutRelation},
+            },
             sticker::{StickerEventContent, StickerMediaSource},
         },
     },
@@ -146,10 +150,7 @@ impl Session {
         let image = normalize(&bytes);
         let (data, info) = image.ok_or_else(invalid_sticker)?;
         media::check_size(&self.client, data.len()).await?;
-        let encryption = room.latest_encryption_state().await.map_err(error::sdk)?;
-        if encryption.is_unknown() {
-            return Err(Failure::new(FailureKind::Offline, "Room encryption is not known"));
-        }
+        let encryption = messages::known_encryption(room).await?;
         let source = if encryption.is_encrypted() {
             let file = self.client.upload_encrypted_file(&mut data.as_slice()).await.map_err(error::sdk)?;
             StickerMediaSource::Encrypted(Box::new(file))
@@ -163,7 +164,8 @@ impl Session {
     pub(crate) async fn sticker_room(&self, id: &RoomId) -> Result<Room> {
         let room = self.writable_room(id)?;
         if room.state() != RoomState::Joined
-            || !rooms::power_levels(&room)
+            || !room
+                .power_levels_or_default()
                 .await
                 .user_can_send_message(self.own_user()?, MessageLikeEventType::Sticker)
         {
@@ -187,13 +189,32 @@ impl Session {
             }
             StickerSource::Pack { pack, item } => self.pack_content(&room, &pack, &item).await?,
         };
-        if let Some(event) = reply {
-            content.relates_to = Some(Relation::Reply(Reply::new(InReplyTo::new(event))));
+        // The typed sticker content has no `m.mentions`.
+        let mut extra = serde_json::Map::new();
+        if let Some(event_id) = reply {
+            // Reply as a text message does: stay in the thread and mention the sender.
+            let reply = Reply {
+                event_id,
+                enforce_thread: EnforceThread::MaybeThreaded,
+                add_mentions: AddMentions::Yes,
+            };
+            let text = RoomMessageEventContentWithoutRelation::text_plain("");
+            let message = room.make_reply_event(text, reply).await.map_err(error::unexpected)?;
+            content.relates_to = match message.relates_to {
+                Some(Relation::Reply(reply)) => Some(Relation::Reply(reply)),
+                Some(Relation::Thread(thread)) => Some(Relation::Thread(thread)),
+                _ => None,
+            };
+            if let Some(mentions) = message.mentions {
+                let mentions = serde_json::to_value(mentions).map_err(error::unexpected)?;
+                extra.insert("m.mentions".into(), mentions);
+            }
         }
         let room = self.writable_room(id)?;
         self.show_latest(ctx, id).await?;
         let shown = self.shown(id)?;
-        room.send_queue().send(content.into()).await.map_err(error::unexpected)?;
+        let queue = room.send_queue();
+        queue.send(content.into()).with_extra_content(extra).await.map_err(error::unexpected)?;
         shown.wait().await;
         Ok(Outcome::Done)
     }

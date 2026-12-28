@@ -125,28 +125,11 @@ pub(super) fn start(
                 height as i32,
             );
             if let Some(track) = preview.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-                let (y, u, v) = i420.data();
-                frames.publish(&track, width, height, |bgra| {
-                    yuv_helper::i420_to_argb(
-                        y,
-                        stride_y,
-                        u,
-                        stride_u,
-                        v,
-                        stride_v,
-                        bgra,
-                        width * 4,
-                        width as i32,
-                        height as i32,
-                    );
-                });
+                frames.publish_video(&track, &i420);
             }
             let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, i420);
             frame.timestamp_us = clock.elapsed().as_micros() as i64;
             source.capture_frame(&frame);
-        }
-        if let Err(error) = camera.stop_stream() {
-            log::warn!(error:? = error; "Could not stop camera");
         }
     })
 }

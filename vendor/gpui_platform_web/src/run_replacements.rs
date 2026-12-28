@@ -4,6 +4,9 @@ use smallvec::SmallVec;
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
+// Salve: one Canvas glyph has a maximum raster width, so a very long word is drawn in pieces.
+const MAX_JOINED_CHARS: usize = 64;
+
 #[derive(Debug, PartialEq)]
 pub(crate) struct Candidate {
     pub(crate) source: Range<usize>,
@@ -50,12 +53,13 @@ pub(crate) fn collect_candidates(
         let Some(fallback) = classify_canvas_fallback(grapheme) else {
             continue;
         };
-        // Salve: junta as letras seguidas de uma palavra ligada em um só desenho.
+        // Salve: consecutive letters of a joined word are drawn as one piece.
         if joins_letters(grapheme)
             && let Some(word) = candidates.last_mut()
             && word.source.end == start
             && word.font_id == run.font_id
             && joins_letters(&text[word.source.clone()])
+            && text[word.source.clone()].chars().count() < MAX_JOINED_CHARS
         {
             word.source.end = end;
             continue;
@@ -124,6 +128,33 @@ enum Run {
         glyphs: Vec<ShapedGlyph>,
         segments: SmallVec<[Segment; 4]>,
     },
+}
+
+// Salve: a right-to-left paragraph streams its glyphs from right to left, but candidate spans and
+// replacements take the next glyph in the stream to be the neighbour on the right.
+/// Runs `edit` with the glyphs ordered from left to right.
+pub(crate) fn in_visual_order(layout: &mut LineLayout, edit: impl FnOnce(&mut LineLayout)) {
+    let first = layout.runs.first().and_then(|run| run.glyphs.first());
+    let last = layout.runs.last().and_then(|run| run.glyphs.last());
+    let right_to_left = first
+        .zip(last)
+        .is_some_and(|(first, last)| first.position.x > last.position.x);
+    if right_to_left {
+        reverse_glyphs(layout);
+    }
+    edit(layout);
+    if right_to_left {
+        reverse_glyphs(layout);
+    }
+}
+
+fn reverse_glyphs(layout: &mut LineLayout) {
+    layout.runs.reverse();
+    for run in &mut layout.runs {
+        let mut glyphs = std::mem::take(&mut run.glyphs).into_vec();
+        glyphs.reverse();
+        run.glyphs = ShapedGlyphs::from_vec(glyphs);
+    }
 }
 
 /// Ranges refer to the original flattened glyph stream and must be sorted,
@@ -322,6 +353,28 @@ mod tests {
         font_runs[1].font_id = FontId(8);
         assert!(collect_candidates(text, &font_runs, &layout).is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn candidates_join_the_letters_of_a_word() {
+        let words = |text: &str| {
+            let font_runs = [FontRun {
+                len: text.len(),
+                font_id: FontId(7),
+            }];
+            collect_candidates(text, &font_runs, &layout(&[]))
+                .into_iter()
+                .map(|candidate| text[candidate.source].to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(words("سلام دنيا"), ["سلام", "دنيا"]);
+        assert_eq!(words("שם"), ["ש", "ם"]);
+
+        let long_word = "ب".repeat(MAX_JOINED_CHARS + 1);
+        assert_eq!(
+            words(&long_word),
+            ["ب".repeat(MAX_JOINED_CHARS), "ب".to_owned()]
+        );
     }
 
     #[test]
@@ -598,6 +651,28 @@ mod tests {
         reference(&mut expected, replacements());
         assert_equal(&actual, &expected);
         assert_eq!(actual.runs.as_ptr(), outer);
+    }
+
+    #[test]
+    fn right_to_left_streams_are_edited_from_left_to_right() {
+        let positions = |layout: &LineLayout| {
+            layout
+                .runs
+                .iter()
+                .flat_map(|run| run.glyphs.iter())
+                .map(|glyph| f32::from(glyph.position.x))
+                .collect::<Vec<_>>()
+        };
+        let mut actual = layout(&[2, 1]);
+        actual.runs[0].glyphs = ShapedGlyphs::from_vec(vec![
+            source_glyph(0, 20.0, 0, false),
+            source_glyph(1, 10.0, 1, false),
+        ]);
+        actual.runs[1].glyphs = ShapedGlyphs::from_vec(vec![source_glyph(2, 0.0, 2, false)]);
+        in_visual_order(&mut actual, |layout| {
+            assert_eq!(positions(layout), [0.0, 10.0, 20.0]);
+        });
+        assert_eq!(positions(&actual), [20.0, 10.0, 0.0]);
     }
 
     #[test]

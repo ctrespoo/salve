@@ -205,6 +205,11 @@ impl Session {
         Ok(Outcome::Threads(ThreadPage { items: items.into(), next }))
     }
 
+    /// The thread shown beside a room, which can hold replies the main timeline lacks.
+    pub(crate) fn thread_timeline(&self, room: &matrix_sdk::ruma::RoomId) -> Option<Rc<Timeline>> {
+        self.timelines.threads.borrow().get(room).map(|open| Rc::clone(&open.timeline))
+    }
+
     fn active_thread(&self, id: &ThreadId) -> Result<Rc<Open>> {
         let room = parse_room(&id.room)?;
         let root = parse_event(&id.root)?;
@@ -243,9 +248,6 @@ impl Session {
         let result = build.await.map_err(|_| Failure::new(FailureKind::Cancelled, "Thread closed"))?;
         loading.borrow_mut().remove(room.room_id());
         let (timeline, view) = result?;
-        if !timeline.is_threaded() {
-            return Err(error::unexpected("Thread view unavailable"));
-        }
         let open = self.install(ctx, room, timeline, view)?;
         self.first_page(ctx, open).await;
         Ok(Outcome::Done)

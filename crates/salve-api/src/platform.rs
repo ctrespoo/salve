@@ -194,8 +194,10 @@ pub trait Platform {
 
     /// Play one received voice message or video at a time.
     fn player(&self) -> Rc<dyn Player>;
+    /// Record from `microphone`. `None`, or a device that is gone, means the system default.
     fn start_recording(
         &self,
+        microphone: Option<&MediaDeviceId>,
         processing: crate::MicrophoneProcessing,
     ) -> LocalFuture<Result<Box<dyn Recorder>, Failure>>;
     /// Invalidate an outstanding permission prompt. A late grant must not start a capture.
@@ -227,8 +229,6 @@ pub trait Platform {
 pub enum PlatformKind {
     Windows,
     Web,
-    Android,
-    Ios,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -254,7 +254,7 @@ impl AttachmentBudget {
     pub const fn new(platform: PlatformKind) -> Self {
         let max_bytes = match platform {
             PlatformKind::Windows => 512 * 1024 * 1024,
-            PlatformKind::Web | PlatformKind::Android | PlatformKind::Ios => 200 * 1024 * 1024,
+            PlatformKind::Web => 200 * 1024 * 1024,
         };
         Self { max_bytes, remaining: max_bytes, files: 0 }
     }
@@ -311,7 +311,6 @@ pub trait Recorder {
     fn elapsed_ms(&self) -> u64;
     fn paused(&self) -> bool;
     fn pause(&self);
-    /// Resume the current recording.
     fn resume(&self);
     /// Preview the current recording before sending. Call while paused.
     fn preview(&self) -> LocalFuture<Result<Recording, Failure>>;

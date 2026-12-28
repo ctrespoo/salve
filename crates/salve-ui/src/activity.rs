@@ -190,26 +190,8 @@ impl Salve {
                     .children(matching.map(|item| self.activity_entry(item))),
             );
         }
-        if pages.index() > 0 || pages.next.is_some() {
-            view = view.child(
-                row()
-                    .flex_wrap()
-                    .gap_2()
-                    .justify_between()
-                    .when(pages.index() > 0, |d| {
-                        d.child(
-                            self.btn("arrow-left", t.activity_newer, |s, _, _| {
-                                s.load_activity(Step::Previous)
-                            }),
-                        )
-                    })
-                    .when(pages.next.is_some(), |d| {
-                        d.child(
-                            self.btn("arrow-right", t.activity_older, |s, _, _| s.load_activity(Step::Next)),
-                        )
-                    }),
-            );
-        }
-        view
+        let labels = [t.activity_newer, t.activity_older];
+        let pager = self.pager(pages, labels, |s, step, _| s.load_activity(step));
+        view.children(pager.map(|d| d.gap_2()))
     }
 }

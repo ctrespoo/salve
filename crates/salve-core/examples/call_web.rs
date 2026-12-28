@@ -25,7 +25,7 @@ mod web {
             let page: url::Url = origin.parse().map_err(|error| format!("{error}"))?;
             let (engine, events) = salve_calls::Engine::new();
             let connected = salve_core::start(Config {
-                app_name: "Salve (teste)".into(),
+                app_name: "Salve (test)".into(),
                 client_uri: page.clone(),
                 device_name: "Salve test".into(),
                 data_dir: "salve-rtc-test".into(),
@@ -47,15 +47,10 @@ mod web {
             self.client.poll().iter().map(|event| format!("{event}\n")).collect()
         }
 
-        /// Position a video track. `covers` is a series of rectangles in `[x, y, width, height, ...]`
-        /// format.
-        pub fn place(&self, track: &str, slot: u32, covers: &[f32]) {
-            let area = Rect { x: 10.0 + 330.0 * slot as f32, y: 40.0, width: 320.0, height: 180.0 };
-            let covers: Vec<Rect> = covers
-                .chunks_exact(4)
-                .map(|cover| Rect { x: cover[0], y: cover[1], width: cover[2], height: cover[3] })
-                .collect();
-            self.video.place(&TrackId::new(track), Some(area), area, 8.0, &covers);
+        /// Position a video track.
+        pub fn place(&self, track: &str) {
+            let area = Rect { x: 10.0, y: 40.0, width: 320.0, height: 180.0 };
+            self.video.place(&TrackId::new(track), Some(area), area, 8.0, &[]);
         }
     }
 }

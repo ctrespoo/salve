@@ -66,6 +66,7 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         | AcceptVerification(_)
         | CancelVerification(_)
         | EnableRecovery
+        | Recover { .. }
         | SignOut
         | SignOutDevice { .. }
         | StartShare { .. }
@@ -80,7 +81,6 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         | SignInWithBrowser { .. }
         | Register { .. }
         | CancelSignIn
-        | Recover { .. }
         | DiscoverProvider { .. }
         | WatchMembers(_)
         | UnwatchMembers(_)
@@ -145,7 +145,6 @@ impl Salve {
             Command::OpenTimeline(_)
                 | Command::LoadMedia(_)
                 | Command::SearchMessages { .. }
-                | Command::ListThreads { .. }
                 | Command::LoadPinned(_)
                 | Command::LoadBookmarks { .. }
                 | Command::BrowseShared { .. }
@@ -174,6 +173,7 @@ impl Salve {
                     Command::SignOutDevice { device, .. } => {
                         Command::SignOutDevice { device: device.clone(), password: None }
                     }
+                    Command::Recover { .. } => Command::Recover { key: Secret::new("") },
                     _ => cmd.clone(),
                 },
                 since: self.platform.now_ms(),
@@ -210,6 +210,7 @@ impl Salve {
             Some(
                 Dialog::Group
                     | Dialog::Availability
+                    | Dialog::Recover
                     | Dialog::NewPoll(_)
                     | Dialog::Location(_)
                     | Dialog::Community

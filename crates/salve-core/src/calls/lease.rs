@@ -133,7 +133,7 @@ mod tests {
     fn a_stalled_provider_stops_being_trusted() {
         // Requests stop arriving after 30 seconds.
         let (fired, doubted) = simulate(120_000, |n| if n < 8 { (100, 100) } else { (600_000, 0) });
-        let (fired, doubted) = (fired.expect("dispara"), doubted.expect("desconfia"));
+        let (fired, doubted) = (fired.expect("fired"), doubted.expect("doubted"));
         // Report uncertainty before the server removes the membership.
         assert!(doubted <= fired, "{doubted} {fired}");
     }

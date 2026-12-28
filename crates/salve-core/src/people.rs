@@ -57,7 +57,7 @@ pub(crate) async fn load_profile(session: &Session, user: &UserId) -> Result<Out
         style,
         presence,
         status,
-        ignored: session.client.is_user_ignored(&user).await,
+        ignored: session.is_ignored(&user),
         verified: identity.ok().flatten().is_some_and(|identity| identity.is_verified()),
         shared_rooms: shared.into(),
     }))
@@ -70,7 +70,7 @@ pub(crate) async fn set_ignored(session: &Rc<Session>, user: &UserId, ignored: b
     }
     // The SDK's `ignore_user` reads a stored list that changes only after sync. Consecutive requests could
     // lose the first change.
-    let order = session.ignoring.lock().await;
+    let _order = session.ignoring.lock().await;
     let mut list = session.ignored.borrow().clone();
     if ignored {
         list.insert(user);
@@ -81,7 +81,6 @@ pub(crate) async fn set_ignored(session: &Rc<Session>, user: &UserId, ignored: b
     let content = IgnoredUserListEventContent::new(users);
     session.client.account().set_account_data(content).await.map_err(error::sdk)?;
     apply_ignored(session, list).await;
-    drop(order);
     Ok(Outcome::Done)
 }
 
@@ -99,11 +98,10 @@ async fn publish_ignored(session: &Session) {
     let users = session.ignored.borrow().clone();
     let mut people = Vec::with_capacity(users.len());
     for user in users {
-        let person = profile_of(session, &user).await.map(|(p, _)| p).unwrap_or_else(|_| Person {
-            id: UserId::new(user.as_str()),
-            name: user.localpart().into(),
-            avatar: None,
-        });
+        let person = profile_of(session, &user)
+            .await
+            .map(|(person, _)| person)
+            .unwrap_or_else(|_| rooms::person_from_member(session, &user, None));
         people.push(person);
     }
     session.emit(Event::Ignored(people.into()));
@@ -150,11 +148,12 @@ pub(crate) async fn find(session: &Session, query: &str) -> Result<Outcome> {
 }
 
 /// Shared settings for direct and group chats. Enable encryption and allow anyone in the room to call.
-fn private_room(invite: Vec<OwnedUserId>) -> Result<create_room::v3::Request> {
+async fn private_room(session: &Session, invite: Vec<OwnedUserId>) -> Result<create_room::v3::Request> {
     let mut request = create_room::v3::Request::new();
     request.invite = invite;
     request.initial_state = vec![manage::state(RoomEncryptionEventContent::with_recommended_defaults())];
-    request.power_level_content_override = Some(manage::power_levels(&[], false)?);
+    let privileged_creator = session.pin_room_version(&mut request).await?;
+    request.power_level_content_override = Some(manage::power_levels(&[], false, privileged_creator)?);
     Ok(request)
 }
 
@@ -167,7 +166,7 @@ pub(crate) async fn start_direct(session: &Session, user: &UserId) -> Result<Out
     if let Some(room) = existing_direct(session, &user, created.get(&user)).await? {
         return Ok(Outcome::Room(RoomId::new(room.as_str())));
     }
-    let mut request = private_room(vec![user.clone()])?;
+    let mut request = private_room(session, vec![user.clone()]).await?;
     request.is_direct = true;
     // Give both participants equal power levels.
     request.preset = Some(RoomPreset::TrustedPrivateChat);
@@ -230,7 +229,7 @@ pub(crate) async fn create_group(
     invite: &[UserId],
 ) -> Result<Outcome> {
     let invite = invite.iter().map(parse_user).collect::<Result<Vec<_>>>()?;
-    let mut request = private_room(invite)?;
+    let mut request = private_room(session, invite).await?;
     request.name = Some(name.to_owned());
     request.preset = Some(RoomPreset::PrivateChat);
     if let Some(avatar) = avatar {

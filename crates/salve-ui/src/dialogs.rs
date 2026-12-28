@@ -6,12 +6,6 @@ impl Salve {
         {
             return;
         }
-        if matches!(self.dialog, Some(Dialog::Finder)) {
-            self.end_finder(w, cx);
-        }
-        if matches!(self.dialog, Some(Dialog::ChooseContact(_))) {
-            self.set(Field::Query, "", w, cx);
-        }
         self.release_talk(None);
         self.desk.tip = None;
         self.desk.text_menu = None;
@@ -27,22 +21,13 @@ impl Salve {
             self.toggle_pane(Pane::Search, w, cx);
             return;
         }
-        if matches!(self.dialog, Some(Dialog::Location(_))) {
-            self.clear_location(w, cx);
-        }
-        if let Some(image) = self.form.preview.take() {
-            image.remove_asset(cx);
-        }
+        self.leave_dialog(w, cx);
         if self.dialog.is_none() {
             self.previous = w.focused(cx)
         }
-        if matches!(self.dialog, Some(Dialog::Recover)) {
-            self.set(Field::Key, "", w, cx);
-        }
-        if matches!(self.dialog, Some(Dialog::Revoke(..))) || matches!(dialog, Dialog::Revoke(..)) {
+        if matches!(dialog, Dialog::Revoke(..)) {
             self.set(Field::DevicePassword, "", w, cx);
         }
-        self.requests.clear_dialog();
         self.layer.focus(w, cx);
         self.error = None;
         self.form = Form { defaults: true, ..Default::default() };
@@ -135,7 +120,6 @@ impl Salve {
                 self.desk.tone_open = false;
                 self.desk.emoji_hover = None;
                 self.set(Field::PaletteQuery, "", w, cx);
-                self.fields[&Field::PaletteQuery].update(cx, |i, cx| i.set_placeholder(self.t.search, w, cx))
             }
             Dialog::Picker => {
                 self.picker = SharePicker::Loading;
@@ -194,34 +178,35 @@ impl Salve {
             self.focus_field(field, w, cx)
         }
     }
-    pub(super) fn close(&mut self, w: &mut Window, cx: &mut Cx) {
-        if matches!(self.dialog, Some(Dialog::ChooseContact(_))) {
-            self.set(Field::Query, "", w, cx);
+    /// Release what the current dialog holds, before it is replaced or closed.
+    fn leave_dialog(&mut self, w: &mut Window, cx: &mut Cx) {
+        match self.dialog {
+            Some(Dialog::Finder) => self.end_finder(w, cx),
+            Some(Dialog::ChooseContact(_)) => self.set(Field::Query, "", w, cx),
+            Some(Dialog::Recover) => self.set(Field::Key, "", w, cx),
+            Some(Dialog::Revoke(..)) => self.set(Field::DevicePassword, "", w, cx),
+            Some(Dialog::Location(_)) => self.clear_location(w, cx),
+            _ => {}
         }
+        self.requests.clear_dialog();
+        self.drop_preview(cx);
+    }
+    pub(super) fn drop_preview(&mut self, cx: &mut App) {
+        if let Some(image) = self.form.preview.take() {
+            image.remove_asset(cx);
+        }
+    }
+    pub(super) fn close(&mut self, w: &mut Window, cx: &mut Cx) {
         if matches!(self.dialog, Some(Dialog::Keywords)) {
             self.set(Field::Keyword, "", w, cx);
-        }
-        if matches!(self.dialog, Some(Dialog::Finder)) {
-            self.end_finder(w, cx);
-        }
-        self.error = None;
-        if matches!(self.dialog, Some(Dialog::Recover)) {
-            self.set(Field::Key, "", w, cx)
-        }
-        if matches!(self.dialog, Some(Dialog::Revoke(..))) {
-            self.set(Field::DevicePassword, "", w, cx);
         }
         if matches!(self.dialog, Some(Dialog::Register)) {
             self.set(Field::Password, "", w, cx);
             self.set(Field::Token, "", w, cx)
         }
-        self.requests.clear_dialog();
-        if let Some(image) = self.form.preview.take() {
-            image.remove_asset(cx);
-        }
-        if matches!(self.dialog, Some(Dialog::Location(_))) {
-            self.clear_location(w, cx);
-        }
+        self.leave_dialog(w, cx);
+        self.error = None;
+        self.desk.tip = None;
         let was_key = matches!(self.dialog.take(), Some(Dialog::Key(_)));
         self.form = Form::default();
         if was_key && self.account().is_some() {
@@ -319,7 +304,7 @@ impl Salve {
             Dialog::Forward(id) => (t.forward, self.switcher(Some(id), cx)),
             Dialog::Jump => (t.switcher, self.switcher(None, cx)),
             Dialog::Report(id, event) => (t.report, self.report_form(id, event)),
-            Dialog::Devices(camera) => (t.devices, self.device_menu(*camera)),
+            Dialog::Devices(camera) => (t.devices, self.device_choices(Some(*camera))),
             Dialog::CategoryMenu(id, cat, title) => (title.as_str(), self.category_menu(id, cat, title)),
             Dialog::Protection(id) => (self.name(id), self.protection(id)),
             Dialog::PasswordHelp => (
@@ -500,7 +485,6 @@ impl Salve {
                                 s.form.link_share = links::ShareSheet::Idle;
                                 s.form.use_web_invite = !s.form.use_web_invite;
                                 s.form.preview = qr::image(if s.form.use_web_invite { web } else { matrix });
-                                cx.notify();
                             }))
                         })
                         .when_some(self.form.preview.as_ref(), |d, image| {
@@ -540,8 +524,9 @@ impl Salve {
                         t.verify,
                         submit(Command::StartVerification { with: VerificationTarget::OwnDevices }),
                     ))
-                    .child(self.footer(t.restore, |s, _, cx| {
-                        s.send(Command::Recover { key: Secret::new(s.value(Field::Key, cx).as_str()) })
+                    .child(self.footer(t.restore, |s, w, cx| {
+                        let key = Secret::new(s.value(Field::Key, cx).as_str());
+                        s.submit_form(Command::Recover { key }, w, cx)
                     })),
             ),
             Dialog::Key(secret) => {
@@ -601,18 +586,15 @@ impl Salve {
                         s.page(Page::Settings(Tab::Appearance), w, cx)
                     }))
                     .child(self.rule())
-                    .child(
-                        self.menu(
-                            "log-out",
-                            t.logout,
-                            show(Dialog::Confirm {
-                                title: t.logout.into(),
-                                detail: self.account().map(|a| a.user_id.to_string()).unwrap_or_default(),
-                                action: Command::SignOut,
-                            }),
-                        )
-                        .text_color(rgb(self.p.bad)),
-                    ),
+                    .child(self.menu(
+                        "log-out",
+                        t.logout,
+                        show(Dialog::Confirm {
+                            title: t.logout.into(),
+                            detail: self.account().map(|a| a.user_id.to_string()).unwrap_or_default(),
+                            action: Command::SignOut,
+                        }),
+                    )),
             ),
         };
         self.sheet(name.to_owned(), body, 526.)
@@ -907,7 +889,7 @@ impl Salve {
             })
             .when(!self.has_form_footer(), |d| d.when_some(self.error, |d, e| d.child(self.error_bar(e))));
         center()
-            .on_children_prepainted(self.video.cover())
+            .on_children_prepainted(self.video.rounded_cover(0))
             .absolute()
             .inset_0()
             .size_full()

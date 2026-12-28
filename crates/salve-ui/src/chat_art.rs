@@ -85,11 +85,10 @@ impl Salve {
             row().gap_2().children(group.iter().copied().map(|art| {
                 let name = art.label(self.t);
                 let active = art == self.art;
-                self.hit(format!("chat-art-{}", art.key()), name, move |s, _, cx| {
+                self.hit(format!("chat-art-{}", art.key()), name, move |s, _, _| {
                     s.art = art;
                     s.p.mine = art.bubble(Palette::new(s.light()));
                     s.save_preference("chat_art", art.key());
-                    cx.notify();
                 })
                 .flex_col()
                 .items_stretch()

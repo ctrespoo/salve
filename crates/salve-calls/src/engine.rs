@@ -26,6 +26,7 @@ pub struct Connect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Deserialize), serde(rename_all = "camelCase"))]
 pub enum TrackSource {
     Microphone,
     Camera,

@@ -26,13 +26,7 @@ impl Salve {
         let p = self.p;
         let address = room.alias.as_deref().unwrap_or_else(|| room.id.as_str());
         let title = if room.name.is_empty() { address } else { &room.name };
-        let action = if self.room(&room.id).is_some_and(|r| r.membership == Membership::Joined)
-            || self.space(&room.id).is_some_and(|c| c.membership == Membership::Joined)
-        {
-            DirectoryAction::Open
-        } else {
-            room.action
-        };
+        let action = if self.destination_ready(&room.id, None) { DirectoryAction::Open } else { room.action };
         let card = col()
             .gap_2()
             .rounded(px(16.))
@@ -109,11 +103,10 @@ impl Salve {
             return form.child(content.child(self.hint(t.searching_now)));
         }
         let Some(items) = state.items.as_deref() else {
-            return form.child(content.child(if self.error.is_some() {
-                self.btn("refresh-cw", t.retry, |s, _, cx| s.browse_directory(Step::First, cx))
-            } else {
-                self.btn("search", t.search, |s, _, cx| s.browse_directory(Step::First, cx))
-            }));
+            let (ic, name) =
+                if self.error.is_some() { ("refresh-cw", t.retry) } else { ("search", t.search) };
+            let button = self.btn(ic, name, |s, _, cx| s.browse_directory(Step::First, cx));
+            return form.child(content.child(button));
         };
         if items.is_empty() {
             content = content.child(self.hint(t.directory_empty));
@@ -127,24 +120,8 @@ impl Salve {
                     .children(items.iter().map(|room| self.directory_entry(room).flex_none())),
             );
         }
-        if state.index() > 0 || state.next.is_some() {
-            content = content.child(
-                row()
-                    .justify_between()
-                    .gap_2()
-                    .flex_wrap()
-                    .when(state.index() > 0, |d| {
-                        d.child(self.btn("arrow-left", t.directory_prev, |s, _, cx| {
-                            s.browse_directory(Step::Previous, cx)
-                        }))
-                    })
-                    .when(state.next.is_some(), |d| {
-                        d.child(self.btn("arrow-right", t.directory_next, |s, _, cx| {
-                            s.browse_directory(Step::Next, cx)
-                        }))
-                    }),
-            );
-        }
-        form.child(content)
+        let labels = [t.directory_prev, t.directory_next];
+        let pager = self.pager(state, labels, |s, step, cx| s.browse_directory(step, cx));
+        form.child(content.children(pager.map(|d| d.gap_2())))
     }
 }

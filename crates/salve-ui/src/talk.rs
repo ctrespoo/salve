@@ -2,7 +2,7 @@
 //! microphone button and F8 require a fresh press in a connected call.
 
 use super::*;
-use gpui_kit::{MouseButton, TouchDragEvent, TouchPhase};
+use gpui_kit::{MouseButton, MouseUpEvent, TouchDragEvent, TouchPhase};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Input {
@@ -112,16 +112,19 @@ impl Salve {
                     }
                 });
             })
-            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                let _ = release.update(cx, |s, cx| {
-                    s.release_talk(Some(Input::Mouse));
-                    cx.notify();
-                });
-            })
             .child(
                 canvas(
                     |bounds, w, _| w.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal),
                     move |_, hitbox, w, _| {
+                        // Capture: the button's own click stops the bubble before the root sees it.
+                        w.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase.capture() && event.button == MouseButton::Left {
+                                let _ = release.update(cx, |s, cx| {
+                                    s.release_talk(Some(Input::Mouse));
+                                    cx.notify();
+                                });
+                            }
+                        });
                         w.on_mouse_event(move |event: &TouchDragEvent, phase, w, cx| {
                             if !phase.bubble() {
                                 return;

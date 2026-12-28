@@ -4,6 +4,7 @@ import {
   BaseKeyProvider,
   ConnectionErrorReason,
   ConnectionQuality,
+  ConnectionState,
   DisconnectReason,
   Room,
   RoomEvent,
@@ -58,7 +59,6 @@ export class Bridge {
     this.meters = new VoiceMeters();
     this.processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
     this.selected = { audioinput: null, audiooutput: null, videoinput: null };
-    this.senderIndex = 0;
     this.#reset();
   }
 
@@ -87,18 +87,10 @@ export class Bridge {
     return [...this.links.values()].find((link) => link.publish && link.connected);
   }
 
-  // Connections
-
   connect(id, url, token, publish, encrypted) {
     this.#drop(id, null);
     this.#audioContext();
-    const options = {
-      adaptiveStream: false,
-      dynacast: false,
-      webAudioMix: { audioContext: this.audio },
-      publishDefaults: { stopMicTrackOnMute: true },
-      stopLocalTrackOnUnpublish: true,
-    };
+    const options = { webAudioMix: { audioContext: this.audio } };
     const link = { id, publish, encrypted, worker: null, connected: false, meters: new Map() };
     try {
       if (encrypted) {
@@ -235,7 +227,7 @@ export class Bridge {
       }
     });
     on(RoomEvent.LocalTrackPublished, (publication) => this.#localPublished(publication));
-    on(RoomEvent.LocalTrackUnpublished, (publication) => this.#localUnpublished(publication));
+    on(RoomEvent.LocalTrackUnpublished, (publication) => this.#removeVideo(publication.trackSid));
     on(RoomEvent.MediaDevicesChanged, () => this.refreshDevices());
     // Signaling loss counts as an interruption even while media continues. New state cannot arrive yet.
     const reconnecting = () => this.emit({ type: 'reconnecting', connection: link.id });
@@ -300,7 +292,6 @@ export class Bridge {
     if (!link) return;
     this.links.delete(id);
     for (const stop of link.meters.values()) stop();
-    link.meters.clear();
     for (const participant of link.room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) {
         for (const element of publication.track?.detach() ?? []) element.remove();
@@ -334,7 +325,8 @@ export class Bridge {
   #interruptShare() {
     const share = this.share;
     if (!share) return;
-    share.interrupted = true;
+    // A copy still being published has no publication yet, so nothing else would stop it.
+    for (const track of share.published) track.stop();
     share.published = [];
     if (share.track) this.#removeVideo(share.track);
     share.track = null;
@@ -354,8 +346,6 @@ export class Bridge {
     this.onEvent = () => {};
     this.audio?.close().catch(() => {});
   }
-
-  // Media keys
 
   setKey(identity, index, bytes) {
     // Copy the wasm-bindgen memory view before the first await.
@@ -389,8 +379,6 @@ export class Bridge {
     return key ? this.#importKey(own, this.senderIndex, key) : this.keyQueue;
   }
 
-  // Local media
-
   #audioContext() {
     this.audio ??= new AudioContext();
     // Browsers may silently ignore this operation outside a user gesture.
@@ -408,8 +396,7 @@ export class Bridge {
 
   setMicrophoneProcessing(echoCancellation, noiseSuppression) {
     this.processing = { echoCancellation, noiseSuppression, autoGainControl: true };
-    const link = this.publishing;
-    link?.microphone?.configure(this.#microphoneConstraints());
+    this.publishing?.microphone?.configure(this.#microphoneConstraints());
   }
 
   setMicrophone(on) {
@@ -503,7 +490,7 @@ export class Bridge {
       suppressLocalAudioPlayback: false,
     });
     // Keep `media` as the capture source. Publish clones because a disconnect ends published tracks.
-    const share = { audio: 'none', media: [], published: [], track: null, interrupted: false };
+    const share = { audio: 'none', media: [], published: [], track: null };
     this.share = share;
     this.emit({ type: 'shareStarting' });
     this.#captured(share, capture, audio).catch((error) => {
@@ -532,7 +519,22 @@ export class Bridge {
       if (this.share === share) this.stopShare();
     });
     const link = this.publishing;
-    if (link) await this.#publishShare(link, share);
+    if (link) await this.#publishOrHold(link, share);
+  }
+
+  // A dropped or reconnecting link rejects the publication. Keep capturing and republish after recovery.
+  async #publishOrHold(link, share) {
+    try {
+      await this.#publishShare(link, share);
+    } catch (error) {
+      if (this.share !== share) throw error;
+      // The drop already interrupted the share.
+      if (this.links.get(link.id) !== link) return;
+      if (link.room.state === ConnectionState.Connected) throw error;
+      // Remove whatever did get published, so recovery republishes video and audio together.
+      this.#unpublishShare(link, share);
+      this.#interruptShare();
+    }
   }
 
   async #publishShare(link, share) {
@@ -556,11 +558,10 @@ export class Bridge {
 
   #resumeShare(link) {
     const share = this.share;
-    if (!share?.media.length || share.published.length) return;
-    this.#publishShare(link, share).catch((error) => {
+    // `#join` can get here after its link has already dropped.
+    if (this.links.get(link.id) !== link || !share?.media.length || share.published.length) return;
+    this.#publishOrHold(link, share).catch((error) => {
       if (this.share !== share) return;
-      // A second disconnection interrupted publication. Retry after recovery.
-      if (this.links.get(link.id) !== link) return;
       this.stopShare();
       this.problem('shareLost', error);
     });
@@ -571,14 +572,19 @@ export class Bridge {
     if (!share) return;
     this.share = null;
     if (share.track) this.#removeVideo(share.track);
-    const local = this.publishing?.room.localParticipant;
-    for (const publication of local?.trackPublications.values() ?? []) {
+    const link = this.publishing;
+    if (link) this.#unpublishShare(link, share);
+    for (const track of [...share.media, ...share.published]) track.stop();
+    this.emit({ type: 'shareOff' });
+  }
+
+  #unpublishShare(link, share) {
+    const local = link.room.localParticipant;
+    for (const publication of local.trackPublications.values()) {
       if (share.published.includes(publication.track?.mediaStreamTrack)) {
         local.unpublishTrack(publication.track, true).catch((error) => this.problem('unexpected', error));
       }
     }
-    for (const track of [...share.media, ...share.published]) track.stop();
-    this.emit({ type: 'shareOff' });
   }
 
   #localPublished(publication) {
@@ -595,12 +601,6 @@ export class Bridge {
     }
     this.#applySenderKey();
   }
-
-  #localUnpublished(publication) {
-    this.#removeVideo(publication.trackSid);
-  }
-
-  // Incoming audio
 
   setWatching(track, watching) {
     for (const link of this.links.values()) {
@@ -643,8 +643,6 @@ export class Bridge {
     }
   }
 
-  // Device selection
-
   refreshDevices() {
     this.#devices().catch((error) => this.problem('unexpected', error));
   }
@@ -686,8 +684,6 @@ export class Bridge {
     await link.room.switchActiveDevice(kind, id ?? 'default', id !== null);
   }
 
-  // Video overlays
-
   #addVideo(id, track) {
     this.#removeVideo(id);
     const element = document.createElement('video');
@@ -702,36 +698,37 @@ export class Bridge {
       pointerEvents: 'none',
       zIndex: '10',
     });
-    element.srcObject = new MediaStream([track.mediaStreamTrack]);
+    // Attaching through the SDK moves the element to the new capture when a device switch restarts the track.
+    track.attach(element);
     document.body.appendChild(element);
     element.play().catch(() => {});
-    this.videos.set(id, element);
+    this.videos.set(id, { element, track });
   }
 
   #removeVideo(id) {
-    const element = this.videos.get(id);
-    if (!element) return;
-    element.srcObject = null;
-    element.remove();
+    const video = this.videos.get(id);
+    if (!video) return;
+    video.track.detach(video.element);
+    video.element.remove();
     this.videos.delete(id);
   }
 
   videoWidth(track) {
-    return this.videos.get(track)?.videoWidth ?? 0;
+    return this.videos.get(track)?.element.videoWidth ?? 0;
   }
 
   videoHeight(track) {
-    return this.videos.get(track)?.videoHeight ?? 0;
+    return this.videos.get(track)?.element.videoHeight ?? 0;
   }
 
   hideVideo(track) {
-    const element = this.videos.get(track);
+    const element = this.videos.get(track)?.element;
     if (element) element.style.display = 'none';
   }
 
   // `covers` holds [x, y, width, height, ...] rectangles where the video must be hidden.
   placeVideo(track, x, y, width, height, clipX, clipY, clipWidth, clipHeight, radius, covers) {
-    const element = this.videos.get(track);
+    const element = this.videos.get(track)?.element;
     if (!element) return;
     // The remaining area is a union of disjoint rectangles relative to the video element.
     let visible = [[

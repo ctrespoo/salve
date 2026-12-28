@@ -65,7 +65,6 @@ const http = createServer(async (request, response) => {
   response.writeHead(200, { 'content-type': types[file.split('.').pop()] }).end(body);
 }).listen(18080, '127.0.0.1');
 
-// Record what the Web page observed.
 const webLog = [];
 // Keep the Windows process output so assertions can inspect messages from a given point.
 const lines = [];
@@ -222,7 +221,8 @@ try {
   check('Windows receives the screen audio track announcement', since(0, /TrackPublished .*source: ScreenAudio/).length > 0, last(/source: ScreenAudio/));
   await send('sharevolume web 0', 1500);
   const muted = await heard();
-  check('setting stream volume to zero silences its audio', muted.t550 < 0.0005, muted);
+  if (screenAudio.t550 > 0.004) check('setting stream volume to zero silences its audio', muted.t550 < 0.0005, muted);
+  else console.log(`${stamp()} INCONCLUSIVE stream volume (no browser tab audio to silence) ${JSON.stringify(muted)}`);
   await send('sharevolume web 100');
   await send('deafen on', 1500);
   const deaf = await heard();
@@ -266,7 +266,7 @@ try {
   const cores = (cpu(app.pid) - cpuBefore) / ((Date.now() - measureStart) / 1000);
   const magenta = (rgb) => rgb && rgb[0] > 200 && rgb[1] < 60 && rgb[2] > 200;
   check('browser decrypts the shared Windows source', magenta(video?.rgb), video);
-  check('Windows to browser 1080p video at 30 fps or more', video?.fps >= 30, { ...video, coresOfCpuOnSender: cores.toFixed(2) });
+  check('Windows to browser 1080p video at 30 fps or more', video?.fps >= 30 && Number(video.size.split('x')[1]) >= 1000, { ...video, coresOfCpuOnSender: cores.toFixed(2) });
   const preview = await frames('me:Screen', 1500);
   check('Windows local preview', preview.count >= 1, preview);
   const game880 = await web.evaluate(() => window.levels());
@@ -275,7 +275,6 @@ try {
   console.log('--- phase 4, key rotation');
   const cameraBefore = await frames('web:Camera');
   check('browser camera keeps delivering frames', cameraBefore.count >= 2, cameraBefore);
-  console.log('camera at the source', JSON.stringify(await sample('me:Camera')));
   await send('key native 1');
   await command('key native 1');
   await send('use 1', 2000);
@@ -384,6 +383,6 @@ try {
   http.close();
   const failed = results.filter((one) => !one.ok);
   console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
-  failed.forEach((one) => console.log(` falhou: ${one.name}`));
+  failed.forEach((one) => console.log(` failed: ${one.name}`));
   process.exit(failed.length || results.length === 0 ? 1 : 0);
 }

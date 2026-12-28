@@ -39,11 +39,17 @@ pub(crate) fn pack(mut args: Args) -> Result<()> {
         version: check(&args.required("version")?, None)?,
         exe: args.required("exe")?,
     };
+    let notes = args.optional("notes");
     args.finish()?;
-    create(&directory, &setup, &info, &out)
+    let notes = match notes {
+        Some(path) => fs::read_to_string(&path).with_context(|| format!("read {path}"))?,
+        None => String::new(),
+    };
+    // Windows editors may start a UTF-8 file with a byte order mark.
+    create(&directory, &setup, &info, notes.trim_start_matches('\u{feff}'), &out)
 }
 
-fn create(directory: &Path, setup: &Path, info: &PackageInfo, out: &Path) -> Result<()> {
+fn create(directory: &Path, setup: &Path, info: &PackageInfo, notes: &str, out: &Path) -> Result<()> {
     fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     let setup = fs::read(setup).with_context(|| format!("read {}", setup.display()))?;
 
@@ -64,7 +70,7 @@ fn create(directory: &Path, setup: &Path, info: &PackageInfo, out: &Path) -> Res
         file,
         size: package.len() as u64,
         sha256: sha256(package.as_slice())?,
-        notes: String::new(),
+        notes: notes.to_owned(),
     };
     fs::write(out.join(FEED_NAME), serde_json::to_vec_pretty(&release)?)?;
     let installer = out.join(format!("{}-win-Setup.exe", info.id));

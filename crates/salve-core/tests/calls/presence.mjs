@@ -2,14 +2,14 @@
 // Windows clients and muted headless Edge. See infra/dev/README.md for setup.
 //
 // Run the second-session case last because it copies the test device used by other cases.
-// SALVE_DELAY_PROFILES limits delay profiles. Other settings match run.mjs.
+// SALVE_DELAY_PROFILES limits delay profiles. CARGO_TARGET_DIR, SALVE_PLAYWRIGHT and VERBOSE work as in
+// run.mjs.
 import { spawn } from 'node:child_process';
-import { cp, readFile } from 'node:fs/promises';
+import { cp } from 'node:fs/promises';
 import { createServer, request as forward } from 'node:http';
-import { createFixture } from './fixture.mjs';
+import { Client as BaseClient, check, children, createFixture, fail, failures, here, readLines, serve, sleep, stamp, started, target } from './fixture.mjs';
 import { join } from 'node:path';
 import { connect, createServer as createTcpServer } from 'node:net';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const names = ['latency', 'immediate', 'crash', 'outage', 'errors', 'sfu', 'rejoin',
   'join', 'media', 'ring', 'screen', 'sharing', 'handoff'];
@@ -24,23 +24,9 @@ if (!Number.isInteger(delayProfiles) || delayProfiles < 1 || delayProfiles > 5) 
 }
 if (requested.slice(0, -1).includes('handoff')) throw new Error('Run handoff last');
 
-const here = (path) => fileURLToPath(new URL(path, import.meta.url));
-const root = here('../../../../');
-const target = process.env.CARGO_TARGET_DIR ?? join(root, 'target');
 const HS = 18761, JWT = 18762, WEB = 18765;
 const server = 'localhost:' + HS;
-const playwright = process.env.SALVE_PLAYWRIGHT ?? join(root, 'crates/salve-calls/tests/interop/node_modules/playwright-core');
-const { chromium } = (await import(pathToFileURL(join(playwright, 'index.js')))).default;
-const { work, dispose } = await createFixture(root, target);
-const started = Date.now();
-const stamp = () => ((Date.now() - started) / 1000).toFixed(1);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const children = [];
-let failures = 0;
-const check = (name, ok, evidence) => {
-  if (!ok) failures += 1;
-  console.log(`${stamp()} ${ok ? 'PASS' : 'FAIL'} ${name}: ${JSON.stringify(evidence)?.slice(0, 600)}`);
-};
+const { work, dispose, chromium } = await createFixture();
 
 // Local proxy for delay, failures and rejection of delayed events.
 const CALL = /openid|call\.member|msc4140|delayed_events|sfu\/get|rtc\/transports/;
@@ -94,14 +80,7 @@ const fixed = (ms) => () => ms;
 const noise = (max) => () => Math.random() * max;
 const clear = () => Object.assign(rules, { up: () => 0, down: () => 0, refuseDelayed: false, fail: null, sfu: null });
 
-// Test clients.
-class Client {
-  events = [];
-  sent = 0;
-  constructor(name) {
-    this.name = name;
-    this.user = `${name}${Date.now() % 1000000}`;
-  }
+class Client extends BaseClient {
   receive(line) {
     let event;
     try {
@@ -113,27 +92,7 @@ class Client {
     event.t = Date.now();
     this.events.push(event);
   }
-  mark() { return this.events.length; }
-  last(kind) { return this.events.findLast((e) => e.e === kind); }
-  get call() { return this.last('call'); }
-  async wait(predicate, ms = 30000, from = 0) {
-    for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) {
-      const found = this.events.slice(from).find(predicate);
-      if (found) return found;
-    }
-    return null;
-  }
-  async until(state, ms = 30000) {
-    for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (state()) return true;
-    return false;
-  }
-  async run(line, ms = 90000) {
-    const id = ++this.sent;
-    await this.send(line);
-    const done = await this.wait((e) => e.e === 'done' && e.id === id, ms);
-    if (!done || done.error) console.log(`${stamp()} [${this.name}] ${line} -> ${done?.error ?? 'no response'}`);
-    return done;
-  }
+  run(line, ms = 90000) { return super.run(line, ms); }
   // Send without waiting. The sequence number follows the client counter.
   async fire(line) { this.sent += 1; await this.send(line); }
   async online() {
@@ -149,27 +108,12 @@ class Native extends Client {
       windowsHide: true, env: { ...process.env, SALVE_TEST_CAPTURE: windowTitle },
     });
     children.push(this.process);
-    for (const stream of [this.process.stdout, this.process.stderr]) {
-      let rest = '';
-      stream.on('data', (data) => {
-        const parts = (rest + data).split(/\r?\n/);
-        rest = parts.pop();
-        for (const l of parts) this.receive(l);
-      });
-    }
+    readLines(this.process, (line) => this.receive(line));
   }
   async start() { this.spawn(); await this.run('register ' + this.user); await this.online(); return this; }
   async send(line) { this.process.stdin.write(line + '\n'); }
 }
-const files = { '/': here('index.html'), '/page.js': here('page.js'), '/salve-e2ee-worker.mjs': join(root, 'crates/salve-calls/js/dist/e2ee-worker.mjs') };
-const types = { html: 'text/html; charset=utf-8', js: 'text/javascript', mjs: 'text/javascript', wasm: 'application/wasm' };
-const http = createServer(async (request, response) => {
-  const path = new URL(request.url, 'http://x').pathname;
-  const file = files[path] ?? (path.startsWith('/pkg/') && !path.includes('..') ? join(work, path) : undefined);
-  const body = file && (await readFile(file).catch(() => null));
-  if (!body) return response.writeHead(404).end();
-  response.writeHead(200, { 'content-type': types[file.split('.').pop()] }).end(body);
-}).listen(WEB, '127.0.0.1');
+const http = serve(work, WEB);
 let browser;
 class Web extends Client {
   async start() {
@@ -195,7 +139,7 @@ async function watcher() {
     const r = await fetch('http://127.0.0.1:18008/_matrix/client/v3' + path, { method, headers: token && { authorization: 'Bearer ' + token }, body: body && JSON.stringify(body) });
     return r.json();
   };
-  const account = await api('POST', '/register', { username: 'observer' + (Date.now() % 1000000), password: 'Senha-de-teste-123', auth: { type: 'm.login.dummy' } });
+  const account = await api('POST', '/register', { username: 'observer' + (Date.now() % 1000000), password: 'Test-password-123', auth: { type: 'm.login.dummy' } });
   const token = account.access_token;
   const changes = [];
   let since;
@@ -214,7 +158,7 @@ async function watcher() {
 }
 
 async function roomWith(owner, others, eye) {
-  const { room } = await owner.run('group turma ' + [...others.map((c) => c.id), eye.id].join(' '));
+  const { room } = await owner.run('group crew ' + [...others.map((c) => c.id), eye.id].join(' '));
   await eye.join(room);
   for (const c of others) {
     await c.until(() => c.last('rooms')?.rooms.some((r) => r.id === room), 90000);
@@ -231,7 +175,7 @@ const phases = (client, from) => client.events.slice(from).filter((e) => e.e ===
 const changesOf = (eye, who, from) => eye.changes.slice(from).filter((c) => c.sender === who.id).map((c) => ({ s: ((c.t - started) / 1000).toFixed(1), on: c.on }));
 
 // Measure stability while joining, staying and leaving.
-async function stay(label, ana, bia, eye, room, ms = 60000) {
+async function stay(label, ana, bia, eye, room, ms) {
   const from = ana.mark(), seen = eye.changes.length, biaFrom = bia.mark();
   const asked = Date.now();
   await ana.fire('call ' + room + ' off off off');
@@ -291,7 +235,6 @@ const scenarios = {
     ].slice(0, delayProfiles)) {
       slow(up, down);
       await stay(label, ana, bia, eye, room, label.includes('10') ? 90000 : 45000);
-      clear();
     }
   },
   async immediate({ eye }) {
@@ -304,7 +247,6 @@ const scenarios = {
     for (const [label, up, down] of [['4 seconds without delayed events', fixed(0), fixed(4000)], ['variable delay without delayed events', noise(5000), noise(5000)]]) {
       slow(up, down);
       await stay(label, ana, bia, eye, room, 45000);
-      slow(fixed(0), fixed(0));
     }
     clear();
     await bia.run('leave');
@@ -336,7 +278,7 @@ const scenarios = {
     const lost = await ana.wait((e) => e.e === 'call' && e.phase === 'Reconnecting', 40000, from);
     const out = await ana.until(() => changesOf(eye, ana, seen).some((c) => !c.on), 30000);
     const fired = eye.changes.slice(seen).find((c) => c.sender === ana.id && !c.on);
-    check('provider outage triggers Reconnecting before the server removes membership', !!lost && out && lost.t <= fired.t + 1500, { reconectando: lost && (lost.t - at) / 1000, removido: fired && (fired.t - at) / 1000 });
+    check('provider outage triggers Reconnecting before the server removes membership', !!lost && out && lost.t <= fired.t + 1500, { reconnecting: lost && (lost.t - at) / 1000, removed: fired && (fired.t - at) / 1000 });
     check('the local user also stops appearing connected', me(ana)?.connected === false, me(ana));
     rules.fail = null;
     const back = await ana.until(() => ana.call?.phase === 'Connected', 90000);
@@ -379,7 +321,6 @@ const scenarios = {
     await ana.run('call ' + room + ' off off off');
     const failed = await ana.wait((e) => e.e === 'failed', 90000, from);
     check('SFU 500 -> ServerUnavailable', failed?.kind === 'ServerUnavailable', { kind: failed?.kind, failure: failed?.failure, seconds: (Date.now() - asked) / 1000 });
-    clear();
   },
   async handoff({ ana, bia, room }) {
     await ana.run('call ' + room + ' off off off');
@@ -403,7 +344,6 @@ const scenarios = {
   },
   async sfu({ ana, bia, eye, room }) {
     const pipe = sfuPipe();
-    rules.sfu = 'ws://localhost:18764';
     await bia.run('call ' + room + ' off off off');
     await ana.run('call ' + room + ' off off off');
     await ana.until(() => ana.call?.phase === 'Connected' && person(ana, bia)?.connected);
@@ -416,7 +356,7 @@ const scenarios = {
       pipe.restore();
       const back = await ana.until(() => ana.call?.phase === 'Connected', 90000);
       await sleep(5000);
-      check('SFU down for ' + seconds + ' s: reconecta', !!lost && back, phases(ana, from));
+      check('SFU down for ' + seconds + ' s: reconnects', !!lost && back, phases(ana, from));
       const others = ana.events.slice(from).filter((e) => e.e === 'call' && e.participants).map((e) => e.participants.find((p) => p.name === bia.user)?.connected);
       if (process.env.VERBOSE) console.log(JSON.stringify(ana.events.slice(from).filter((e) => e.e === 'call' || e.e === 'failed').map((e) => [(e.t - started) / 1000, e.phase, e.participants?.map((p) => [p.connected, p.mic]), e.problem])));
       check('the peer stays connected throughout', others.every(Boolean) && biaSeen(), others);
@@ -425,7 +365,6 @@ const scenarios = {
     await bia.run('leave');
     check('leaving after a drop removes the participant', await ana.until(() => !person(ana, bia), 20000), ana.call?.participants?.length);
     pipe.close();
-    clear();
   },
   async rejoin({ ana, bia, eye, room }) {
     await bia.run('call ' + room + ' off off off');
@@ -439,8 +378,7 @@ const scenarios = {
     check('rapid leave and rejoin connects', !!(await ana.wait((e) => e.e === 'call' && e.phase === 'Connected', 60000, from)), phases(ana, from));
     await sleep(30000);
     const state = changesOf(eye, ana, seen);
-    check('the old leave does not remove the new membership', state.map((c) => c.on).join() === 'false,true' && ana.call.phase === 'Connected' && person(bia, ana)?.connected === true, { state, fases: phases(ana, from) });
-    clear();
+    check('the old leave does not remove the new membership', state.map((c) => c.on).join() === 'false,true' && ana.call.phase === 'Connected' && person(bia, ana)?.connected === true, { state, phases: phases(ana, from) });
   },
   async join({ ana, bia, room }) {
     const web = await new Web('wendy').start();
@@ -504,7 +442,7 @@ const scenarios = {
         return !!(await to.wait((e) => e.e === 'incoming' && e.room === dm, 30000, mark));
       };
       const ended = () => from.until(() => from.call?.room === null, 45000);
-      check(label + ': toca', await ring(), {});
+      check(label + ': rings', await ring(), {});
       let mark = from.mark();
       await to.run('decline ' + dm);
       check(label + ' ends the outgoing call on decline', await ended(), from.events.slice(mark).map((e) => e.e));
@@ -512,14 +450,14 @@ const scenarios = {
         const ok = await from.until(() => from.last('outcomes')?.list.at(-1) === expected && to.last('outcomes')?.list.at(-1) === expected, 20000);
         check(label + ': ' + name + ' in both chats', ok, [from.last('outcomes')?.list, to.last('outcomes')?.list]);
       };
-      await outcome('recusada', 'Declined');
+      await outcome('declined', 'Declined');
       await sleep(3000);
       check(label + ' rings again', await ring(), {});
       mark = from.mark();
       const asked = Date.now();
       check(label + ' ends unanswered calls automatically', await ended(), { seconds: (Date.now() - asked) / 1000 });
       check(label + ' stops ringing on the other side', await to.until(() => to.last('incoming')?.room === null, 10000), to.last('incoming'));
-      await outcome('perdida', 'Missed');
+      await outcome('missed', 'Missed');
       await sleep(3000);
       check(label + ' rings once more', await ring(), {});
       await sleep(2000);
@@ -579,7 +517,7 @@ const scenarios = {
     await ana.run('share ' + source);
     await web.page.click('#go');
     await web.run('share -');
-    check('both clients are sharing', (await ana.until(() => ana.call?.share === 'on')) && (await web.until(() => web.call?.share === 'on')), { ana: ana.call?.share, web: web.call?.share, problema: [ana.call?.problem, web.call?.problem] });
+    check('both clients are sharing', (await ana.until(() => ana.call?.share === 'on')) && (await web.until(() => web.call?.share === 'on')), { ana: ana.call?.share, web: web.call?.share, problems: [ana.call?.problem, web.call?.problem] });
     const states = (client, since) => client.events.slice(since).filter((e) => e.e === 'call' && e.share).map((e) => e.share).filter((s, i, a) => s !== a[i - 1]);
     const trail = (client, since) => client.events.slice(since).filter((e) => e.e === 'call').map((e) => e.phase + '/' + e.share).filter((s, i, a) => s !== a[i - 1]);
     check('screen state is Starting before publication', [states(ana, from), states(web, webFrom)].every((s) => s.join().endsWith('starting,on')), [trail(ana, from), trail(web, webFrom)]);
@@ -600,7 +538,7 @@ const scenarios = {
       check(label + ' receives browser screen video on Windows', !!seen && !person(ana, web).undecryptable, seen);
       check(label + ' receives the Windows source in the browser', sample?.frames > 0 && sample.rgb[0] > 200 && sample.rgb[1] < 80, sample);
     };
-    await watchBoth('antes');
+    await watchBoth('before');
 
     for (const seconds of [3, 45]) {
       const label = 'SFU down for ' + seconds + ' s';
@@ -631,7 +569,6 @@ const scenarios = {
     check('source lost during interruption leads to Off with an explanation', ana.call?.share === 'off' && !!ana.call.problem, [states(ana, from), ana.call?.problem]);
     for (const c of [web, ana]) await c.run('leave');
     pipe.close();
-    clear();
     eye.close();
   },
   async screen({ ana, bia }) {
@@ -680,11 +617,11 @@ try {
   }
   eye.close();
 } catch (error) {
-  failures += 1;
+  fail();
   console.log(error);
 } finally {
-  await browser?.close().catch(error => { failures++; console.error(error.message); });
-  await dispose(children).catch(error => { failures++; console.error(error.message); });
+  await browser?.close().catch(error => { fail(); console.error(error.message); });
+  await dispose(children).catch(error => { fail(); console.error(error.message); });
   http.close();
   for (const s of servers) { s.closeAllConnections(); s.close(); }
   console.log((failures ? 'FAILED' : 'OK') + ': ' + failures + ' failure(s)');

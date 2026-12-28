@@ -102,20 +102,15 @@ pub fn open_file(path: &Path) {
     shell_open(path.as_os_str());
 }
 
-/// Keep these objects alive until the OS closes them on process exit.
-pub struct Instance {
-    _mutex: HANDLE,
-}
-
-/// Return `None` after activating an existing instance in this Windows session. Later launches send
+/// Return `false` after activating an existing instance in this Windows session. Later launches send
 /// requests through `activate`.
-pub fn single_instance(name: &str, activate: UnboundedSender<()>) -> windows::core::Result<Option<Instance>> {
+pub fn single_instance(name: &str, activate: UnboundedSender<()>) -> windows::core::Result<bool> {
     // SAFETY: Valid names. Both handles stay open until the process exits.
-    let (mutex, existed, event) = unsafe {
-        let mutex = CreateMutexW(None, false, &HSTRING::from(format!("Local\\{name}.instance")))?;
+    let (existed, event) = unsafe {
+        CreateMutexW(None, false, &HSTRING::from(format!("Local\\{name}.instance")))?;
         let existed = GetLastError() == ERROR_ALREADY_EXISTS;
         let event = CreateEventW(None, false, false, &HSTRING::from(format!("Local\\{name}.activate")))?;
-        (mutex, existed, event)
+        (existed, event)
     };
     if existed {
         // SAFETY: `event` is valid. Grant foreground permission so the other process can raise its window.
@@ -125,7 +120,7 @@ pub fn single_instance(name: &str, activate: UnboundedSender<()>) -> windows::co
             }
             SetEvent(event)?;
         }
-        return Ok(None);
+        return Ok(false);
     }
     let event = event.0 as usize;
     let spawned = thread::Builder::new().name("salve-instance".into()).spawn(move || {
@@ -140,7 +135,7 @@ pub fn single_instance(name: &str, activate: UnboundedSender<()>) -> windows::co
     if let Err(error) = spawned {
         log::warn!(error:? = error; "New launches cannot activate the existing window");
     }
-    Ok(Some(Instance { _mutex: mutex }))
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -162,9 +157,8 @@ mod tests {
     fn second_instance_is_refused_and_wakes_the_first() {
         let name = format!("Salve.test.{}", std::process::id());
         let (sender, mut receiver) = futures_channel::mpsc::unbounded();
-        let first = single_instance(&name, sender.clone()).unwrap();
-        assert!(first.is_some());
-        assert!(single_instance(&name, sender).unwrap().is_none());
+        assert!(single_instance(&name, sender.clone()).unwrap());
+        assert!(!single_instance(&name, sender).unwrap());
         let woke = (0..200).any(|_| {
             thread::sleep(std::time::Duration::from_millis(10));
             receiver.try_recv().is_ok()

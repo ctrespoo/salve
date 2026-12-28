@@ -12,7 +12,6 @@ salve-api.workspace = true
 salve-calls.workspace = true
 matrix-sdk = { workspace = true, features = ["experimental-send-custom-to-device"] }
 matrix-sdk-ui.workspace = true
-matrix-sdk-common.workspace = true
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 matrix-sdk-base.workspace = true
 futures-channel.workspace = true
@@ -48,12 +47,11 @@ getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
 uuid = { version = "1", features = ["js"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-image.workspace = true
-serde_json.workspace = true
 tempfile = "3"
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 console_error_panic_hook = "0.1"
+matrix-sdk-common.workspace = true
 
 [[example]]
 name = "web_smoke"

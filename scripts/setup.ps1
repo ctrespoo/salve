@@ -38,9 +38,6 @@ function Install-Archive([string]$Url, [string]$Sha, [string]$Name, [string]$Dir
     Invoke-Tool { & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $stage }
     Remove-Item -LiteralPath $zip
     $source = if ($Directory -eq '.') { $stage } else { Join-Path $stage $Directory }
-    if (![IO.Path]::GetFullPath($source).StartsWith("$tools\", [StringComparison]::OrdinalIgnoreCase)) {
-        throw "Unsafe staging path"
-    }
     Move-Item -LiteralPath $source -Destination $destination
     if ($Directory -ne '.') { Remove-Item -LiteralPath $stage }
     Set-Content -LiteralPath $marker -Value $Sha -Encoding ASCII

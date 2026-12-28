@@ -1,7 +1,7 @@
 //! Matrix cursors point to the next page. Keep earlier tokens locally and
 //! advance only when the server has returned a replacement page.
 
-use std::sync::Arc;
+use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) enum Step {
@@ -52,6 +52,30 @@ impl<T> Pages<T> {
         }
         self.items = Some(items);
         self.next = next.filter(|token| !token.is_empty() && !self.cursors.contains(token));
+    }
+}
+
+impl Salve {
+    /// Buttons to the previous and next pages, or nothing for a single page.
+    pub(super) fn pager<T>(
+        &self,
+        pages: &Pages<T>,
+        [previous, next]: [&'static str; 2],
+        load: impl Fn(&mut Salve, Step, &mut Cx) + Copy + 'static,
+    ) -> Option<Div> {
+        let back = pages.index() > 0;
+        let more = pages.next.is_some();
+        (back || more).then(|| {
+            row()
+                .flex_wrap()
+                .justify_between()
+                .when(back, |d| {
+                    d.child(self.btn("arrow-left", previous, move |s, _, cx| load(s, Step::Previous, cx)))
+                })
+                .when(more, |d| {
+                    d.child(self.btn("arrow-right", next, move |s, _, cx| load(s, Step::Next, cx)))
+                })
+        })
     }
 }
 

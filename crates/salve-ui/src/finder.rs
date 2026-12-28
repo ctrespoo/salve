@@ -154,13 +154,8 @@ impl Salve {
 
     fn result_card(&self, index: usize) -> Div {
         let Some(item) = self.form.finder.items.get(index) else { return div() };
-        let Some(room) = self.room(&item.room).filter(|room| self.form.finder.area.includes(room)) else {
-            return div();
-        };
+        let Some(room) = self.room(&item.room) else { return div() };
         let m = &item.message;
-        if self.desk.ignored.iter().any(|p| p.id == m.sender.id) {
-            return div();
-        }
         let event = m.event.clone();
         let title = self.destination_name(room);
         let target = room.id.clone();

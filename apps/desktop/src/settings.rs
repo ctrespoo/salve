@@ -1,31 +1,45 @@
 //! Device preferences stored in a JSON file.
 
-use std::{cell::RefCell, collections::BTreeMap, fs, io, path::PathBuf};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 pub struct Settings {
     path: PathBuf,
     values: RefCell<BTreeMap<String, String>>,
+    /// The file exists but could not be read, so saving would replace preferences nobody has seen.
+    unread: Cell<bool>,
+}
+
+/// Keep a backup of unparsable settings as `.bak` and start with new preferences.
+fn read(path: &Path) -> io::Result<BTreeMap<String, String>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(error) => return Err(error),
+    };
+    Ok(serde_json::from_slice(&bytes).unwrap_or_else(|error| {
+        log::warn!(error:? = error; "Unreadable preferences, using defaults");
+        if let Err(error) = fs::rename(path, path.with_extension("json.bak")) {
+            log::warn!(error:? = error; "Could not back up old preferences");
+        }
+        BTreeMap::new()
+    }))
 }
 
 impl Settings {
-    /// Keep a backup of unreadable settings as `.bak` and start with new preferences.
     pub fn load(path: PathBuf) -> Self {
-        let values = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|error| {
-                log::warn!(error:? = error; "Unreadable preferences, using defaults");
-                if let Err(error) = fs::rename(&path, path.with_extension("json.bak")) {
-                    log::warn!(error:? = error; "Could not back up old preferences");
-                }
-                BTreeMap::new()
-            }),
+        let (values, unread) = match read(&path) {
+            Ok(values) => (values, false),
             Err(error) => {
-                if error.kind() != io::ErrorKind::NotFound {
-                    log::warn!(error:? = error; "Could not read preferences");
-                }
-                BTreeMap::new()
+                log::warn!(error:? = error; "Could not read preferences");
+                (BTreeMap::new(), true)
             }
         };
-        Self { path, values: RefCell::new(values) }
+        Self { path, values: RefCell::new(values), unread: Cell::new(unread) }
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
@@ -34,6 +48,16 @@ impl Settings {
 
     /// Only update the on-disk snapshot in memory after a successful write.
     pub fn set(&self, key: &str, value: &str) -> bool {
+        if self.unread.get() {
+            match read(&self.path) {
+                Ok(values) => *self.values.borrow_mut() = values,
+                Err(error) => {
+                    log::warn!(error:? = error; "Could not save preferences");
+                    return false;
+                }
+            }
+            self.unread.set(false);
+        }
         let previous = {
             let mut values = self.values.borrow_mut();
             if values.get(key).is_some_and(|old| old == value) {
@@ -91,18 +115,36 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_could_not_be_read_is_not_overwritten() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let directory = std::env::temp_dir().join(format!("salve-locked-test-{}", std::process::id()));
+        let path = directory.join("settings.json");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(&path, br#"{"theme":"light"}"#).unwrap();
+        // Another process holds the file without sharing it.
+        let lock = fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        let settings = Settings::load(path.clone());
+        assert!(!settings.set("tray", "0"));
+        drop(lock);
+        assert!(settings.set("tray", "0"));
+        assert_eq!(settings.get("theme").as_deref(), Some("light"));
+        assert_eq!(Settings::load(path).get("theme").as_deref(), Some("light"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn survives_a_restart_and_a_corrupted_file() {
         let directory = std::env::temp_dir().join(format!("salve-settings-test-{}", std::process::id()));
         let path = directory.join("settings.json");
-        Settings::load(path.clone()).set("tema", "claro");
-        assert_eq!(Settings::load(path.clone()).get("tema").as_deref(), Some("claro"));
+        Settings::load(path.clone()).set("theme", "light");
+        assert_eq!(Settings::load(path.clone()).get("theme").as_deref(), Some("light"));
 
-        fs::write(&path, b"{quebrado").unwrap();
+        fs::write(&path, b"{broken").unwrap();
         let settings = Settings::load(path.clone());
-        assert_eq!(settings.get("tema"), None);
+        assert_eq!(settings.get("theme"), None);
         assert!(path.with_extension("json.bak").exists());
-        settings.set("tema", "escuro");
-        assert_eq!(Settings::load(path).get("tema").as_deref(), Some("escuro"));
+        settings.set("theme", "dark");
+        assert_eq!(Settings::load(path).get("theme").as_deref(), Some("dark"));
         fs::remove_dir_all(directory).unwrap();
     }
 }

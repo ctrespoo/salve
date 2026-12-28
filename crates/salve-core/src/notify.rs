@@ -8,7 +8,9 @@ use matrix_sdk::{
         OwnedEventId, OwnedUserId,
         events::{
             poll::unstable_start::{OriginalSyncUnstablePollStartEvent, UnstablePollStartEventContent},
-            room::message::{MessageType, OriginalSyncRoomMessageEvent, Relation},
+            room::message::{
+                MessageType, OriginalSyncRoomMessageEvent, Relation, RelationWithoutReplacement,
+            },
             sticker::OriginalSyncStickerEvent,
         },
         push::Action,
@@ -67,7 +69,12 @@ pub(crate) fn listen(ctx: &Ctx, session: &Rc<Session>) {
                     event_id: event.event_id,
                     sender: event.sender,
                     timestamp: event.origin_server_ts.0.into(),
-                    thread: None,
+                    thread: match start.relates_to {
+                        Some(RelationWithoutReplacement::Thread(thread)) => {
+                            Some(EventId::new(thread.event_id.as_str()))
+                        }
+                        _ => None,
+                    },
                     content: Content::Preview(crate::polls::preview(&start.poll_start.question.text)),
                 };
                 let _ = polls.unbounded_send((item, room, actions));
@@ -81,7 +88,10 @@ pub(crate) fn listen(ctx: &Ctx, session: &Rc<Session>) {
                 event_id: event.event_id,
                 sender: event.sender,
                 timestamp: event.origin_server_ts.0.into(),
-                thread: None,
+                thread: match event.content.relates_to {
+                    Some(Relation::Thread(thread)) => Some(EventId::new(thread.event_id.as_str())),
+                    _ => None,
+                },
                 content: Content::Preview(PreviewContent::Sticker),
             };
             let _ = incoming.unbounded_send((item, room, actions));

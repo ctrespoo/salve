@@ -4,7 +4,7 @@ mod support;
 
 use salve_api::*;
 use serde_json::json;
-use support::{Device, PASSWORD, Raw, data_dir, register, request, server};
+use support::{Raw, register, request, sign_in};
 
 fn save(user: &UserId, saved: bool) -> Command {
     Command::SetContact { user: user.clone(), saved }
@@ -35,14 +35,8 @@ fn private_contacts_follow_the_account_and_preserve_unknown_schemas() {
         (s.contacts.len() == 2 && s.contacts.contains(&id) && s.contacts.contains(&other)).then_some(())
     });
 
-    let mut second = Device::start("contacts-second", &data_dir("contacts-second"));
-    second.ok(Command::SignInWithPassword {
-        server: server(),
-        user: username.as_str().into(),
-        password: Secret::new(PASSWORD),
-    });
-    assert_eq!(second.signed_in().user_id, owner.user_id);
-    second.online();
+    let (mut second, account) = sign_in("contacts-second", &username);
+    assert_eq!(account.user_id, owner.user_id);
     second.wait("restore contacts", |s| (s.contacts == first.state.contacts).then_some(()));
     second.ok(save(&other, false));
     first.wait("remove from another device", |s| (s.contacts == std::slice::from_ref(&id)).then_some(()));

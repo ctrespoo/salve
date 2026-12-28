@@ -9,6 +9,7 @@ use crate::{
 };
 use futures_util::future;
 use matrix_sdk::{
+    EncryptionState,
     attachment::{AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo},
     media::{MediaFormat, MediaRequestParameters},
     room::edit::EditedContent,
@@ -38,6 +39,15 @@ use std::{collections::HashMap, rc::Rc, time::Duration};
 
 fn percent_amplitudes(waveform: &[u8]) -> Vec<f32> {
     waveform.iter().map(|value| f32::from(*value) / 255.0).collect()
+}
+
+/// Fails while the state is unknown, so that media never goes out in the clear by mistake.
+pub(crate) async fn known_encryption(room: &matrix_sdk::Room) -> Result<EncryptionState> {
+    let encryption = room.latest_encryption_state().await.map_err(error::sdk)?;
+    if encryption.is_unknown() {
+        return Err(salve_api::Failure::new(salve_api::FailureKind::Offline, "Room encryption is not known"));
+    }
+    Ok(encryption)
 }
 
 pub(crate) enum Line<'a> {
@@ -356,13 +366,7 @@ impl Session {
             Forward::Message(_) => self.writable_room(target)?,
             Forward::Sticker(_) => self.sticker_room(target).await?,
         };
-        let encryption = room.latest_encryption_state().await.map_err(error::sdk)?;
-        if encryption.is_unknown() {
-            return Err(salve_api::Failure::new(
-                salve_api::FailureKind::Offline,
-                "Room encryption is not known",
-            ));
-        }
+        let encryption = known_encryption(&room).await?;
         let content = match original {
             Forward::Message(kind) => {
                 let mut kind = kind.clone();
@@ -488,6 +492,10 @@ impl Session {
             (reaction::plain(other) == plain && by.contains_key(me)).then(|| other.clone())
         });
         let Some(event) = item.event_id() else {
+            // Removing stays allowed where adding is not.
+            if existing.is_none() {
+                self.writable_room(id)?;
+            }
             let key = existing.unwrap_or_else(|| reaction::styled(key));
             let timeline = self.open(id).await?;
             timeline.toggle_reaction(&item.identifier(), &key).await.map_err(error::unexpected)?;
@@ -499,7 +507,6 @@ impl Session {
             // Serialize taps so each sees the previous operation in the queue.
             let _order = self.send_order.lock().await;
             let pending = queue::pending(&room).await;
-            // Cancel the pending reaction.
             if let Some(echo) = pending.iter().find(|echo| reaction::adds(echo, event, &plain))
                 && queue::send_handle(echo).abort().await.map_err(error::unexpected)?
             {
@@ -526,6 +533,7 @@ impl Session {
                     }
                 }
                 None => {
+                    self.writable_room(id)?;
                     let annotation = Annotation::new(event.to_owned(), reaction::styled(key));
                     let content = ReactionEventContent::new(annotation);
                     let handle = room.send_queue().send(content.into()).await.map_err(error::unexpected)?;

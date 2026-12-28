@@ -1,5 +1,4 @@
 //! Browser smoke test of the core through `salve-api`. See `tests/web/smoke.mjs`.
-#![cfg_attr(target_family = "wasm", allow(dead_code))]
 
 #[cfg(target_family = "wasm")]
 mod smoke {
@@ -10,7 +9,7 @@ mod smoke {
     use std::{cell::RefCell, sync::Arc, time::Duration};
     use wasm_bindgen::prelude::*;
 
-    const PASSWORD: &str = "Senha-de-teste-123";
+    const PASSWORD: &str = "Test-password-123";
 
     #[derive(Default)]
     struct State {
@@ -163,12 +162,12 @@ mod smoke {
                 device
                     .ok(Command::SendText {
                         room: room.clone(),
-                        text: "oi do convidado".into(),
+                        text: "hi from the guest".into(),
                         mentions: Default::default(),
                         reply_to: None,
                     })
                     .await?;
-                device.see("oi do anfitrião").await?;
+                device.see("hi from the host").await?;
                 device.both_members(&room).await?;
                 Ok("guest received".into())
             }
@@ -176,7 +175,7 @@ mod smoke {
                 device.signed_in().await?;
                 device
                     .ok(Command::CreateGroup {
-                        name: "Outra".into(),
+                        name: "Other".into(),
                         avatar: None,
                         invite: vec![UserId::new(arg)],
                     })
@@ -184,7 +183,7 @@ mod smoke {
                 Ok("second invitation".into())
             }
             "refused" => {
-                let room = device.room("Outra").await?;
+                let room = device.room("Other").await?;
                 let error = device
                     .ok(Command::Join(room))
                     .await
@@ -194,7 +193,7 @@ mod smoke {
             }
             "kept" => {
                 device.signed_in().await?;
-                let room = device.room("Outra").await?;
+                let room = device.room("Other").await?;
                 let invited = device
                     .state
                     .rooms
@@ -229,11 +228,11 @@ mod smoke {
                 };
                 device.wait("group", |s| s.rooms.iter().any(|r| r.id == room).then_some(())).await?;
                 device.ok(Command::OpenTimeline(room.clone())).await?;
-                device.see("oi do convidado").await?;
+                device.see("hi from the guest").await?;
                 device
                     .ok(Command::SendText {
                         room: room.clone(),
-                        text: "oi do anfitrião".into(),
+                        text: "hi from the host".into(),
                         mentions: Default::default(),
                         reply_to: None,
                     })
@@ -248,15 +247,15 @@ mod smoke {
                             .map(|_| ())
                     })
                     .await?;
-                device.see("oi do anfitrião").await?;
+                device.see("hi from the host").await?;
                 Ok("host sent and received".into())
             }
             "restore" => {
                 let account = device.signed_in().await?;
                 let room = device.room("Web").await?;
                 device.ok(Command::OpenTimeline(room)).await?;
-                device.see("oi do convidado").await?;
-                device.see("oi do anfitrião").await?;
+                device.see("hi from the guest").await?;
+                device.see("hi from the host").await?;
                 Ok(format!("restored {}", account.user_id))
             }
             "locked" => {
@@ -267,7 +266,7 @@ mod smoke {
                     })
                     .await?;
                 match reason {
-                    Some(failure) if &*failure.detail == salve_core::TAB_LOCKED => {
+                    Some(failure) if failure.kind == FailureKind::OpenInAnotherTab => {
                         Ok("second tab refused".into())
                     }
                     other => Err(format!("expected the lock, got {other:?}")),

@@ -3,7 +3,7 @@
 //! Run `node scripts/test-update.mjs` to build two disposable portable
 //! versions, serve a signed feed over loopback and verify the restart.
 //! `PROBE_LOG` selects the log path. `PROBE_PERIOD_SECS` and `PROBE_RUN_SECS`
-//! override timing. `PROBE_APPLY` models the restart button in Settings.
+//! override timing.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -17,7 +17,7 @@ fn main() {}
 
 #[cfg(windows)]
 mod probe {
-    use salve_api::{UpdateState, Updater};
+    use salve_api::Updater;
     use salve_update::{StartupStep, Timing, bootstrap_with};
     use std::{
         io::Write,
@@ -84,12 +84,6 @@ mod probe {
             if now != state {
                 log::info!("PROBE state {now:?}");
                 state = now;
-            }
-            // Attempt once per run. The variable is cleared even if the attempt fails.
-            if matches!(state, UpdateState::Ready { .. }) && std::env::var_os("PROBE_APPLY").is_some() {
-                log::info!("PROBE apply");
-                updates.restart_and_apply();
-                break;
             }
         }
         log::info!("PROBE exit state={state:?}");

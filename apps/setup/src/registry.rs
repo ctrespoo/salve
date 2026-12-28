@@ -161,8 +161,8 @@ mod tests {
     fn startup_matches_the_preference_in_the_application() {
         let info = PackageInfo::parse(br#"{"id":"Salve","version":"1.0.0","exe":"salve.exe"}"#).unwrap();
         assert_eq!(
-            startup_command(Path::new(r"C:\Uma pasta\Salve"), &info).as_deref(),
-            Some(r#""C:\Uma pasta\Salve\current\salve.exe" --background"#)
+            startup_command(Path::new(r"C:\A folder\Salve"), &info).as_deref(),
+            Some(r#""C:\A folder\Salve\current\salve.exe" --background"#)
         );
         assert_eq!(startup_command(Path::new(&"x".repeat(260)), &info), None);
         assert_eq!(app_user_model_id("Salve"), "Salve.Desktop");

@@ -1,4 +1,5 @@
 /target/
+/vendor/*/Cargo.lock
 /dist/
 /.tools/
 node_modules/

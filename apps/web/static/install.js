@@ -8,7 +8,6 @@ export function setupInstallation() {
   let state = cache.unsupported;
   let prompt;
   let installed = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
-  let busy = false;
   let watched;
 
   addEventListener('beforeinstallprompt', event => {
@@ -59,8 +58,7 @@ export function setupInstallation() {
   }
 
   async function setOffline(enabled) {
-    if (busy || state === cache.preparing || state === cache.unsupported) return;
-    busy = true;
+    if (state === cache.preparing || state === cache.unsupported) return;
     state = cache.preparing;
     watched = undefined;
     try {
@@ -79,8 +77,6 @@ export function setupInstallation() {
       }
     } catch {
       state = cache.failed;
-    } finally {
-      busy = false;
     }
   }
 

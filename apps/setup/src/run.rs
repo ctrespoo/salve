@@ -5,7 +5,7 @@ use crate::{
     screen::{self, Progress},
     shortcut, system,
 };
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use salve_package::{
     CURRENT, HELPER, PackageError, PackageInfo, UpdateRequest,
     bundle::{self, Bundle},
@@ -31,7 +31,7 @@ pub(crate) fn main() -> ExitCode {
 }
 
 /// The installation directory may not exist, so diagnostics go to the temporary directory.
-fn report(error: &anyhow::Error) {
+pub(crate) fn report(error: &anyhow::Error) {
     let path = std::env::temp_dir().join("Salve-setup.log");
     if let Ok(mut file) = File::options().create(true).append(true).open(path) {
         // There is no other place to report a failure to write the log.
@@ -75,10 +75,8 @@ fn install(bundle: Bundle, silent: bool, desktop: bool, progress: &Progress) -> 
     let Bundle { info, size, package } = bundle;
     let root = root(&info.id)?;
     let current = root.join(CURRENT);
-    let Some(_lock) = system::Exclusive::acquire(&info.id, Duration::from_secs(60))? else {
-        bail!("another installation is still running");
-    };
-    let installed = PackageInfo::read(&current).ok();
+    let _lock = system::Exclusive::acquire(&info.id, Duration::from_secs(60))?;
+    let (installed, used) = existing(&root, &info.exe)?;
     // An old installer from the downloads folder must not downgrade the application and its data.
     let newer = installed.as_ref().is_some_and(|installed| {
         installed.id == info.id && installed.version > info.version && current.join(&installed.exe).is_file()
@@ -96,8 +94,8 @@ fn install(bundle: Bundle, silent: bool, desktop: bool, progress: &Progress) -> 
     let _com = system::Com::new()?;
     registry::register(&root, &info)?;
     shortcut::create(&root, &info, desktop)?;
-    // Keep the user's choice when repairing an installation.
-    if installed.is_none() {
+    // Keep the user's choice when repairing or migrating an installation.
+    if !used {
         registry::enable_startup(&root, &info)?;
     }
     progress.finish();
@@ -106,6 +104,16 @@ fn install(bundle: Bundle, silent: bool, desktop: bool, progress: &Progress) -> 
         system::wait_until_ready(&child, Duration::from_secs(10));
     }
     Ok(())
+}
+
+/// The installed version and whether Salve was already there, after finishing an interrupted switch. The
+/// previous Velopack installer left the application without package information.
+fn existing(root: &Path, exe: &str) -> Result<(Option<PackageInfo>, bool)> {
+    deploy::recover(root)?;
+    let current = root.join(CURRENT);
+    let installed = PackageInfo::read(&current).ok();
+    let used = installed.is_some() || current.join(exe).is_file();
+    Ok((installed, used))
 }
 
 fn update(helper: &Path, request: UpdateRequest) -> Result<()> {
@@ -122,9 +130,7 @@ fn update(helper: &Path, request: UpdateRequest) -> Result<()> {
 
 fn replace(root: &Path, current: &Path, request: &UpdateRequest) -> Result<()> {
     let installed = PackageInfo::read(current).context("read the installed version")?;
-    let Some(_lock) = system::Exclusive::acquire(&installed.id, Duration::from_secs(30))? else {
-        bail!("another installation is still running");
-    };
+    let _lock = system::Exclusive::acquire(&installed.id, Duration::from_secs(30))?;
     // Check and extract the same bytes. The file could change between two reads.
     let package = std::fs::read(&request.package).context("read the update")?;
     ensure!(sha256(package.as_slice())?.eq_ignore_ascii_case(&request.sha256), "the update is damaged");
@@ -142,9 +148,7 @@ fn uninstall(helper: &Path) -> Result<()> {
     // This deletes a directory. A copy of the helper somewhere else must not delete that place.
     let registered = registry::location(id).is_some_and(|location| Path::new(&location) == root);
     ensure!(registered && self::root(id)? == root, "{} is not an installation", root.display());
-    let Some(_lock) = system::Exclusive::acquire(id, Duration::from_secs(30))? else {
-        bail!("another installation is still running");
-    };
+    let _lock = system::Exclusive::acquire(id, Duration::from_secs(30))?;
 
     system::stop_programs(&root.join(CURRENT))?;
     let _com = system::Com::new()?;
@@ -184,6 +188,25 @@ mod tests {
         assert!(is_disk_full(&anyhow::Error::from(PackageError::Io(full())).context("extract")));
         assert!(is_disk_full(&anyhow::Error::from(full()).context("write")));
         assert!(!is_disk_full(&anyhow::anyhow!("other")));
+    }
+
+    #[test]
+    fn an_interrupted_switch_or_the_velopack_layout_is_not_a_first_installation() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("Salve");
+        assert!(!existing(&root, "salve.exe").unwrap().1);
+
+        let previous = root.join("previous");
+        std::fs::create_dir_all(&previous).unwrap();
+        std::fs::write(previous.join("salve.exe"), "").unwrap();
+        let json = r#"{"id":"Salve","version":"1.0.0","exe":"salve.exe"}"#;
+        std::fs::write(previous.join(salve_package::INFO), json).unwrap();
+        let (installed, used) = existing(&root, "salve.exe").unwrap();
+        assert!(used && installed.is_some());
+
+        std::fs::remove_file(root.join(CURRENT).join(salve_package::INFO)).unwrap();
+        let (installed, used) = existing(&root, "salve.exe").unwrap();
+        assert!(used && installed.is_none());
     }
 
     #[test]

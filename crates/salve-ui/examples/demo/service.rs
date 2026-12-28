@@ -33,6 +33,9 @@ pub struct Demo {
     members: RefCell<Vec<Member>>,
     devices: RefCell<MediaDevices>,
     serial: Cell<u64>,
+    failed: RefCell<HashSet<&'static str>>,
+    ignored: RefCell<Vec<Person>>,
+    security: RefCell<Security>,
     muted_by_deafen: Cell<bool>,
     past: RefCell<Option<RoomId>>,
 }
@@ -66,6 +69,25 @@ fn older_page() -> Vec<TimelineItem> {
     })
     .collect()
 }
+fn sharing(audio: ShareAudio) -> ShareState {
+    ShareState::On { title: Some("Curva do Sol".into()), preview: Some(TrackId::new("race")), audio }
+}
+fn new_room_timeline() -> Vec<TimelineItem> {
+    vec![TimelineItem::Notice {
+        id: MessageId::new("created"),
+        who: user(4),
+        notice: Notice::Created,
+        timestamp_ms: NOW,
+    }]
+}
+fn mark_live(items: &mut [TimelineItem]) {
+    for item in items {
+        if let TimelineItem::Message(m) = item {
+            let m = Arc::make_mut(m);
+            m.id = MessageId::new(format!("live-{}", m.id.as_str()))
+        }
+    }
+}
 impl Demo {
     pub fn new(tx: UnboundedSender<Event>) -> Self {
         Self {
@@ -86,14 +108,17 @@ impl Demo {
             members: RefCell::new(members().to_vec()),
             devices: RefCell::new(MediaDevices {
                 speakers: Arc::from([
-                    MediaDevice { id: MediaDeviceId::new("fonte-1"), name: "Headset".into() },
-                    MediaDevice { id: MediaDeviceId::new("fonte-2"), name: "Monitor".into() },
+                    MediaDevice { id: MediaDeviceId::new("source-1"), name: "Headset".into() },
+                    MediaDevice { id: MediaDeviceId::new("source-2"), name: "Monitor".into() },
                 ]),
-                speaker: flag("output").then(|| MediaDeviceId::new("fonte-1")),
+                speaker: flag("output").then(|| MediaDeviceId::new("source-1")),
                 microphones: Arc::from([MediaDevice { id: MediaDeviceId::new("1"), name: "Headset".into() }]),
                 ..Default::default()
             }),
             serial: Cell::new(0),
+            failed: RefCell::default(),
+            ignored: RefCell::default(),
+            security: RefCell::new(security()),
             muted_by_deafen: Cell::new(false),
             past: RefCell::default(),
         }
@@ -116,11 +141,7 @@ impl Demo {
                     c.share = ShareState::Off;
                     c.problem = Some(Failure::new(FailureKind::ShareLost, "demo"));
                 } else {
-                    c.share = ShareState::On {
-                        title: Some("Curva do Sol".into()),
-                        preview: Some(TrackId::new("race")),
-                        audio: ShareAudio::None,
-                    };
+                    c.share = sharing(ShareAudio::None);
                 }
             });
         }
@@ -148,7 +169,6 @@ impl Demo {
             && let Some(c) = self.call.take()
         {
             self.publish_call();
-            self.history(c.room.clone(), |items| items.push(TimelineItem::NewMessages));
             self.emit(Event::CallNotAnswered {
                 room: c.room,
                 reason: if flag("declined") { NotAnswered::Declined } else { NotAnswered::TimedOut },
@@ -173,6 +193,10 @@ impl Demo {
     fn emit(&self, e: Event) {
         let _ = self.tx.unbounded_send(e);
     }
+    /// True the first time only, so an enabled failure scenario fails once.
+    fn once(&self, scenario: &'static str) -> bool {
+        flag(scenario) && self.failed.borrow_mut().insert(scenario)
+    }
     fn joined(&self) {
         self.emit(Event::Session(SessionState::SignedIn(self.account.borrow().clone())));
         self.emit(Event::OwnPresence(OwnPresence {
@@ -187,7 +211,7 @@ impl Demo {
         } else {
             Connection::Online
         }));
-        self.emit(Event::Security(security()));
+        self.emit(Event::Security(self.security.borrow().clone()));
         if !flag("empty") && !flag("loading") {
             self.refresh_rooms();
             if flag("typing") {
@@ -268,7 +292,6 @@ impl Demo {
             id: VerificationId::new("demo"),
             user: user(4).id,
             device_name: Some("Notebook".into()),
-            own_device: true,
             step,
         })))
     }
@@ -287,15 +310,7 @@ impl Demo {
             r.id = RoomId::new(format!("{}/{name}", community.as_str()));
             r.member_count = 1;
             r.active_ms = NOW;
-            self.messages.borrow_mut().insert(
-                r.id.clone(),
-                vec![TimelineItem::Notice {
-                    id: MessageId::new("created"),
-                    who: user(4),
-                    notice: Notice::Created,
-                    timestamp_ms: NOW,
-                }],
-            );
+            self.messages.borrow_mut().insert(r.id.clone(), new_room_timeline());
             channels.push(Channel {
                 id: r.id.clone(),
                 name: name.into(),
@@ -306,6 +321,11 @@ impl Demo {
             self.rooms.borrow_mut().push(Arc::new(r));
         }
         Arc::from([Category { id: None, name: "".into(), channels: channels.into() }])
+    }
+    /// Unlike `room`, never reuses the ID of an existing room with the same name.
+    fn new_room_id(&self, prefix: &str) -> RoomId {
+        // Timelines are never removed, so their count only grows with each created room.
+        RoomId::new(format!("{prefix}/{}", self.messages.borrow().len()))
     }
     fn publish_call(&self) {
         self.emit(Event::Call(self.call.borrow().clone().map(Arc::new)))
@@ -321,12 +341,7 @@ impl Demo {
         let items = map.entry(id.clone()).or_insert_with(|| timeline(&id));
         if self.past.borrow().as_ref() == Some(&id) {
             self.past.replace(None);
-            for item in items.iter_mut() {
-                if let TimelineItem::Message(m) = item {
-                    let m = Arc::make_mut(m);
-                    m.id = MessageId::new(format!("live-{}", m.id.as_str()))
-                }
-            }
+            mark_live(items);
         }
         edit(items);
         self.emit(Event::Timeline(Arc::new(Timeline {
@@ -375,6 +390,13 @@ impl Demo {
         match spoiler::display(&text, false) {
             std::borrow::Cow::Borrowed(_) => Body::Text(text),
             std::borrow::Cow::Owned(preview) => Body::Spoiler { preview: preview.into(), source: text },
+        }
+    }
+
+    fn edit_body(body: &mut Body, text: Arc<str>) {
+        match body {
+            Body::Image(v) | Body::Video(v) | Body::File(v) => Self::caption(v, Some(text)),
+            _ => *body = Self::chat_text(text),
         }
     }
 
@@ -430,12 +452,7 @@ impl Demo {
                 m.delivery = Delivery::Sent;
                 m.read_by = Arc::default();
             }
-            m.reply_to = reply_to.map(|id| Reply {
-                id: MessageId::new(id.as_str()),
-                event: id,
-                sender: None,
-                preview: None,
-            });
+            m.reply_to = reply_to.map(|id| Reply { event: id, sender: None, preview: None });
             if flag("offline") || flag("server") {
                 m.event = None;
                 m.delivery = Delivery::Queued
@@ -467,20 +484,50 @@ impl Demo {
             }
         })
     }
+    fn toggle_reaction(m: &mut Message, key: Arc<str>, pending: bool) {
+        let mut v = m.reactions.to_vec();
+        if let Some(r) = v.iter_mut().find(|r| r.key == key) {
+            r.mine = !r.mine;
+            r.pending |= pending;
+            let mut people = r.people.to_vec();
+            if r.mine {
+                people.push(user(4))
+            } else {
+                people.retain(|p| p.id != user(4).id)
+            }
+            r.people = people.into()
+        } else {
+            v.push(Reaction { pending, key, people: Arc::from([user(4)]), mine: true })
+        }
+        // A pending removal keeps its empty chip until the server answers.
+        if !pending {
+            v.retain(|r| !r.people.is_empty());
+        }
+        m.reactions = v.into()
+    }
     fn members(&self, room: RoomId) {
         self.emit(Event::Members { room, members: self.members.borrow().clone().into() })
+    }
+    fn found(m: &Message) -> Option<FoundMessage> {
+        Some(FoundMessage {
+            sender: m.sender.clone(),
+            timestamp_ms: m.timestamp_ms,
+            event: m.event.clone()?,
+            content: Self::preview(&m.body),
+            attachment: None,
+        })
     }
     fn results(&self, id: RoomId, lookup: Lookup<'_>) -> Outcome {
         let mut items = Vec::new();
         if let Some(list) = self.messages.borrow().get(&id) {
             for v in list.iter().rev() {
                 if let TimelineItem::Message(m) = v
-                    && let Some(event) = &m.event
+                    && let Some(found) = Self::found(m)
                     && match lookup {
                         Lookup::Text(q) => {
                             matches!(&m.body,Body::Text(text) | Body::Spoiler {preview: text,..} if text.to_lowercase().contains(&q.to_lowercase()))
                         }
-                        Lookup::Saved(saved) => saved.contains(event),
+                        Lookup::Saved(saved) => saved.contains(&found.event),
                         Lookup::Pins => m.pinned,
                         Lookup::Shared(filter) => match filter {
                             SharedFilter::PhotosAndVideos => {
@@ -500,13 +547,7 @@ impl Demo {
                         }
                         _ => None,
                     };
-                    items.push(FoundMessage {
-                        attachment,
-                        sender: m.sender.clone(),
-                        timestamp_ms: m.timestamp_ms,
-                        event: event.clone(),
-                        content: Self::preview(&m.body),
-                    })
+                    items.push(FoundMessage { attachment, ..found })
                 }
             }
         }
@@ -515,6 +556,7 @@ impl Demo {
         }
         let practice = sample("Treino de sábado · Curva do Sol");
         if let Lookup::Text(q) = lookup
+            && !items.iter().any(|item| item.event.as_str() == "old")
             && (practice.to_lowercase().contains(&q.to_lowercase())
                 || (!flag("en") && q.to_lowercase() == "sabado"))
         {
@@ -582,14 +624,18 @@ impl Demo {
                 };
                 self.emit(Event::Contacts(users));
             }
-            SetIgnored { user, ignored } => self.emit(Event::Ignored(
-                self.members
-                    .borrow()
-                    .iter()
-                    .filter(|m| ignored && m.person.id == user)
-                    .map(|m| m.person.clone())
-                    .collect(),
-            )),
+            SetIgnored { user, ignored } => {
+                let people = {
+                    let mut people = self.ignored.borrow_mut();
+                    people.retain(|p| p.id != user);
+                    if ignored {
+                        let members = self.members.borrow();
+                        people.extend(members.iter().find(|m| m.person.id == user).map(|m| m.person.clone()));
+                    }
+                    Arc::from(people.as_slice())
+                };
+                self.emit(Event::Ignored(people));
+            }
             MakeMessageLink { room, event } => {
                 return Ok(Outcome::Link(format!("https://matrix.to/#/{room}/{event}").into()));
             }
@@ -616,12 +662,7 @@ impl Demo {
             LoadNewer(id) => self.history(id, |v| {
                 if flag("anchor") {
                     let mut page = older_page();
-                    for item in &mut page {
-                        if let TimelineItem::Message(m) = item {
-                            let m = Arc::make_mut(m);
-                            m.id = MessageId::new(format!("live-{}", m.id.as_str()))
-                        }
-                    }
+                    mark_live(&mut page);
                     v.splice(0..0, page);
                 }
             }),
@@ -665,24 +706,14 @@ impl Demo {
                     let list = messages.entry(id.clone()).or_insert_with(|| timeline(id));
                     for item in list.iter().rev() {
                         let TimelineItem::Message(m) = item else { continue };
-                        let Some(event) = &m.event else { continue };
-                        if source == SearchSource::Bookmarks && !room.bookmarks.contains(event) {
+                        let Some(found) = Self::found(m) else { continue };
+                        if source == SearchSource::Bookmarks && !room.bookmarks.contains(&found.event) {
                             continue;
                         }
-                        let content = Self::preview(&m.body);
                         if term.is_empty()
-                            || matches!(&content,PreviewContent::Text(text) | PreviewContent::File(text) if text.to_lowercase().contains(&term))
+                            || matches!(&found.content,PreviewContent::Text(text) | PreviewContent::File(text) if text.to_lowercase().contains(&term))
                         {
-                            items.push(MessageMatch {
-                                room: id.clone(),
-                                message: FoundMessage {
-                                    sender: m.sender.clone(),
-                                    event: event.clone(),
-                                    timestamp_ms: m.timestamp_ms,
-                                    content,
-                                    attachment: None,
-                                },
-                            });
+                            items.push(MessageMatch { room: id.clone(), message: found });
                         }
                     }
                 }
@@ -809,16 +840,16 @@ impl Demo {
             RefreshSecurity => (),
             SignOutDevice { device, password: None } => return Ok(Outcome::DevicePasswordRequired(device)),
             SignOutDevice { device, password: Some(_) } => {
-                let mut s = security();
+                let mut s = self.security.borrow_mut();
                 s.devices = s.devices.iter().filter(|d| d.id != device || d.current).cloned().collect();
-                self.emit(Event::Security(s));
+                self.emit(Event::Security(s.clone()));
             }
             RenameDevice { device, name } => {
-                let mut s = security();
+                let mut s = self.security.borrow_mut();
                 if let Some(d) = Arc::make_mut(&mut s.devices).iter_mut().find(|v| v.id == device) {
                     d.name = name
                 }
-                self.emit(Event::Security(s))
+                self.emit(Event::Security(s.clone()))
             }
             StartVerification { .. } | AcceptVerification(_) => {
                 self.verify(VerificationStep::Compare(VerificationCode::Numbers([4921, 7035, 1852])))
@@ -831,9 +862,9 @@ impl Demo {
             CancelVerification(_) => self.emit(Event::Verification(None)),
             EnableRecovery => return Ok(Outcome::RecoveryKey(Secret::new("DEMO 1234 5678 9012"))),
             Recover { .. } => {
-                let mut s = security();
+                let mut s = self.security.borrow_mut();
                 s.recovery = RecoveryState::Enabled;
-                self.emit(Event::Security(s))
+                self.emit(Event::Security(s.clone()))
             }
             ManageDirectory { room, change } => {
                 use DirectoryChange::*;
@@ -884,13 +915,7 @@ impl Demo {
                                 if m.mine {
                                     return None;
                                 }
-                                let message = FoundMessage {
-                                    sender: m.sender.clone(),
-                                    timestamp_ms: m.timestamp_ms,
-                                    content: Self::preview(&m.body),
-                                    event: m.event.clone()?,
-                                    attachment: None,
-                                };
+                                let message = Self::found(m)?;
                                 let thread = match &m.thread {
                                     Some(ThreadRelation::Reply { root }) => Some(root.clone()),
                                     _ => None,
@@ -1014,6 +1039,7 @@ impl Demo {
             }
             CreateGroup { name, avatar, .. } => {
                 let mut r = room(&name, RoomKind::Group);
+                r.id = self.new_room_id(&name);
                 r.avatar = avatar.map(|_| MediaId::new("game"));
                 let id = r.id.clone();
                 self.rooms.borrow_mut().insert(0, Arc::new(r));
@@ -1111,7 +1137,7 @@ impl Demo {
                 self.refresh_rooms()
             }
             CreateChannel { community, category, name, kind, access } => {
-                let r = room(
+                let mut r = room(
                     &name,
                     match kind {
                         ChannelKind::Voice => RoomKind::Voice,
@@ -1119,6 +1145,7 @@ impl Demo {
                         ChannelKind::Announcements => RoomKind::Announcements,
                     },
                 );
+                r.id = self.new_room_id(&format!("{}/{name}", community.as_str()));
                 if let Some(c) = self.spaces.borrow_mut().iter_mut().find(|c| c.id == community)
                     && let Some(cat) =
                         Arc::make_mut(&mut Arc::make_mut(c).categories).iter_mut().find(|c| c.id == category)
@@ -1134,15 +1161,7 @@ impl Demo {
                     cat.channels = channels.into()
                 }
                 let id = r.id.clone();
-                self.messages.borrow_mut().insert(
-                    id.clone(),
-                    vec![TimelineItem::Notice {
-                        id: MessageId::new("created"),
-                        who: user(4),
-                        notice: Notice::Created,
-                        timestamp_ms: NOW,
-                    }],
-                );
+                self.messages.borrow_mut().insert(id.clone(), new_room_timeline());
                 self.rooms.borrow_mut().push(Arc::new(r));
                 return Ok(Outcome::Room(id));
             }
@@ -1238,7 +1257,7 @@ impl Demo {
                 self.members(room)
             }
             OpenTimeline(id) => {
-                if flag("error") && self.serial.replace(1) == 0 {
+                if self.once("error") {
                     return Err(Failure::new(FailureKind::ConnectionLost, "demo"));
                 }
                 self.history(id, |_| {})
@@ -1246,20 +1265,11 @@ impl Demo {
             ListThreads { room, filter, .. } => {
                 let mut open = self.messages.borrow_mut();
                 let list = open.entry(room.clone()).or_insert_with(|| timeline(&room));
-                let preview = |m: &Message| {
-                    Some(FoundMessage {
-                        sender: m.sender.clone(),
-                        timestamp_ms: m.timestamp_ms,
-                        content: Self::preview(&m.body),
-                        event: m.event.clone()?,
-                        attachment: None,
-                    })
-                };
                 let mut items = Vec::new();
                 for item in list.iter() {
                     let TimelineItem::Message(m) = item else { continue };
                     let Some(ThreadRelation::Root { replies }) = m.thread else { continue };
-                    let Some(root) = preview(m) else { continue };
+                    let Some(root) = Self::found(m) else { continue };
                     let mut participated = m.mine;
                     let mut latest = None;
                     for reply in list.iter() {
@@ -1267,7 +1277,7 @@ impl Demo {
                             && matches!(&r.thread, Some(ThreadRelation::Reply {root:id}) if id==&root.event)
                         {
                             participated |= r.mine;
-                            latest = preview(r);
+                            latest = Self::found(r);
                         }
                     }
                     if filter == ThreadFilter::All || participated {
@@ -1372,7 +1382,7 @@ impl Demo {
                 }
             }),
             SendFile { room, file, caption, reply_to } => {
-                if flag("upload-failure") && self.serial.replace(1) == 0 {
+                if self.once("upload-failure") {
                     return Err(Failure::new(FailureKind::FileTooLarge { limit_bytes: None }, "demo"));
                 }
                 let mut v = media("game", &file.file_name, &file.mime);
@@ -1401,14 +1411,11 @@ impl Demo {
                 v.duration_ms = Some(recording.duration_ms);
                 self.post(room, Body::Voice { media: v, waveform: recording.waveform }, reply_to)
             }
-            EditMessage { .. } if flag("edit-failure") && self.serial.replace(1) == 0 => {
+            EditMessage { .. } if self.once("edit-failure") => {
                 return Err(Failure::new(FailureKind::Offline, "demo"));
             }
             EditMessage { room, message, text, .. } => self.edit(room, message, |m| {
-                match &mut m.body {
-                    Body::Image(v) | Body::Video(v) | Body::File(v) => Self::caption(v, Some(text)),
-                    _ => m.body = Self::chat_text(text),
-                }
+                Self::edit_body(&mut m.body, text);
                 m.edited = true
             }),
             DeleteMessage { room, message, .. } => self.edit(room, message, |m| {
@@ -1416,23 +1423,9 @@ impl Demo {
                 m.can_delete = false;
                 m.can_edit = false
             }),
-            ToggleReaction { room, message, key } => self.edit(room, message, |m| {
-                let mut v = m.reactions.to_vec();
-                if let Some(r) = v.iter_mut().find(|r| r.key == key) {
-                    r.mine = !r.mine;
-                    let mut people = r.people.to_vec();
-                    if r.mine {
-                        people.push(user(4))
-                    } else {
-                        people.retain(|p| p.id != user(4).id)
-                    }
-                    r.people = people.into()
-                } else {
-                    v.push(Reaction { pending: false, key, people: Arc::from([user(4)]), mine: true })
-                }
-                v.retain(|r| !r.people.is_empty());
-                m.reactions = v.into()
-            }),
+            ToggleReaction { room, message, key } => {
+                self.edit(room, message, |m| Self::toggle_reaction(m, key, false))
+            }
             LoadMedia(id) => {
                 if let Some(bytes) = self.stickers.borrow().get(&id) {
                     return Ok(Outcome::Media(Arc::clone(bytes)));
@@ -1440,7 +1433,7 @@ impl Demo {
                 if flag("300") {
                     eprintln!("media {id}")
                 }
-                if flag("media-failure") && id.as_str() == "game" && self.serial.replace(1) == 0 {
+                if id.as_str() == "game" && self.once("media-failure") {
                     return Err(Failure::new(FailureKind::Offline, "demo"));
                 }
                 if let Some(n) = id.as_str().strip_prefix("member-").and_then(|s| s.parse::<usize>().ok()) {
@@ -1458,7 +1451,7 @@ impl Demo {
                     });
                     return Ok(Outcome::Done);
                 }
-                if flag("drop") && self.serial.replace(1) == 0 {
+                if self.once("drop") {
                     self.emit(Event::Call(None));
                     self.emit(Event::CallFailed {
                         room,
@@ -1468,7 +1461,7 @@ impl Demo {
                 }
                 let mut c = call(room);
                 c.microphone = microphone;
-                if flag("disconnect") && self.serial.replace(1) == 0 {
+                if self.once("disconnect") {
                     c.phase = CallPhase::Reconnecting;
                     c.share = ShareState::Interrupted;
                     c.problem = Some(Failure::new(FailureKind::ConnectionLost, "demo"));
@@ -1521,7 +1514,7 @@ impl Demo {
                     c.problem = Some(Failure::new(FailureKind::CaptureDenied, "demo"))
                 }
                 if flag("no-video") {
-                    me.camera = Some(TrackId::new("sem-imagem"));
+                    me.camera = Some(TrackId::new("no-image"));
                 }
                 if flag("declined") || flag("timed-out") || flag("answered") {
                     c.phase = CallPhase::Ringing;
@@ -1535,11 +1528,7 @@ impl Demo {
                     c.problem = Some(Failure::new(FailureKind::ShareSourceClosed, "demo"))
                 }
                 if flag("sharing") {
-                    c.share = ShareState::On {
-                        title: Some("Curva do Sol".into()),
-                        preview: Some(TrackId::new("race")),
-                        audio: ShareAudio::None,
-                    }
+                    c.share = sharing(ShareAudio::None)
                 }
                 if flag("starting") || flag("publish") {
                     c.share = ShareState::Starting;
@@ -1614,11 +1603,7 @@ impl Demo {
             }
             StartShare { audio, .. } => self.change_call(|c| {
                 c.problem = None;
-                c.share = ShareState::On {
-                    title: Some("Curva do Sol".into()),
-                    preview: Some(TrackId::new("race")),
-                    audio,
-                }
+                c.share = sharing(audio)
             }),
             StopShare => self.change_call(|c| c.share = ShareState::Off),
             Watch(track) => self.change_call(|c| c.watching = Some(track)),
@@ -1711,7 +1696,7 @@ impl Demo {
                 eprintln!("history: older");
                 items.splice(0..0, older_page());
             }),
-            SetTyping { typing: true, .. } if flag("network-drop") && self.serial.replace(1) == 0 => {
+            SetTyping { typing: true, .. } if self.once("network-drop") => {
                 return Err(Failure::new(FailureKind::ConnectionLost, "demo"));
             }
             SetChatPrivacy(_) | CloseTimeline(_) | SetTyping { .. } | UnwatchMembers(_) => {}
@@ -1741,29 +1726,10 @@ impl Backend for Demo {
                         old = Some(Arc::new(m.clone()));
                         match &command {
                             Command::ToggleReaction { key, .. } => {
-                                let mut v = m.reactions.to_vec();
-                                if let Some(r) = v.iter_mut().find(|r| r.key == *key) {
-                                    r.mine = !r.mine;
-                                    r.pending = true;
-                                    let mut users = r.people.to_vec();
-                                    if r.mine {
-                                        users.push(user(4))
-                                    } else {
-                                        users.retain(|v| v.id != user(4).id)
-                                    }
-                                    r.people = users.into()
-                                } else {
-                                    v.push(Reaction {
-                                        key: key.clone(),
-                                        pending: true,
-                                        mine: true,
-                                        people: Arc::from([user(4)]),
-                                    })
-                                }
-                                m.reactions = v.into()
+                                Self::toggle_reaction(m, key.clone(), true)
                             }
                             Command::EditMessage { text, .. } => {
-                                m.body = Body::Text(text.clone());
+                                Self::edit_body(&mut m.body, text.clone());
                                 m.change = Some(Change::Editing)
                             }
                             Command::DeleteMessage { .. } => m.change = Some(Change::Deleting),
@@ -1790,6 +1756,30 @@ impl Backend for Demo {
     }
 }
 impl Demo {
+    /// Takes back only what `command` showed early, keeping other changes still in flight.
+    fn revert(m: &mut Message, old: &Message, command: &Command) {
+        match command {
+            Command::ToggleReaction { key, .. } => {
+                let mut v = m.reactions.to_vec();
+                let shown = v.iter().position(|r| r.key == *key);
+                match (shown, old.reactions.iter().find(|r| r.key == *key)) {
+                    (Some(i), Some(before)) => v[i] = before.clone(),
+                    (Some(i), None) => {
+                        v.remove(i);
+                    }
+                    (None, Some(before)) => v.push(before.clone()),
+                    (None, None) => {}
+                }
+                m.reactions = v.into()
+            }
+            Command::EditMessage { .. } => {
+                m.body = old.body.clone();
+                m.change = None
+            }
+            Command::DeleteMessage { .. } => m.change = None,
+            _ => {}
+        }
+    }
     fn delay(&self, ms: u64, task: Delayed) {
         self.queue.borrow_mut().push((Instant::now() + std::time::Duration::from_millis(ms), task))
     }
@@ -1813,7 +1803,7 @@ impl Demo {
                 }
                 Delayed::Request(id, cmd) => self.execute(id, cmd),
                 Delayed::Commit(id, cmd, room, old) => {
-                    self.edit(room, old.id.clone(), |m| *m = old.as_ref().clone());
+                    self.edit(room, old.id.clone(), |m| Self::revert(m, &old, &cmd));
                     if flag("refuse") && !(flag("delete") && matches!(cmd, Command::DeleteMessage { .. })) {
                         self.emit(Event::Finished {
                             request: id,
@@ -1975,4 +1965,87 @@ fn paste_images_and_open_a_matrix_message_link() {
     window.run_until_parked();
     assert_eq!(backend.past.borrow().as_ref(), Some(&room_id));
     assert_eq!(backend.serial.get(), 3);
+}
+
+#[cfg(all(test, feature = "driver", not(target_arch = "wasm32")))]
+#[test]
+fn delayed_reactions_leave_nothing_pending() {
+    let (tx, _events) = unbounded();
+    let demo = Demo::new(tx);
+    let room = RoomId::new("geral");
+    let message = MessageId::new("58-5");
+    demo.history(room.clone(), |_| {});
+    let mut snapshots = Vec::new();
+    for key in ["👍", "🎉"] {
+        demo.edit(room.clone(), message.clone(), |m| {
+            snapshots.push((key, Arc::new(m.clone())));
+            let mut v = m.reactions.to_vec();
+            v.push(Reaction { key: key.into(), pending: true, mine: true, people: Arc::from([user(4)]) });
+            m.reactions = v.into();
+        });
+    }
+    for (key, old) in snapshots {
+        let command =
+            Command::ToggleReaction { room: room.clone(), message: message.clone(), key: key.into() };
+        demo.delay(0, Delayed::Commit(RequestId(1), command, room.clone(), old));
+    }
+    demo.poll();
+    demo.edit(room, message, |m| {
+        assert_eq!(m.reactions.len(), 2);
+        assert!(m.reactions.iter().all(|r| r.mine && !r.pending));
+    });
+}
+
+#[cfg(all(test, feature = "driver", not(target_arch = "wasm32")))]
+#[test]
+fn search_lists_the_practice_message_once_after_older_history() {
+    let (tx, _events) = unbounded();
+    let demo = Demo::new(tx);
+    let room = RoomId::new("Bia Santos");
+    demo.handle(Command::LoadOlder(room.clone())).unwrap();
+    let Outcome::Messages(found) = demo.results(room, Lookup::Text("curva do sol")) else {
+        panic!("search returns messages");
+    };
+    assert_eq!(found.items.iter().filter(|m| m.event.as_str() == "old").count(), 1);
+}
+
+#[cfg(all(test, feature = "driver", not(target_arch = "wasm32")))]
+#[test]
+fn ignored_people_and_device_changes_accumulate() {
+    let (tx, mut events) = unbounded();
+    let demo = Demo::new(tx);
+    for person in [user(0), user(1)] {
+        demo.handle(Command::SetIgnored { user: person.id, ignored: true }).unwrap();
+    }
+    let ignored = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::Ignored(people) => Some(people.len()),
+            _ => None,
+        })
+        .last();
+    assert_eq!(ignored, Some(2));
+    let notebook = DeviceId::new("NOTEBOOK");
+    demo.handle(Command::SignOutDevice { device: notebook, password: Some(Secret::new("demo")) }).unwrap();
+    demo.handle(Command::RenameDevice { device: DeviceId::new("DESKTOP"), name: "PC".into() }).unwrap();
+    assert_eq!(demo.security.borrow().devices.len(), 1);
+}
+
+#[cfg(all(test, feature = "driver", not(target_arch = "wasm32")))]
+#[test]
+fn a_new_channel_named_like_a_room_keeps_its_history() {
+    let (tx, _events) = unbounded();
+    let demo = Demo::new(tx);
+    let general = RoomId::new("geral");
+    demo.history(general.clone(), |_| {});
+    let before = demo.messages.borrow()[&general].len();
+    let community = demo.spaces.borrow()[0].id.clone();
+    let created = demo.handle(Command::CreateChannel {
+        community,
+        category: None,
+        name: "geral".into(),
+        kind: ChannelKind::Text,
+        access: Access::InviteOnly,
+    });
+    assert!(matches!(created, Ok(Outcome::Room(id)) if id != general));
+    assert_eq!(demo.messages.borrow()[&general].len(), before);
 }

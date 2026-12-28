@@ -4,7 +4,6 @@
 
 use crate::{
     error::{self, Result},
-    rooms,
     session::Session,
 };
 use matrix_sdk::{
@@ -126,7 +125,8 @@ impl Session {
     pub(crate) async fn manage_directory(&self, id: &RoomId, change: DirectoryChange) -> Result<Outcome> {
         let room = self.group_room(id)?;
         if room.state() != RoomState::Joined
-            || !rooms::power_levels(&room)
+            || !room
+                .power_levels_or_default()
                 .await
                 .user_can_send_state(self.own_user()?, StateEventType::RoomCanonicalAlias)
         {
@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn new_names_are_short_and_only_the_current_server_can_be_edited() {
-        for name in ["garden", "roda-2", "chat.na_praia"] {
+        for name in ["garden", "wheel-2", "chat.on_beach"] {
             assert!(valid_alias_name(name));
         }
         for name in ["", "---", "mixedCase", "a:b", "#room", "@user", "aa\nbb", "a/b", "🌍", &"a".repeat(65)]

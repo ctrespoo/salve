@@ -6,7 +6,10 @@ import { createRequire } from 'node:module';
 import { extname, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 const require = createRequire(new URL('../crates/salve-calls/tests/interop/package.json', import.meta.url));
-export const { chromium } = require('playwright-core');
+const { chromium } = require('playwright-core');
+export const launch = (...args) => chromium.launch({
+  channel: process.env.BROWSER_CHANNEL || 'msedge', headless: true, args,
+});
 const directory = fileURLToPath(new URL('../dist/pages/', import.meta.url));
 const types = {
   '.html':'text/html; charset=utf-8', '.js':'text/javascript', '.mjs':'text/javascript',

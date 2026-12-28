@@ -139,7 +139,7 @@ impl VoiceEncoder {
             };
             ogg.write_packet(&packet[..], SERIAL, info, granule)?;
         }
-        Ok(std::mem::take(ogg.inner_mut()))
+        Ok(ogg.into_inner())
     }
 
     /// Preview the encoded frames so far without finalizing.

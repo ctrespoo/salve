@@ -1,7 +1,6 @@
 use super::*;
 use gpui_kit::TestSupportExt as _;
 
-#[derive(Clone)]
 pub(super) enum Pick {
     Attachment(FileFilter),
     Sticker(RoomId),
@@ -71,7 +70,8 @@ impl Salve {
     pub(super) fn set_draft_text(&self, text: &str, w: &mut Window, cx: &mut App) {
         use gpui_kit::component::input::RopeExt as _;
         self.composer.update(cx, |i, cx| {
-            i.set_value(text.to_owned(), w, cx);
+            // The Web IME mirrors this text in a textarea, which keeps only LF.
+            i.set_value(text.replace("\r\n", "\n").replace('\r', "\n"), w, cx);
             let end = i.text().offset_to_position(i.text().len());
             i.set_cursor_position(end, w, cx)
         })
@@ -83,7 +83,6 @@ impl Salve {
         {
             self.resolve_reply(&t);
         }
-        self.local_drafts.prefilled = Some(draft.text.clone());
         self.desk.extra = draft.extra;
         self.desk.tagged = draft.tagged;
         self.set_attachment(draft.file, cx);
@@ -301,7 +300,10 @@ impl Salve {
                 });
             })
             .detach();
-            self.compose = Compose::New;
+            // A failed edit can return to the composer while recording. Keep it and its prior draft.
+            if !matches!(self.compose, Compose::Edit(..)) {
+                self.compose = Compose::New;
+            }
             return;
         } else if let Some(file) = draft.file.clone() {
             Command::SendFile {
@@ -381,13 +383,7 @@ impl Salve {
                             match kind {
                                 Pick::Room(room) => {
                                     if matches!(&s.dialog,Some(Dialog::Settings(id)) if id==&room) {
-                                        if let Some(old) = s.form.preview.take() {
-                                            old.remove_asset(cx);
-                                        }
-                                        s.form.preview =
-                                            ImageFormat::from_mime_type(&file.mime).map(|format| {
-                                                Arc::new(Image::from_bytes(format, file.bytes.to_vec()))
-                                            });
+                                        s.replace_preview(&file, cx);
                                         s.form.photo = Some(file);
                                         s.form.remove_photo = false;
                                     }
@@ -395,13 +391,7 @@ impl Salve {
                                 Pick::Avatar => s.send(Command::SetAvatar(Some(file))),
                                 Pick::Sticker(id) => {
                                     if matches!(&s.dialog,Some(Dialog::Stickers(room)) if id==*room) {
-                                        if let Some(old) = s.form.preview.take() {
-                                            old.remove_asset(cx);
-                                        }
-                                        s.form.preview =
-                                            ImageFormat::from_mime_type(&file.mime).map(|format| {
-                                                Arc::new(Image::from_bytes(format, file.bytes.to_vec()))
-                                            });
+                                        s.replace_preview(&file, cx);
                                         s.error =
                                             s.form.preview.is_none().then_some(FailureKind::InvalidSticker);
                                         s.form.photo = s.form.preview.is_some().then_some(file);
@@ -409,13 +399,7 @@ impl Salve {
                                 }
                                 Pick::Community => {
                                     if matches!(s.dialog, Some(Dialog::Community | Dialog::Group)) {
-                                        if let Some(old) = s.form.preview.take() {
-                                            old.remove_asset(cx)
-                                        }
-                                        s.form.preview =
-                                            ImageFormat::from_mime_type(&file.mime).map(|format| {
-                                                Arc::new(Image::from_bytes(format, file.bytes.to_vec()))
-                                            });
+                                        s.replace_preview(&file, cx);
                                         s.form.photo = Some(file)
                                     }
                                 }
@@ -429,6 +413,12 @@ impl Salve {
             });
         })
         .detach()
+    }
+    /// Swap the image shown by the open form for the picked file.
+    fn replace_preview(&mut self, file: &Upload, cx: &mut App) {
+        self.drop_preview(cx);
+        self.form.preview = ImageFormat::from_mime_type(&file.mime)
+            .map(|format| Arc::new(Image::from_bytes(format, file.bytes.to_vec())));
     }
     fn record(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.recording_pending.is_some()
@@ -444,7 +434,7 @@ impl Salve {
         self.interrupt_playback();
         // The composer leaves the view during capture. Keep Escape and shortcuts active.
         self.focus.focus(w, cx);
-        let task = self.platform.start_recording(self.talk.processing);
+        let task = self.platform.start_recording(self.devices.microphone.as_ref(), self.talk.processing);
         self.desk.levels.clear();
         cx.spawn_in(w, async move |this, cx| {
             let mut result = Some(task.await);
@@ -1183,14 +1173,14 @@ impl Salve {
         let t = self.t;
         let narrow = side || self.small();
         let previews = self.requests.previews.borrow();
-        let small = side || self.width < 1030. || self.desk.pane.is_some() && self.width < 1430.;
+        let small = self.compact_rows(side);
         let avatar = if small { 32. } else { 40. };
         let now = self.platform.now_ms();
-        let mut grouped = self.timeline.as_ref().and_then(|tl| tl.items.last()).is_some_and(|v| {
-            matches!(v, TimelineItem::Message(m) if m.mine
-                && !matches!(m.delivery, Delivery::Failed(_))
-                && (0..300_000).contains(&now.saturating_sub(m.timestamp_ms)))
-        });
+        let mut grouped = self
+            .timeline
+            .as_ref()
+            .and_then(|tl| tl.items.last())
+            .is_some_and(|v| messages::continues_header(v, now));
         let mut stack = col()
             .flex_none()
             .when(bubbles, |d| d.items_end())
@@ -1550,8 +1540,7 @@ impl Salve {
                 )
                 .size(px(if tight { 34. } else { 40. }))
                 .rounded_full()
-                .bg(rgb(SUN))
-                .text_color(rgb(INK)),
+                .bg(rgb(SUN)),
             ),
         )
     }

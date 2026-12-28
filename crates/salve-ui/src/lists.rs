@@ -8,6 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) struct Editor {
     initial: BTreeSet<RoomId>,
     selected: BTreeSet<RoomId>,
+    /// Rooms sent in earlier saves. A failed save may have changed any of them.
+    attempted: BTreeSet<RoomId>,
     submitted: Option<ChatList>,
 }
 
@@ -18,21 +20,19 @@ impl Editor {
         }
     }
 
-    fn changes(&self, list: ChatList) -> Command {
-        Command::EditChatList {
-            list,
-            add: self.selected.difference(&self.initial).cloned().collect(),
-            remove: self.initial.difference(&self.selected).cloned().collect(),
-        }
+    fn changes(&mut self, list: ChatList) -> Command {
+        let unsettled = |id: &&RoomId| !self.initial.contains(*id) || self.attempted.contains(*id);
+        let add: Vec<_> = self.selected.iter().filter(unsettled).cloned().collect();
+        let remove: Vec<_> =
+            self.initial.union(&self.attempted).filter(|id| !self.selected.contains(*id)).cloned().collect();
+        self.attempted.extend(add.iter().chain(&remove).cloned());
+        Command::EditChatList { list, add, remove }
     }
 }
 
 impl Salve {
-    fn list_choices(&self) -> impl Iterator<Item = &Room> {
-        self.rooms
-            .iter()
-            .map(Arc::as_ref)
-            .filter(|room| room.membership == Membership::Joined && self.list_chat(room))
+    fn list_choices(&self) -> impl Iterator<Item = &Arc<Room>> {
+        self.rooms.iter().filter(|room| room.membership == Membership::Joined && self.list_chat(room))
     }
 
     pub(super) fn active_chat_list(&self, list: &ChatList) -> Div {
@@ -150,7 +150,6 @@ impl Salve {
     ) {
         self.set(Field::Name, "", w, cx);
         self.set(Field::PaletteQuery, "", w, cx);
-        self.fields[&Field::PaletteQuery].update(cx, |i, cx| i.set_placeholder(self.t.search, w, cx));
         let initial: BTreeSet<_> = self
             .list_choices()
             .filter(|chat| list.is_some_and(|list| chat.lists.contains(list)))
@@ -160,7 +159,7 @@ impl Salve {
         if let Some(id) = room {
             selected.insert(id.clone());
         }
-        self.form.list = Editor { initial, selected, submitted: None };
+        self.form.list = Editor { initial, selected, ..Default::default() };
     }
 
     fn new_list(&self, cx: &App) -> Result<ChatList, String> {
@@ -187,11 +186,16 @@ impl Salve {
                 list
             }
         };
-        if self.form.list.initial == self.form.list.selected {
+        // The core rejects the whole change if it names a room we left since the failed attempt.
+        let mut attempted = std::mem::take(&mut self.form.list.attempted);
+        attempted.retain(|id| self.room(id).is_some_and(|room| room.membership == Membership::Joined));
+        self.form.list.attempted = attempted;
+        if self.form.list.attempted.is_empty() && self.form.list.initial == self.form.list.selected {
             return self.close(w, cx);
         }
         self.form.list.submitted = Some(list.clone());
-        self.submit_form(self.form.list.changes(list), w, cx);
+        let changes = self.form.list.changes(list);
+        self.submit_form(changes, w, cx);
     }
 
     pub(super) fn chat_list_saved(&mut self, w: &mut Window, cx: &mut Cx) {
@@ -242,9 +246,7 @@ impl Salve {
         let removing = n == 0 && list.is_some();
         let query = picker::fold(self.value(Field::PaletteQuery, cx).trim());
         let choices: Vec<_> = self
-            .rooms
-            .iter()
-            .filter(|room| room.membership == Membership::Joined && self.list_chat(room))
+            .list_choices()
             .filter(|room| query.is_empty() || picker::fold(&self.chat_title(room)).contains(&query))
             .cloned()
             .collect();
@@ -269,14 +271,14 @@ impl Salve {
             row()
                 .h(px(32.))
                 .child(self.hint(if n == 1 {
-                    t.selected_chat.to_owned()
+                    t.single_selected.to_owned()
                 } else {
                     t.selected_count.replace("{}", &n.to_string())
                 }))
                 .child(space())
                 .when(n > 0, |d| {
                     d.child(
-                        self.tool("x-circle", t.chat_list_clear, |s, _, _| s.form.list.selected.clear())
+                        self.tool("circle-x", t.chat_list_clear, |s, _, _| s.form.list.selected.clear())
                             .size(px(32.)),
                     )
                 }),
@@ -321,10 +323,26 @@ mod tests {
         for id in [&a, &b, &b, &c, &d, &d] {
             editor.toggle(id);
         }
-        let list = ChatList::new("Amigos").unwrap();
+        let list = ChatList::new("Friends").unwrap();
         assert_eq!(
             editor.changes(list.clone()),
             Command::EditChatList { list, add: vec![c], remove: vec![a] }
+        );
+    }
+
+    #[test]
+    fn a_retry_settles_every_room_from_the_failed_save() {
+        let mut editor = Editor::default();
+        let (a, b, c) = (RoomId::new("a"), RoomId::new("b"), RoomId::new("c"));
+        editor.initial.insert(c.clone());
+        editor.selected.extend([a.clone(), b.clone()]);
+        let list = ChatList::new("Friends").unwrap();
+        editor.changes(list.clone());
+        editor.toggle(&a);
+        editor.toggle(&c);
+        assert_eq!(
+            editor.changes(list.clone()),
+            Command::EditChatList { list, add: vec![b, c], remove: vec![a] }
         );
     }
 }

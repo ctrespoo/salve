@@ -49,11 +49,7 @@ impl Salve {
         let id = ThreadId { room: room.clone(), root: root.event.clone() };
         let t = self.t;
         let p = self.p;
-        let count = if entry.replies == 1 {
-            t.thread_one.into()
-        } else {
-            t.thread_count.replace("{}", &entry.replies.to_string())
-        };
+        let count = self.reply_count(entry.replies);
         let latest = entry
             .latest
             .as_ref()
@@ -169,26 +165,8 @@ impl Salve {
                     .children(entries.map(|entry| self.thread_card(room, entry))),
             );
         }
-        if pages.index() > 0 || pages.next.is_some() {
-            panel = panel.child(
-                row()
-                    .flex_wrap()
-                    .flex_none()
-                    .justify_between()
-                    .gap_1()
-                    .p_2()
-                    .when(pages.index() > 0, |d| {
-                        d.child(
-                            self.btn("arrow-left", t.threads_newer, |s, _, _| s.load_threads(Step::Previous)),
-                        )
-                    })
-                    .when(pages.next.is_some(), |d| {
-                        d.child(
-                            self.btn("arrow-right", t.threads_older, |s, _, _| s.load_threads(Step::Next)),
-                        )
-                    }),
-            );
-        }
-        panel
+        let labels = [t.threads_newer, t.threads_older];
+        let pager = self.pager(pages, labels, |s, step, _| s.load_threads(step));
+        panel.children(pager.map(|d| d.flex_none().gap_1().p_2()))
     }
 }

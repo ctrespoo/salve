@@ -24,7 +24,7 @@ fn secure_connection_reaches_the_server_and_reports_failure() {
     engine.connect(Connect {
         connection: ConnectionId("sfu".into()),
         url: format!("wss://127.0.0.1:{port}"),
-        token: "invalido".into(),
+        token: "invalid".into(),
         publish: true,
         encrypted: false,
     });

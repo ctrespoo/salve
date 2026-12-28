@@ -7,6 +7,7 @@ use crate::{
 use salve_api::{Failure, FailureKind, UpdateState, Updater};
 use salve_package::{HELPER, Installation, UpdateRequest};
 use std::{
+    ffi::OsString,
     path::Path,
     process::Command,
     sync::{
@@ -192,6 +193,7 @@ impl Updater for Updates {
             }
         };
         let root = &engine.installation.root;
+        let startup = engine.alone && !lock(&self.splash).done;
         let started = package::path(root, &release).and_then(|package| {
             package::verify(&package, &release)?;
             record_attempt(root, &release.version.to_string());
@@ -199,7 +201,7 @@ impl Updater for Updates {
                 package,
                 sha256: release.sha256,
                 process: std::process::id(),
-                args: std::env::args_os().skip(1).collect(),
+                args: relaunch_args(std::env::args_os().skip(1), startup),
             };
             Ok(Command::new(root.join(HELPER)).args(request.into_args()).current_dir(root).spawn()?)
         });
@@ -209,9 +211,17 @@ impl Updater for Updates {
             Err(error) => {
                 lock(&self.status).ready = None;
                 self.fail(failure(&error));
+                // The window opens with the current version, so a later restart is not part of startup.
+                self.skip_startup();
             }
         }
     }
+}
+
+/// A restart requested from the open window must bring it back, even if this launch went to the tray.
+/// The automatic restart during startup repeats the launch as it was.
+fn relaunch_args(args: impl Iterator<Item = OsString>, startup: bool) -> Vec<OsString> {
+    args.filter(|arg| startup || arg != "--background").collect()
 }
 
 fn record_attempt(root: &Path, version: &str) {
@@ -300,4 +310,16 @@ fn failure(error: &UpdateError) -> Failure {
         UpdateError::Storage(_) => FailureKind::Storage,
     };
     Failure::new(kind, error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_requested_restart_reopens_the_window() {
+        let args = || ["--background", "--other"].map(OsString::from).into_iter();
+        assert_eq!(relaunch_args(args(), true), args().collect::<Vec<_>>());
+        assert_eq!(relaunch_args(args(), false), [OsString::from("--other")]);
+    }
 }

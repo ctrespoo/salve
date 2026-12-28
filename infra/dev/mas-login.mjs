@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 export async function driveMas(page, user) {
-  const password = 'Senha-de-teste-bem-longa-123';
+  const password = 'A-much-longer-test-password-123';
   const values = { username: user, password, password_confirm: password, display_name: user };
   let registered = false;
   for (let step = 0; step < 12; step++) {

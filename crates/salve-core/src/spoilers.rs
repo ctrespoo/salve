@@ -8,22 +8,42 @@ use pulldown_cmark::{Event, Options, Parser, html::push_html};
 use salve_api::spoiler;
 
 pub(super) fn html(text: &str, link: impl Fn(&str) -> String) -> String {
-    let mut html = String::with_capacity(text.len());
+    // Parse the message once, so the words around a spoiler keep their place in the line. Meanwhile each
+    // spoiler is a token made of punctuation, like its bars. Its ends differ, so none can form between two.
+    let mut source = String::with_capacity(text.len());
+    let mut spans = Vec::new();
     let mut end = 0;
     for span in spoiler::ranges(text) {
-        fragment(&mut html, &link(&text[end..span.start]));
-        html.push_str("<span data-mx-spoiler=\"\">");
-        fragment(&mut html, &text[span.start + 2..span.end - 2]);
-        html.push_str("</span>");
+        let token = format!("\u{2e00}{}\u{2e01}", spans.len());
+        source.push_str(&text[end..span.start]);
+        source.push_str(&token);
+        spans.push((token, hide(&text[span.start + 2..span.end - 2])));
         end = span.end;
     }
-    fragment(&mut html, &link(&text[end..]));
+    source.push_str(&text[end..]);
+    let parsed = render(&link(&source));
+    let mut parsed = without_wrapper(&parsed).to_owned();
+    // A block tag closes an open paragraph, and the span with it, which would show the hidden words.
+    let blocks = ["<p>", "<ul>", "<ol", "<h", "<pre>", "<blockquote>"];
+    if spans.iter().any(|(_, span)| blocks.iter().any(|tag| span.contains(tag))) {
+        parsed = parsed.replace("<p>", "<div>").replace("</p>", "</div>");
+    }
+    let mut html = String::with_capacity(parsed.len());
+    for piece in parsed.split_inclusive('>') {
+        // A token inside a tag, such as a link title, stays: a span cannot live in an attribute.
+        let (words, tag) = piece.split_at(piece.find('<').unwrap_or(piece.len()));
+        let mut words = words.to_owned();
+        for (token, span) in &spans {
+            words = words.replace(token, span);
+        }
+        html.push_str(&words);
+        html.push_str(tag);
+    }
     html
 }
 
-/// Keep separating whitespace across span boundaries. Escape raw HTML so
-/// text pasted into the composer cannot end the disclosure early.
-fn fragment(out: &mut String, part: &str) {
+/// One spoiler with its surrounding whitespace. Paragraphs become line breaks so it stays a single span.
+fn hide(part: &str) -> String {
     fn spaces(out: &mut String, text: &str) {
         for ch in text.chars() {
             match ch {
@@ -35,21 +55,33 @@ fn fragment(out: &mut String, part: &str) {
     }
     let body = part.trim();
     let start = part.len() - part.trim_start().len();
-    spaces(out, &part[..start]);
-    if body.is_empty() {
-        return;
-    }
-    let parsed = Parser::new_ext(body, Options::ENABLE_STRIKETHROUGH).map(|event| match event {
+    let mut out = String::from("<span data-mx-spoiler=\"\">");
+    spaces(&mut out, &part[..start]);
+    out.push_str(without_wrapper(&render(body).replace("</p>\n<p>", "<br />\n<br />\n")));
+    spaces(&mut out, &part[start + body.len()..]);
+    out.push_str("</span>");
+    out
+}
+
+/// Keep line breaks and escape raw HTML, so pasted text cannot end a disclosure early.
+fn render(markdown: &str) -> String {
+    let parsed = Parser::new_ext(markdown, Options::ENABLE_STRIKETHROUGH).map(|event| match event {
         Event::SoftBreak => Event::HardBreak,
         Event::Html(text) | Event::InlineHtml(text) => Event::Text(text),
         other => other,
     });
     let mut html = String::new();
     push_html(&mut html, parsed);
-    let html = html.trim_end();
-    let inner = html.strip_prefix("<p>").and_then(|s| s.strip_suffix("</p>")).unwrap_or(html);
-    out.push_str(inner);
-    spaces(out, &part[start + body.len()..]);
+    html.truncate(html.trim_end().len());
+    html
+}
+
+/// Drop the wrapper of a lone paragraph.
+fn without_wrapper(html: &str) -> &str {
+    html.strip_prefix("<p>")
+        .and_then(|rest| rest.strip_suffix("</p>"))
+        .filter(|inner| !inner.contains("<p>"))
+        .unwrap_or(html)
 }
 
 pub(super) fn caption(text: &str) -> TextMessageEventContent {
@@ -107,7 +139,10 @@ pub(super) fn preview(kind: &MessageType) -> Option<String> {
     let mut found = false;
     while let Some(node) = pending.pop() {
         if let Some(text) = node.as_text() {
-            out.push_str(&text.borrow());
+            let text = text.borrow();
+            // The newline written after `<br />` would double the break.
+            let text = if out.ends_with('\n') { text.strip_prefix('\n').unwrap_or(&text) } else { &text };
+            out.push_str(text);
             continue;
         }
         let Some(element) = node.as_element() else { continue };
@@ -135,15 +170,50 @@ mod tests {
 
     #[test]
     fn surrounding_markdown_pasted_tags_and_multiple_hidden_phrases() {
-        let body = "**Final** ||Lia & Bia|| e ||</span>nada||.";
+        let body = "**Final** ||Lia & Bia|| and ||</span>nothing||.";
         let rendered = html(body, str::to_owned);
         assert!(rendered.contains("<strong>Final</strong> <span data-mx-spoiler=\"\">Lia &amp; Bia</span>"));
         assert_eq!(rendered.matches("</span>").count(), 2);
         let content = MessageType::text_html("unsafe fallback", rendered);
-        assert_eq!(preview(&content).as_deref(), Some("Final [Spoiler] e [Spoiler]."));
+        assert_eq!(preview(&content).as_deref(), Some("Final [Spoiler] and [Spoiler]."));
         let source = formatted::text(&content, Style::Markdown, &Names::new()).unwrap();
         assert!(source.contains("||Lia & Bia||"));
         assert_eq!(formatted::text(&content, Style::Plain, &Names::new()), preview(&content));
+    }
+
+    #[test]
+    fn a_spoiler_keeps_its_place_in_the_line() {
+        for (body, expected) in [
+            ("||Lia|| - 10 points", r#"<span data-mx-spoiler="">Lia</span> - 10 points"#),
+            ("**a ||b|| c**", r#"<strong>a <span data-mx-spoiler="">b</span> c</strong>"#),
+            ("Hi\n\nend ||x||", "<p>Hi</p>\n<p>end <span data-mx-spoiler=\"\">x</span></p>"),
+            ("||a\n\nb||", "<span data-mx-spoiler=\"\">a<br />\n<br />\nb</span>"),
+            // The digit between two spoilers must not read as a third token.
+            (
+                "||x|| ||a||0||b||",
+                r#"<span data-mx-spoiler="">x</span> <span data-mx-spoiler="">a</span>0<span data-mx-spoiler="">b</span>"#,
+            ),
+        ] {
+            assert_eq!(html(body, str::to_owned), expected, "{body}");
+        }
+        // A span inside an attribute would spill the hidden words into the message.
+        assert!(!html(r#"[a](https://x.y "||secret||")"#, str::to_owned).contains("secret"));
+    }
+
+    #[test]
+    fn a_hidden_block_cannot_escape_its_spoiler() {
+        for hidden in ["1984. secret", "- secret", "# secret", "> secret", "```\nsecret\n```"] {
+            let rendered = html(&format!("intro\n\n||{hidden}||"), str::to_owned);
+            let content = MessageType::text_html("fallback", rendered);
+            assert_eq!(preview(&content).as_deref(), Some("intro\n\n[Spoiler]"), "{hidden}");
+        }
+    }
+
+    #[test]
+    fn a_collapsed_preview_keeps_single_line_breaks() {
+        let rendered = html("one\ntwo ||x||", str::to_owned);
+        let content = MessageType::text_html("fallback", rendered);
+        assert_eq!(preview(&content).as_deref(), Some("one\ntwo [Spoiler]"));
     }
 
     #[test]

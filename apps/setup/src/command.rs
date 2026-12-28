@@ -4,7 +4,7 @@ use std::ffi::OsString;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Command {
-    /// Without arguments. Installs the attached package and opens the application.
+    /// Without a subcommand. Installs the attached package and, unless silent, opens the application.
     Install { silent: bool, desktop: bool },
     /// Started by the application to replace itself.
     Update(UpdateRequest),

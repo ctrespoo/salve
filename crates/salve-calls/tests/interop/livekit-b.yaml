@@ -1,4 +1,4 @@
-# Segundo SFU do teste local, para chamadas com mais de um servidor.
+# Second local test SFU, for calls that span more than one server.
 port: 17890
 bind_addresses: ["127.0.0.1"]
 rtc:

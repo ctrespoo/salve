@@ -1,6 +1,11 @@
 use crate::{CallOutcome, EventId, MediaId, RoomId, UserId};
 use std::sync::Arc;
 
+/// Control characters and bidirectional overrides, which can disguise displayed text.
+pub fn disguises_text(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
 /// A personal inbox list represented by a Matrix user tag (`u.*`).
 /// The label is case-sensitive. Other clients' tags must round-trip exactly.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -16,9 +21,7 @@ impl ChatList {
             || name.len() > Self::MAX_CHARS * 4
             || name.trim() != name
             || name.chars().count() > Self::MAX_CHARS
-            || name
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            || name.chars().any(disguises_text)
         {
             return None;
         }
@@ -189,6 +192,11 @@ impl RoomKind {
     pub fn is_notes(&self) -> bool {
         matches!(self, Self::Notes { .. })
     }
+
+    /// A conversation with one person or with the account itself.
+    pub fn is_personal(&self) -> bool {
+        matches!(self, Self::Direct { .. } | Self::Notes { .. })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -235,7 +243,6 @@ pub enum PreviewContent {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomCall {
-    pub started_ms: Option<i64>,
     pub participants: Arc<[RoomCallMember]>,
 }
 
@@ -251,7 +258,6 @@ pub struct RoomCallMember {
 pub struct Permissions {
     pub send: bool,
     pub invite: bool,
-    pub redact_others: bool,
     pub kick: bool,
     pub ban: bool,
     pub change_roles: bool,
@@ -296,9 +302,7 @@ impl ProfileStyle {
     pub fn valid_bio(bio: &str) -> bool {
         bio.len() <= 4 * Self::BIO_LIMIT
             && bio.chars().count() <= Self::BIO_LIMIT
-            && !bio
-                .chars()
-                .any(|c| c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+            && !bio.chars().any(disguises_text)
     }
 }
 
@@ -340,6 +344,13 @@ pub struct Community {
     pub permissions: Permissions,
     /// Ordered by the community's administrators.
     pub categories: Arc<[Category]>,
+}
+
+impl Community {
+    /// Whether any category lists this channel.
+    pub fn has_channel(&self, id: &RoomId) -> bool {
+        self.categories.iter().any(|category| category.channels.iter().any(|channel| channel.id == *id))
+    }
 }
 
 /// Administrative changes to the existing Matrix Space hierarchy. A missing
@@ -440,7 +451,7 @@ pub struct DefaultChannels {
 
 impl Default for DefaultChannels {
     fn default() -> Self {
-        Self { general: "geral".into(), announcements: "avisos".into(), voice: "Sala de voz".into() }
+        Self { general: "general".into(), announcements: "announcements".into(), voice: "Voice room".into() }
     }
 }
 
@@ -525,7 +536,7 @@ mod tests {
 
     #[test]
     fn chat_list_names_round_trip_without_truncation_or_control_characters() {
-        for name in ["", " ", " Pessoal", "Bola ", "\nBola", "a\u{202e}b", &"ç".repeat(33)] {
+        for name in ["", " ", " Personal", "Ball ", "\nBall", "a\u{202e}b", &"ç".repeat(33)] {
             assert!(ChatList::new(name).is_none(), "{name:?}");
         }
         for label in ["Família 🏡", "Study.group", "猫", &"💚".repeat(32)] {

@@ -117,7 +117,7 @@ impl Salve {
                 .child(icon("chevron-right", 14., p.sub)),
         )
     }
-    pub(super) fn entry(&self, _cx: &App) -> Div {
+    pub(super) fn entry(&self) -> Div {
         let p = self.p;
         let t = self.t;
         if matches!(self.session, SessionState::Restoring) {
@@ -238,12 +238,12 @@ impl Salve {
             );
         }
         match &self.session {
-            SessionState::SigningIn | SessionState::Restoring => {
-                form = form
-                    .child(self.hint(t.connecting))
-                    .when(matches!(self.session, SessionState::SigningIn), |d| {
-                        d.child(self.btn("", t.cancel, send(Command::CancelSignIn)))
-                    })
+            SessionState::SigningIn => {
+                form = form.child(self.hint(t.connecting)).child(self.btn(
+                    "",
+                    t.cancel,
+                    send(Command::CancelSignIn),
+                ))
             }
             _ => {
                 if let Some(provider) = &self.provider {
@@ -287,11 +287,7 @@ impl Salve {
                         form = form.child(login.h(px(if short { 44. } else { 50. })).text_size(px(16.)));
                     }
                     if !provider.password && !provider.browser {
-                        form = form.child(self.hint(if self.platform.external_login_only() {
-                            t.provider_oauth_required
-                        } else {
-                            t.provider_old
-                        }))
+                        form = form.child(self.hint(t.provider_oauth_required))
                     }
                     if !footer_signup {
                         form = form.child(signup())
@@ -378,7 +374,6 @@ impl Salve {
         if matches!(self.session, SessionState::SigningIn) {
             return col().gap_4().child(self.hint(t.loading)).child(self.btn("", t.cancel, Self::dismiss));
         }
-        let server = self.server.clone();
         let d = col().gap_5().child(self.hint(t.register_hint.replace("{}", &self.server)));
         let Some(provider) = &self.provider else {
             return d
@@ -401,15 +396,13 @@ impl Salve {
             Registration::Browser => d.child(self.hint(t.oauth_registration)).child(self.primary(
                 "external-link",
                 t.open_registration,
-                submit(Command::SignInWithBrowser { server, register: true }),
+                submit(Command::SignInWithBrowser { server: self.server.clone(), register: true }),
             )),
-            Registration::Form { needs_token } => {
-                let token = *needs_token;
-                d.child(self.field(Field::User, "user", t.username))
-                    .child(self.field(Field::Password, "lock-keyhole", t.password))
-                    .when(token, |d| d.child(self.field(Field::Token, "key-round", t.token)))
-                    .child(self.primary("user-plus", t.register, Self::register))
-            }
+            Registration::Form { needs_token } => d
+                .child(self.field(Field::User, "user", t.username))
+                .child(self.field(Field::Password, "lock-keyhole", t.password))
+                .when(*needs_token, |d| d.child(self.field(Field::Token, "key-round", t.token)))
+                .child(self.primary("user-plus", t.register, Self::register)),
         }
         .child(self.advanced_login(ProviderFlow::Register))
     }

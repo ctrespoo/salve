@@ -220,12 +220,7 @@ impl Salve {
                             self.send(Command::DiscoverProvider { server: self.server.clone() })
                         }
                         if self.provider.as_ref().is_some_and(|p| p.password) && self.dialog.is_none() {
-                            let field = if self.text(Field::User, cx).is_empty() {
-                                Field::User
-                            } else {
-                                Field::Password
-                            };
-                            self.focus_field(field, w, cx)
+                            self.focus_login(w, cx)
                         }
                         self.error = reason.map(|v| v.kind).filter(|_| !self.unreadable_session)
                     }
@@ -427,7 +422,7 @@ impl Salve {
                     } else if let Some(old) = self.timeline.as_ref() {
                         let before = old.items.len();
                         let after = t.items.len();
-                        let older = after > before && prepended(old, &t);
+                        let older = prepended(old, &t);
                         if self.desk.scrolled && t.focus.is_none() && after > before && !older {
                             self.desk.below += t.items[before..]
                                 .iter()
@@ -727,10 +722,6 @@ impl Salve {
                         Pending::Change(change) => {
                             self.desk.rejected = Some((change, f.kind, self.platform.now_ms() + 6500))
                         }
-                        Pending::Forward => {
-                            self.desk.rejected =
-                                Some((Mutation::Forward, f.kind, self.platform.now_ms() + 6500))
-                        }
                         Pending::Page(room, forward) => {
                             if let Some(t) = self.timeline.as_mut().filter(|t| t.room == room)
                                 && self
@@ -773,6 +764,9 @@ impl Salve {
                             self.error = Some(f.kind)
                         }
                         Pending::JoinCall(room) => {
+                            if self.watch_user.as_ref().is_some_and(|(wanted, _)| *wanted == room) {
+                                self.watch_user = None;
+                            }
                             if self.desk.leaving.is_some() {
                                 return;
                             }
@@ -792,7 +786,10 @@ impl Salve {
                                 && matches!(&self.desk.jump,Some(Jump::Requested(id)) if *id==event)
                             {
                                 self.desk.jump = None;
-                                self.error = Some(f.kind)
+                                // Sending or navigating cancels a pending jump.
+                                if f.kind != FailureKind::Cancelled {
+                                    self.error = Some(f.kind)
+                                }
                             }
                         }
                         Pending::Voice(room, rec, reply) => {
@@ -862,7 +859,6 @@ impl Salve {
         self.unanswered = None;
         self.stream_ended = false;
         self.filter = Filter::All;
-        self.set(Field::Search, "", w, cx);
         self.chat = None;
         self.community = None;
         self.page = Page::Chat;
@@ -895,14 +891,17 @@ impl Salve {
         }
     }
 
+    fn focus_login(&self, w: &mut Window, cx: &mut App) {
+        let field = if self.text(Field::User, cx).is_empty() { Field::User } else { Field::Password };
+        self.focus_field(field, w, cx)
+    }
+
     // The community link may arrive one sync after the room.
     pub(super) fn destination_ready(&self, id: &RoomId, parent: Option<&RoomId>) -> bool {
         if let Some(parent) = parent {
             return self.room(id).is_some_and(|r| {
                 matches!(r.kind, RoomKind::Text | RoomKind::Announcements | RoomKind::Voice)
-            }) && self
-                .space(parent)
-                .is_some_and(|s| s.categories.iter().any(|cat| cat.channels.iter().any(|c| c.id == *id)));
+            }) && self.space(parent).is_some_and(|s| s.has_channel(id));
         }
         self.room(id).is_some_and(|r| r.membership == Membership::Joined)
             || self.space(id).is_some_and(|s| s.membership == Membership::Joined)
@@ -973,6 +972,10 @@ impl Salve {
                     && self.chat.as_ref() == Some(&room)
                     && n == self.desk.query_id
                 {
+                    // Pins arrive as the whole set, replacing what a reload left on screen.
+                    if self.desk.pane == Some(Pane::Pins) {
+                        self.desk.results.clear();
+                    }
                     let start = self.desk.results.len();
                     self.desk.results.extend(found.items.iter().cloned());
                     if let Some(t) = self.timeline.as_ref().filter(|t| t.room == room) {
@@ -1037,7 +1040,7 @@ impl Salve {
                 {
                     self.desk.paging = None
                 }
-                Pending::Forward => {
+                Pending::Change(Mutation::Forward) => {
                     self.desk.notice = Some((ActionNotice::Forwarded, self.platform.now_ms() + 2200));
                 }
                 Pending::SendContact(room) => {
@@ -1046,7 +1049,6 @@ impl Salve {
                     }
                     self.desk.notice = Some((ActionNotice::ContactQueued, self.platform.now_ms() + 2000));
                 }
-                Pending::Recovery if matches!(self.dialog, Some(Dialog::Recover)) => self.close(w, cx),
                 Pending::Pin(id) if self.chat.as_ref() == Some(&id) && self.desk.pane == Some(Pane::Pins) => {
                     self.load_pins(id)
                 }
@@ -1066,9 +1068,7 @@ impl Salve {
                     && self.dialog.is_none()
                     && matches!(self.session, SessionState::SignedOut { .. })
                 {
-                    let next =
-                        if self.text(Field::User, cx).is_empty() { Field::User } else { Field::Password };
-                    self.focus_field(next, w, cx);
+                    self.focus_login(w, cx);
                 }
                 self.provider = Some(p);
                 if matches!(self.dialog, Some(Dialog::Register)) {
@@ -1113,10 +1113,7 @@ impl Salve {
                         _ => return,
                     };
                     self.community = parent.or_else(|| {
-                        self.communities
-                            .iter()
-                            .find(|s| s.categories.iter().any(|cat| cat.channels.iter().any(|c| c.id == id)))
-                            .map(|s| s.id.clone())
+                        self.communities.iter().find(|s| s.has_channel(&id)).map(|s| s.id.clone())
                     });
                     self.open_chat(id, w, cx);
                     if let Some(event) = event {
@@ -1224,7 +1221,7 @@ impl Salve {
                     .replace("{size}", &chat::file_size(max_bytes));
             }
             FileTooLarge { limit_bytes: Some(n) } => {
-                return format!("{} {:.1} MB", t.too_large, n as f64 / 1e6);
+                return format!("{} {}", t.too_large, chat::file_size(n));
             }
             FileTooLarge { limit_bytes: None } => t.too_large,
             WrongRecoveryKey => t.wrong_key,
@@ -1241,6 +1238,7 @@ impl Salve {
             ShareLost => t.share_lost,
             ConnectionLost => t.lost,
             OpenedElsewhere => t.moved_detail,
+            OpenInAnotherTab => t.other_tab,
             ServerUnavailable => t.server_down,
             Storage => t.storage,
             Unexpected => t.unexpected,

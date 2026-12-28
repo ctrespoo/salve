@@ -37,7 +37,6 @@ pub enum Command {
         status: Option<Arc<str>>,
     },
 
-    // Account
     SetDisplayName(Arc<str>),
     /// Fetch this account's decorations only when editing the public profile.
     LoadProfileStyle,
@@ -49,7 +48,6 @@ pub enum Command {
         name: Arc<str>,
     },
 
-    // Security
     /// Refresh sessions and recovery status after using a provider's website.
     RefreshSecurity,
     /// Revoke another session owned by this Matrix account. Call with no
@@ -73,7 +71,6 @@ pub enum Command {
         key: Secret,
     },
 
-    // People and rooms
     /// Returns `Outcome::People`.
     FindPeople {
         query: Arc<str>,
@@ -235,7 +232,6 @@ pub enum Command {
         user: UserId,
     },
 
-    // Messages
     /// Restore the local drafts for the current account's joined rooms.
     LoadTextDrafts,
     /// Save an unsent message on this device. An empty body clears the draft.
@@ -430,7 +426,6 @@ pub enum Command {
     /// Returns `Outcome::Media`.
     LoadMedia(MediaId),
 
-    // Calls
     /// Set `ring` to alert other participants. Joining a voice channel is silent.
     JoinCall {
         room: RoomId,

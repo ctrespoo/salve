@@ -56,7 +56,7 @@ The command creates `update.key` and `update.pub` and refuses to replace either.
 ## Prepare and review a version
 
 1. Choose a plain `major.minor.patch` workspace version greater than the last stable version. Refresh `Cargo.lock` and the [third-party notices](../THIRD_PARTY.md) if dependencies changed. Review license files, installation size, feature availability and known limitations. Use the [testing checklist](product.md).
-2. Build and inspect both outputs. With neither `-Draft` nor `-TestPackage`, the release script signs local files only. Its default output is `dist/github/v<version>/`.
+2. Build and inspect both outputs. With neither `-Draft` nor `-TestPackage`, the release script signs local files only. Its default output is `dist/github/v<version>/`. Add `-Notes <file>` to put a UTF-8 text file in the signed feed. Settings shows it as plain text before the restart.
 3. Commit the intended source and confirm that the release commit exists on the intended GitHub repository. Review the staged files with `git status`. Keep personal data, debug logs, access tokens, signing keys and generated bundles out of the commit.
 
 ```powershell

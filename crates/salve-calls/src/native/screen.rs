@@ -21,10 +21,15 @@ use std::{
 use windows::{
     Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind},
     Security::Authorization::AppCapabilityAccess::{AppCapability, AppCapabilityAccessStatus as Access},
+    Win32::Graphics::Direct3D11::{
+        D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext,
+        ID3D11Texture2D,
+    },
     core::HSTRING,
 };
 use windows_capture::{
-    capture::{Context, GraphicsCaptureApiHandler},
+    capture::{CaptureControlError, Context, GraphicsCaptureApiError, GraphicsCaptureApiHandler},
+    d3d11::StagingTexture,
     frame::Frame as CapturedFrame,
     graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
     monitor::Monitor,
@@ -45,11 +50,10 @@ use windows_sys::Win32::{
         },
     },
     Storage::Xps::PrintWindow,
-    UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow},
+    UI::WindowsAndMessaging::{
+        GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow, PW_RENDERFULLCONTENT,
+    },
 };
-
-/// Include GPU-rendered content (`PW_RENDERFULLCONTENT`).
-const PW_RENDERFULLCONTENT: u32 = 2;
 
 /// Maximum outgoing frame rate.
 pub(super) const FPS: u32 = 60;
@@ -206,19 +210,19 @@ pub(super) fn sources() -> Result<Vec<ShareSource>, Failure> {
     Ok(screens.chain(windows).collect())
 }
 
-/// Downsample a BGRA thumbnail with `stride` bytes per row using nearest-neighbor sampling.
-fn shrink(data: &[u8], stride: usize, size: (u32, u32), max_width: u32, bgra: &mut Vec<u8>) -> (u32, u32) {
-    let width = max_width.min(size.0).max(1);
-    let height = (size.1 * width / size.0.max(1)).max(1);
-    bgra.clear();
+/// Downsample a BGRA bitmap to a thumbnail using nearest-neighbor sampling.
+fn shrink(data: &[u8], size: (u32, u32)) -> Frame {
+    let width = THUMBNAIL_WIDTH.min(size.0);
+    let height = (size.1 * width / size.0).max(1);
+    let mut bgra = Vec::new();
     for y in 0..height {
-        let row = (y * size.1 / height) as usize * stride;
+        let row = (y * size.1 / height) as usize * size.0 as usize * 4;
         for x in 0..width {
             let pixel = row + (x * size.0 / width) as usize * 4;
             bgra.extend_from_slice(&[data[pixel], data[pixel + 1], data[pixel + 2], 255]);
         }
     }
-    (width, height)
+    Frame { width, height, bgra: bgra.into(), sequence: 1 }
 }
 
 /// Render into a BGRA bitmap at the requested size using GDI to avoid waiting for a full capture session's
@@ -251,9 +255,7 @@ fn gdi_frame(width: i32, height: i32, draw: impl FnOnce(HDC) -> bool) -> Option<
                 let size = (width as u32, height as u32);
                 let data =
                     std::slice::from_raw_parts(bits.cast::<u8>(), size.0 as usize * size.1 as usize * 4);
-                let mut bgra = Vec::new();
-                let (width, height) = shrink(data, size.0 as usize * 4, size, THUMBNAIL_WIDTH, &mut bgra);
-                frame = Some(Frame { width, height, bgra: bgra.into(), sequence: 1 });
+                frame = Some(shrink(data, size));
             }
             SelectObject(context, previous);
         }
@@ -344,18 +346,22 @@ type Shared = Arc<Mutex<Latest>>;
 struct Flags {
     runtime: tokio::runtime::Handle,
     title: Arc<str>,
-    started: Started,
+    started: Option<Started>,
     latest: Shared,
     closed: Arc<AtomicBool>,
 }
 
 struct Handler {
     flags: Flags,
-    started: Option<Started>,
     source: Option<NativeVideoSource>,
     full: Option<I420Buffer>,
     clock: Instant,
     due: Instant,
+    /// Also used by `flush`; the handler mutex keeps the immediate context on one thread at a time.
+    device_context: ID3D11DeviceContext,
+    /// The last frame skipped by the rate limit, kept on the GPU. It is unsent while `pending`.
+    skipped: Option<StagingTexture>,
+    pending: bool,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
@@ -363,10 +369,17 @@ impl GraphicsCaptureApiHandler for Handler {
     type Error = Failure;
 
     fn new(context: Context<Flags>) -> Result<Self, Failure> {
-        let mut flags = context.flags;
-        let started = std::mem::replace(&mut flags.started, Box::new(|_, _| {}));
         let now = Instant::now();
-        Ok(Self { flags, started: Some(started), source: None, full: None, clock: now, due: now })
+        Ok(Self {
+            flags: context.flags,
+            source: None,
+            full: None,
+            clock: now,
+            due: now,
+            device_context: context.device_context,
+            skipped: None,
+            pending: false,
+        })
     }
 
     fn on_frame_arrived(
@@ -374,20 +387,85 @@ impl GraphicsCaptureApiHandler for Handler {
         frame: &mut CapturedFrame,
         _: InternalCaptureControl,
     ) -> Result<(), Failure> {
-        // Displays running at 120 Hz or faster can produce more frames than we send.
-        let period = Duration::from_secs(1) / FPS;
-        if Instant::now() + period / 4 < self.due {
-            return Ok(());
-        }
-        self.due = (self.due + period).max(Instant::now());
         let size = (frame.width() & !1, frame.height() & !1);
         if size.0 == 0 || size.1 == 0 {
             return Ok(());
         }
+        if self.early() {
+            return self.keep(frame.device(), frame.as_raw_texture(), *frame.desc());
+        }
         let mut buffer = frame.buffer().map_err(failure)?;
         let stride = buffer.row_pitch();
-        let data = buffer.as_raw_buffer();
-        // Reallocate the buffer only on a window resize.
+        self.send(buffer.as_raw_buffer(), stride, size);
+        Ok(())
+    }
+
+    fn on_closed(&mut self) -> Result<(), Failure> {
+        self.flags.closed.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl Handler {
+    /// Displays running at 120 Hz or faster can produce more frames than we send.
+    fn early(&self) -> bool {
+        Instant::now() + Duration::from_secs(1) / FPS / 4 < self.due
+    }
+
+    /// Keep a frame that exceeds the frame rate. Copying it on the GPU avoids reading back skipped frames.
+    fn keep(
+        &mut self,
+        device: &ID3D11Device,
+        texture: &ID3D11Texture2D,
+        desc: D3D11_TEXTURE2D_DESC,
+    ) -> Result<(), Failure> {
+        // Reallocate the texture only on a window resize.
+        let staging = match self.skipped.take() {
+            Some(staging) if (staging.desc().Width, staging.desc().Height) == (desc.Width, desc.Height) => {
+                staging
+            }
+            _ => StagingTexture::new(device, desc.Width, desc.Height, desc.Format).map_err(failure)?,
+        };
+        // SAFETY: Both textures belong to `device` and have the same size and format. Flushing submits the
+        // copy before the frame pool reuses the source.
+        unsafe {
+            self.device_context.CopyResource(staging.texture(), texture);
+            self.device_context.Flush();
+        }
+        self.skipped = Some(staging);
+        self.pending = true;
+        Ok(())
+    }
+
+    /// Send the kept frame once due. A source that stops changing produces no further frames.
+    fn flush(&mut self) -> Result<(), Failure> {
+        if !self.pending || self.early() {
+            return Ok(());
+        }
+        let Some(staging) = self.skipped.take() else {
+            return Ok(());
+        };
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: A staging texture is CPU-readable and `mapped` is a valid output.
+        unsafe { self.device_context.Map(staging.texture(), 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .map_err(failure)?;
+        let desc = staging.desc();
+        let size = (desc.Width & !1, desc.Height & !1);
+        let length = mapped.RowPitch as usize * size.1 as usize;
+        // SAFETY: The mapping holds `RowPitch` bytes for each row until `Unmap`.
+        let data = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), length) };
+        self.send(data, mapped.RowPitch, size);
+        // SAFETY: This unmaps the subresource mapped above, after the last use of `data`.
+        unsafe { self.device_context.Unmap(staging.texture(), 0) };
+        self.skipped = Some(staging);
+        Ok(())
+    }
+
+    fn send(&mut self, data: &[u8], stride: u32, size: (u32, u32)) {
+        // A newer frame replaces any kept one.
+        self.pending = false;
+        self.due = (self.due + Duration::from_secs(1) / FPS).max(Instant::now());
+        // Only downscaling keeps this buffer. At source size it moves into the outgoing frame.
         let mut i420 = match self.full.take() {
             Some(buffer) if (buffer.width(), buffer.height()) == size => buffer,
             _ => I420Buffer::new(size.0, size.1),
@@ -417,7 +495,7 @@ impl GraphicsCaptureApiHandler for Handler {
         let _runtime = self.flags.runtime.enter();
         let source = self.source.get_or_insert_with(|| {
             let source = NativeVideoSource::new(VideoResolution { width, height }, true);
-            if let Some(started) = self.started.take() {
+            if let Some(started) = self.flags.started.take() {
                 started(source.clone(), Arc::clone(&self.flags.title));
             }
             source
@@ -429,12 +507,6 @@ impl GraphicsCaptureApiHandler for Handler {
         latest.frame = Some((source.clone(), Arc::new(video)));
         latest.sequence = latest.sequence.wrapping_add(1);
         latest.sent = Some(Instant::now());
-        Ok(())
-    }
-
-    fn on_closed(&mut self) -> Result<(), Failure> {
-        self.flags.closed.store(true, Ordering::Relaxed);
-        Ok(())
     }
 }
 
@@ -474,7 +546,7 @@ fn run(
     let flags = |title: Arc<str>| Flags {
         runtime,
         title,
-        started,
+        started: Some(started),
         latest: Arc::clone(&latest),
         closed: Arc::clone(&closed),
     };
@@ -502,6 +574,7 @@ fn run(
     }
     .map_err(failure)?;
 
+    let handler = control.callback();
     let began = Instant::now();
     let mut shown = None;
     let mut due = began;
@@ -518,7 +591,18 @@ fn run(
             break Err(Failure::new(FailureKind::ShareSourceClosed, "The shared source closed"));
         }
         if control.is_finished() {
-            break Err(failure("Capture stopped"));
+            // The capture thread's own error explains why it ended.
+            return Err(match control.wait() {
+                Err(CaptureControlError::GraphicsCaptureApiError(
+                    GraphicsCaptureApiError::FrameHandlerError(error),
+                )) => error,
+                Err(error) => failure(error),
+                Ok(()) => failure("Capture stopped"),
+            });
+        }
+        let flushed = handler.lock().flush();
+        if let Err(error) = flushed {
+            break Err(error);
         }
         // A static source produces no new frames. Resend one for late subscribers.
         let mut last = latest.lock().unwrap_or_else(PoisonError::into_inner);
@@ -627,6 +711,11 @@ fn settings<T: TryInto<GraphicsCaptureItemType>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::{
+        Direct3D::D3D_DRIVER_TYPE_WARP,
+        Direct3D11::{D3D11_SDK_VERSION, D3D11CreateDevice},
+        Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+    };
 
     #[test]
     fn the_capture_border_is_optional_only_with_windows_permission() {
@@ -747,6 +836,63 @@ mod tests {
         eprintln!("Preview {size:?}, {samples} new frames in 4 seconds, blue range {colors:?}");
         assert!(size.0 >= 1200 && size.1 >= 690);
         assert!(samples >= 12 && colors.0 < 40 && colors.1 > 210);
+    }
+
+    /// A WARP device, which also exists on machines without a GPU.
+    fn software_device() -> (ID3D11Device, ID3D11DeviceContext) {
+        let (mut device, mut context) = (None, None);
+        // SAFETY: WARP takes no adapter or software module, and both outputs are valid.
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                Default::default(),
+                Default::default(),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        }
+        .unwrap();
+        (device.unwrap(), context.unwrap())
+    }
+
+    #[test]
+    fn a_frame_skipped_by_the_rate_limit_is_sent_once_due() {
+        let (device, device_context) = software_device();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let latest = Shared::default();
+        let now = Instant::now();
+        let flags = Flags {
+            runtime: runtime.handle().clone(),
+            title: Arc::from(""),
+            started: None,
+            latest: Arc::clone(&latest),
+            closed: Arc::default(),
+        };
+        let mut handler = Handler {
+            flags,
+            source: None,
+            full: None,
+            clock: now,
+            due: now,
+            device_context,
+            skipped: None,
+            pending: false,
+        };
+        let sequence = || latest.lock().unwrap().sequence;
+        let frame = StagingTexture::new(&device, 16, 16, DXGI_FORMAT_B8G8R8A8_UNORM).unwrap();
+        handler.send(&[0; 16 * 16 * 4], 64, (16, 16));
+        handler.due = Instant::now() + Duration::from_secs(60);
+        handler.keep(&device, frame.texture(), frame.desc()).unwrap();
+        handler.flush().unwrap();
+        assert_eq!(sequence(), 1);
+        handler.due = Instant::now();
+        handler.flush().unwrap();
+        handler.flush().unwrap();
+        assert_eq!(sequence(), 2);
     }
 
     #[test]

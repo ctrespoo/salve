@@ -83,6 +83,8 @@ pub enum FailureKind {
     ServerUnavailable,
     /// This device joined the same call from another window.
     OpenedElsewhere,
+    /// Another browser tab already holds this account.
+    OpenInAnotherTab,
     Storage,
     Unexpected,
 }

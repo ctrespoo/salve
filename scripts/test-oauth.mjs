@@ -3,15 +3,14 @@
 import { strict as assert } from 'node:assert';
 import { randomBytes } from 'node:crypto';
 import { driveMas } from '../infra/dev/mas-login.mjs';
-import { base, chromium, server } from './test-server.mjs';
+import { base, launch, server } from './test-server.mjs';
 import { eventually } from './test-matrix.mjs';
 
 const homeserver = 'http://localhost:18009';
 const issuer = 'http://localhost:18090';
 const app = new URL('web/', base);
 const user = 'webtest' + randomBytes(7).toString('hex');
-const browser = await chromium.launch({channel:process.env.BROWSER_CHANNEL || 'msedge',headless:true,
-  args:['--enable-unsafe-swiftshader','--disable-features=Vulkan','--mute-audio']});
+const browser = await launch('--enable-unsafe-swiftshader','--disable-features=Vulkan','--mute-audio');
 try {
   const context = await browser.newContext({ locale:'en-US', reducedMotion:'reduce', viewport:{width:1280,height:800} });
   const allowed = new Set([app.origin, homeserver, issuer]);

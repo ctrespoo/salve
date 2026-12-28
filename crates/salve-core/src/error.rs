@@ -40,6 +40,9 @@ pub(crate) fn kind(error: &Error) -> FailureKind {
 
 /// Treat a 5xx or malformed response as a provider error. Connectivity may still be working.
 pub(crate) fn http_kind(error: &HttpError) -> FailureKind {
+    if let HttpError::Cached(inner) = error {
+        return http_kind(inner);
+    }
     if let Some(response) = error.as_client_api_error() {
         return if response.status_code.is_server_error() {
             FailureKind::ServerUnavailable
@@ -85,8 +88,18 @@ fn api_kind(kind: &ErrorKind) -> FailureKind {
 
 #[cfg(test)]
 mod tests {
-    use super::retry_seconds;
-    use std::time::Duration;
+    use super::{http_kind, retry_seconds};
+    use matrix_sdk::{HttpError, ruma::api::error::FromHttpResponseError};
+    use salve_api::FailureKind;
+    use std::{sync::Arc, time::Duration};
+
+    #[test]
+    fn cached_errors_keep_the_kind_of_their_cause() {
+        let malformed = serde_json::from_str::<()>("x").unwrap_err();
+        let cause = FromHttpResponseError::Deserialization(malformed.into());
+        let cached = HttpError::Cached(Arc::new(HttpError::Api(Box::new(cause))));
+        assert_eq!(http_kind(&cached), FailureKind::ServerUnavailable);
+    }
 
     #[test]
     fn retry_after_never_rounds_down() {

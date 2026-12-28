@@ -15,14 +15,7 @@ fn application(target: &str) -> bool {
     matches!(
         target.split("::").next(),
         Some(
-            "salve"
-                | "salve_desktop"
-                | "salve_core"
-                | "salve_api"
-                | "salve_calls"
-                | "salve_ui"
-                | "salve_update"
-                | "salve_i18n"
+            "salve" | "salve_core" | "salve_api" | "salve_calls" | "salve_ui" | "salve_update" | "salve_i18n"
         )
     )
 }
@@ -58,13 +51,12 @@ impl Rotating {
         if self.written + line.len() as u64 > self.limit && self.written > 0 {
             self.rotate();
         }
-        if self.file.is_none() {
-            self.file = Some(OpenOptions::new().create(true).append(true).open(&self.path)?);
-        }
-        if let Some(file) = &mut self.file {
-            file.write_all(line.as_bytes())?;
-            self.written += line.len() as u64;
-        }
+        let file = match &mut self.file {
+            Some(file) => file,
+            None => self.file.insert(OpenOptions::new().create(true).append(true).open(&self.path)?),
+        };
+        file.write_all(line.as_bytes())?;
+        self.written += line.len() as u64;
         Ok(())
     }
 

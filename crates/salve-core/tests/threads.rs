@@ -4,7 +4,7 @@
 mod support;
 
 use salve_api::*;
-use support::{Device, State, register, say, see};
+use support::{Device, State, join_and_open, register, say, see, sign_in};
 
 fn thread_message(state: &State, id: &ThreadId, expected: &str) -> Option<Message> {
     state.threads.get(id)?.items.iter().find_map(|item| {
@@ -49,12 +49,7 @@ fn encrypted_threads_preserve_the_main_timeline_and_reject_stale_actions() {
     let (mut leo, other) = register("thread-leo", &format!("leo{tag}"));
     let room =
         ana.room(Command::CreateGroup { name: "Rooftop".into(), invite: vec![other.user_id], avatar: None });
-    leo.wait("invited", |s| s.room(&room).map(|_| ()));
-    leo.ok(Command::Join(room.clone()));
-    for client in [&mut ana, &mut leo] {
-        client.wait("joined", |s| (s.room(&room)?.member_count == 2).then_some(()));
-        client.ok(Command::OpenTimeline(room.clone()));
-    }
+    join_and_open(&mut ana, &mut leo, &room);
     say(&mut ana, &room, "Where shall we meet?");
     say(&mut ana, &room, "Who is bringing food?");
     let first =
@@ -141,13 +136,7 @@ fn thread_pages_keep_order_and_do_not_reopen_after_close() {
     let user = format!("discussion{tag}");
     let (mut reader, _) = register("reader", &user);
     let mut writer = support::Raw::login(&user);
-    let created = support::request(
-        "POST",
-        "/createRoom",
-        &writer.token,
-        &json!({"preset": "private_chat", "name": "Book club"}),
-    );
-    let room = RoomId::new(created["room_id"].as_str().unwrap());
+    let room = writer.create_room(&json!({"preset": "private_chat", "name": "Book club"}));
     let root = writer.text(&room, "What are we reading?");
     let thread = ThreadId { room: room.clone(), root };
     let mut previous = thread.root.clone();
@@ -230,13 +219,7 @@ fn older_threads_open_without_replacing_the_main_history() {
     let user = format!("topics{tag}");
     drop(register("topics", &user));
     let mut writer = support::Raw::login(&user);
-    let created = support::request(
-        "POST",
-        "/createRoom",
-        &writer.token,
-        &json!({"preset": "private_chat", "name":"Cinema"}),
-    );
-    let room = RoomId::new(created["room_id"].as_str().unwrap());
+    let room = writer.create_room(&json!({"preset": "private_chat", "name":"Cinema"}));
     let mut roots = Vec::new();
     for i in 0..21 {
         let root = writer.text(&room, &format!("Film {i}"));
@@ -255,14 +238,7 @@ fn older_threads_open_without_replacing_the_main_history() {
     }
     // A device online throughout setup would already have the roots in its
     // live cache. This new device must get to them via the list instead.
-    let mut reader = Device::start("late", &support::data_dir("late"));
-    reader.ok(Command::SignInWithPassword {
-        server: support::server(),
-        user: user.as_str().into(),
-        password: Secret::new(support::PASSWORD),
-    });
-    reader.signed_in();
-    reader.online();
+    let (mut reader, _) = sign_in("late", &user);
     reader.wait("room", |s| s.room(&room).map(|_| ()));
     reader.ok(Command::OpenTimeline(room.clone()));
     see(&mut reader, &room, "In the lobby 54");

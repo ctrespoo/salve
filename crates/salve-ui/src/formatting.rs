@@ -1,5 +1,6 @@
 //! Edit the same Markdown that is sent to Matrix. Input ranges are UTF-8 bytes.
 use super::*;
+use gpui_kit::{base::input::InputBaseState, component::input::InputModeKind};
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,6 +86,25 @@ impl Inline {
             select: start + inset..end + inset,
         })
     }
+
+    // One atomic replace, so Undo restores the original text.
+    fn apply<M: InputModeKind>(
+        self,
+        input: &mut InputBaseState<M>,
+        w: &mut Window,
+        cx: &mut Context<InputBaseState<M>>,
+    ) {
+        if input.is_composing() {
+            return;
+        }
+        let selection = input.selected_range();
+        let reversed = input.is_selection_reversed();
+        let Some(change) = self.change(&input.value(), selection) else { return };
+        input.focus(w, cx);
+        input.set_selected_range(change.range, cx);
+        input.replace(change.insert, w, cx);
+        input.set_selected_range_with_direction(change.select, reversed, cx);
+    }
 }
 
 impl Salve {
@@ -112,34 +132,10 @@ impl Salve {
     }
 
     fn apply_style(&self, thread: bool, style: Inline, w: &mut Window, cx: &mut Cx) {
-        // The single-line input and textarea have distinct GPUI state types.
-        // Use one atomic replace so Undo restores the original text.
         if thread {
-            self.fields[&Field::ThreadReply].update(cx, |input, cx| {
-                if input.is_composing() {
-                    return;
-                }
-                let selection = input.selected_range();
-                let reversed = input.is_selection_reversed();
-                let Some(change) = style.change(&input.value(), selection) else { return };
-                input.focus(w, cx);
-                input.set_selected_range(change.range, cx);
-                input.replace(change.insert, w, cx);
-                input.set_selected_range_with_direction(change.select, reversed, cx);
-            });
+            self.fields[&Field::ThreadReply].update(cx, |input, cx| style.apply(input, w, cx));
         } else {
-            self.composer.update(cx, |input, cx| {
-                if input.is_composing() {
-                    return;
-                }
-                let selection = input.selected_range();
-                let reversed = input.is_selection_reversed();
-                let Some(change) = style.change(&input.value(), selection) else { return };
-                input.focus(w, cx);
-                input.set_selected_range(change.range, cx);
-                input.replace(change.insert, w, cx);
-                input.set_selected_range_with_direction(change.select, reversed, cx);
-            });
+            self.composer.update(cx, |input, cx| style.apply(input, w, cx));
         }
     }
 

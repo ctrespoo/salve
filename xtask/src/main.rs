@@ -17,10 +17,10 @@ cargo run -p xtask -- <command> [arguments]
   check-key --key <update.key> --pubkey <key|file>
   sign --key <update.key> --feed <update.win.json> --app <id> [--pubkey <key|file>]
   verify --feed <update.win.json> --pubkey <key|file> --app <id>
-      Also checks the package next to the feed, if present.
+      Also checks the package, which must be next to the feed.
   check-version --version <x.y.z> [--published <x.y.z>]
-  pack --dir <application> --setup <salve-setup.exe> --app <id> --version <x.y.z> --exe <name.exe> --out <directory>
-      Create the installer, the update package and its unsigned feed.
+  pack --dir <application> --setup <salve-setup.exe> --app <id> --version <x.y.z> --exe <name.exe> --out <directory> [--notes <file>]
+      Create the installer, the update package and its unsigned feed. The app shows the notes before restarting.
   icons
       Regenerate PNG and ICO files from the brand SVGs. Requires --features icons.
 ";

@@ -3,8 +3,6 @@
 Maintainer tool only. Run from a checkout with Rust, Python 3.10+ and the JS
 bridge installed. Release and contributor builds use the checked-in outputs.
 """
-from __future__ import annotations
-
 import argparse
 import json
 from pathlib import Path
@@ -14,6 +12,8 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 LICENSES = ROOT / "licenses"
 BRIDGE = ROOT / "crates/salve-calls/js"
+# The unmodified license. A package's own copy would add its copyright to unrelated components.
+APACHE = LICENSES / "upstream/apache-2.0.txt"
 APPS = {
     "Windows": (("salve-desktop", "salve-setup"), "x86_64-pc-windows-msvc"),
     "Web": (("salve-web",), "wasm32-unknown-unknown"),
@@ -63,7 +63,7 @@ def rust_packages():
             targets.setdefault(ident, []).append(label)
         if rows:
             raise ValueError(f"Missing package metadata for {sorted(rows)}")
-    apache = read(ROOT / "vendor/gpui_platform_web/LICENSE-APACHE")
+    apache = read(APACHE)
     mpl = read(Path(next(p["manifest_path"] for p in packages.values()
                          if p["name"] == "as_variant")).parent / "LICENSE")
     for ident, pkg in sorted(packages.items()):
@@ -112,7 +112,7 @@ def js_packages():
             if "Redistribution and use" not in bsd:
                 raise ValueError("Review the bundled Protobuf BSD notice")
             texts = ["Copyright 2021-2024 Buf Technologies, Inc.\n\n"
-                     + read(ROOT / "vendor/gpui_platform_web/LICENSE-APACHE"), bsd]
+                     + read(APACHE), bsd]
         source = f"https://www.npmjs.com/package/{name}/v/{version}"
         yield f"{name} v{version}", "Web", package["license"], source, "", texts
 

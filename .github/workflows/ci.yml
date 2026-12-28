@@ -19,16 +19,15 @@ on:
       - '!crates/salve-i18n/locales/**'
       - 'crates/salve-i18n/locales/en.toml'
       - 'xtask/**'
+      - 'vendor/**'
       - 'design/**'
       - '!design/previews/**'
       - '!design/studies/**'
       - '!design/index.html'
       - '!**/*.md'
-      - 'docs/update.pub'
       - 'LICENSE'
       - 'scripts/setup.ps1'
       - 'scripts/test-ci.ps1'
-      - 'scripts/release.ps1'
       - 'scripts/test-update.mjs'
   pull_request:
     paths: *windows
@@ -71,6 +70,10 @@ jobs:
             run: ./scripts/test-ci.ps1
           - check: demo
             run: cargo --config .github/ci.toml test --locked --workspace --example demo --features salve-ui/driver
+          - check: vendored-gpui
+            run: |
+              Copy-Item Cargo.lock vendor/gpui_platform_web/
+              cargo --config .github/ci.toml test --manifest-path vendor/gpui_platform_web/Cargo.toml --target-dir target/vendor --lib
           - check: installer
             run: node scripts/test-update.mjs
     env:

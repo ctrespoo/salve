@@ -253,9 +253,9 @@ impl Salve {
                         div()
                     }
                 };
-                let has_photo = f.photo.is_some()
-                    || (!f.remove_photo
-                        && (r.is_some_and(|r| r.avatar.is_some()) || c.is_some_and(|c| c.avatar.is_some())));
+                let saved_photo =
+                    r.is_some_and(|r| r.avatar.is_some()) || c.is_some_and(|c| c.avatar.is_some());
+                let has_photo = f.photo.is_some() || (!f.remove_photo && saved_photo);
                 let dest = id.clone();
                 body = body
                     .child(
@@ -290,12 +290,10 @@ impl Salve {
                                                     d.child(self.tool(
                                                         "trash-2",
                                                         t.remove_avatar,
-                                                        |s, _, cx| {
-                                                            if let Some(image) = s.form.preview.take() {
-                                                                image.remove_asset(cx)
-                                                            }
+                                                        move |s, _, cx| {
+                                                            s.drop_preview(cx);
                                                             s.form.photo = None;
-                                                            s.form.remove_photo = true;
+                                                            s.form.remove_photo = saved_photo;
                                                         },
                                                     ))
                                                 }),
@@ -374,6 +372,9 @@ impl Salve {
             }
             (Privacy, _) => {
                 let access = f.access.or_else(|| self.access(id));
+                // Restricting access encrypts the room first.
+                let can_encrypt = r.is_some_and(|r| r.encryption == Encryption::Encrypted)
+                    || self.permissions(id).enable_encryption;
                 body = body.child(self.section(t.who_can_join));
                 for (value, title, help) in [
                     (Access::Community, t.community, t.local_access),
@@ -382,14 +383,12 @@ impl Salve {
                     (Access::Public, t.public, t.open_access),
                 ] {
                     let on = Some(value) == access;
-                    if admin
-                        && (value != Access::Community
-                            || on
-                            || self
-                                .communities
-                                .iter()
-                                .any(|c| c.categories.iter().any(|k| k.channels.iter().any(|v| v.id == *id))))
-                    {
+                    let offered = match value {
+                        Access::Community => on || self.communities.iter().any(|c| c.has_channel(id)),
+                        Access::InviteOnly | Access::Request => can_encrypt,
+                        Access::Public => true,
+                    };
+                    if admin && offered {
                         body = body.child(
                             self.option_card(title, help, on, move |s, _, _| s.form.access = Some(value)),
                         )
@@ -398,7 +397,7 @@ impl Salve {
                     }
                 }
                 if access.is_none() {
-                    body = body.child(self.hint(t.unknown))
+                    body = body.child(self.hint(t.access_unknown))
                 }
                 if let Some(r) = r {
                     body = body
@@ -413,7 +412,8 @@ impl Salve {
                         (HistoryAccess::Anyone, t.anyone),
                     ] {
                         let on = f.history.or(r.history) == Some(value);
-                        if admin {
+                        // History visibility needs the same level as changing roles.
+                        if admin && r.permissions.change_roles {
                             options = options
                                 .child(self.choice(text, on, move |s, _, _| s.form.history = Some(value)))
                         } else if on {

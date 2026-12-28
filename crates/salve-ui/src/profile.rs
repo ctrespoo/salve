@@ -221,8 +221,7 @@ impl Salve {
                     s.submit_form(Command::StartDirect(user.clone()), w, cx);
                 }
             })
-            .flex_1()
-            .justify_center(),
+            .flex_1(),
         );
         if let Some(room) = direct.filter(|r| self.call.is_none() && r.permissions.join_call) {
             for (camera, ic, name) in [(false, "phone", t.call), (true, "video", t.video_call)] {
@@ -232,7 +231,6 @@ impl Salve {
                         s.close(w, cx);
                         s.start_voice(id.clone(), true, true, camera, w, cx)
                     })
-                    .size(px(40.))
                     .bg(rgb(self.p.hover)),
                 );
             }

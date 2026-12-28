@@ -1,4 +1,4 @@
-# SFU só para o teste local; a chave não vale nada fora dele.
+# SFU for the local test only; the key is worthless anywhere else.
 port: 17880
 bind_addresses: ["127.0.0.1"]
 rtc:

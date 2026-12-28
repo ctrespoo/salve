@@ -13,8 +13,9 @@ chrono = { version = "0.4.46", default-features = false }
 salve-api.workspace = true
 salve-i18n.workspace = true
 futures-util.workspace = true
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
+image.workspace = true
 log.workspace = true
+markdown = "1.0.0"
 qrcodegen = "1.8"
 ruma-common = "0.21"
 unicode-segmentation = "1"

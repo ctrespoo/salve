@@ -114,11 +114,7 @@ impl Salve {
             .child(self.field(Field::Query, "search", t.contact_picker))
             .child(self.hint(t.contact_privacy));
         if options.peek().is_none() {
-            return d.child(self.hint(if self.form.contacts.entries.is_empty() {
-                t.contacts_empty
-            } else {
-                t.contacts_no_match
-            }));
+            return d.child(self.contacts_hint());
         }
         for person in options.by_ref().take(self.form.contacts.shown) {
             let action = show(Dialog::ConfirmContact { person: person.clone(), room: room.clone() });
@@ -134,6 +130,11 @@ impl Salve {
             d = d.child(self.btn("chevron-down", t.load_more, |s, _, _| s.form.contacts.shown += PAGE));
         }
         d
+    }
+
+    fn contacts_hint(&self) -> Div {
+        let empty = self.form.contacts.entries.is_empty();
+        self.hint(if empty { self.t.contacts_empty } else { self.t.contacts_no_match })
     }
 
     /// A submitted filter can outlive its dialog while focus changes.
@@ -298,11 +299,7 @@ impl Salve {
                 .map(|(_, p)| p)
                 .peekable();
             if filtered.peek().is_none() {
-                d = d.child(self.hint(if contacts.entries.is_empty() {
-                    t.contacts_empty
-                } else {
-                    t.contacts_no_match
-                }));
+                d = d.child(self.contacts_hint());
             }
             d = d.children(filtered.by_ref().take(contacts.shown).map(|p| self.person_option(p, direct)));
             if filtered.next().is_some() {
@@ -546,10 +543,7 @@ impl Salve {
     pub(super) fn settings_title(&self, id: &RoomId) -> &'static str {
         if self.space(id).is_some() {
             self.t.community_settings
-        } else if self
-            .room(id)
-            .is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Notes { .. }))
-        {
+        } else if self.room(id).is_some_and(|r| r.kind.is_personal()) {
             self.t.chat_settings
         } else {
             self.t.room_settings
@@ -567,12 +561,7 @@ impl Salve {
                 };
                 if let Some(mode) = mode {
                     let current = r.notify;
-                    let target = if mode == NotifyMode::Muted {
-                        self.desk.quiet_modes.entry(ch.id.clone()).or_insert(current);
-                        mode
-                    } else {
-                        self.desk.quiet_modes.remove(&ch.id).unwrap_or(mode)
-                    };
+                    let target = bulk_mode(&mut self.desk.quiet_modes, &ch.id, current, mode);
                     if current != target {
                         self.send(Command::SetNotifications { room: ch.id.clone(), mode: target })
                     }
@@ -595,10 +584,7 @@ impl Salve {
         let voice = self.room(id).is_some_and(|r| r.kind == RoomKind::Voice);
         let leave = if self.space(id).is_some() {
             t.leave_space
-        } else if self
-            .room(id)
-            .is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Notes { .. }))
-        {
+        } else if self.room(id).is_some_and(|r| r.kind.is_personal()) {
             t.leave_chat
         } else if voice {
             t.leave_channel
@@ -805,18 +791,15 @@ impl Salve {
         .when(!notes && self.room(id).is_some(), |d| {
             d.child(self.menu("shield-alert", t.report, show(Dialog::Report(id.clone(), None))))
         })
-        .child(
-            self.menu(
-                "log-out",
-                leave,
-                show(Dialog::Confirm {
-                    title: leave.into(),
-                    detail: if notes { t.notes_leave.into() } else { self.name(id).into() },
-                    action: Command::Leave(id.clone()),
-                }),
-            )
-            .text_color(rgb(self.p.bad)),
-        )
+        .child(self.menu(
+            "log-out",
+            leave,
+            show(Dialog::Confirm {
+                title: leave.into(),
+                detail: if notes { t.notes_leave.into() } else { self.name(id).into() },
+                action: Command::Leave(id.clone()),
+            }),
+        ))
     }
     pub(super) fn role(&self, r: Role) -> &'static str {
         match r {
@@ -848,7 +831,7 @@ impl Salve {
     pub(super) fn members_page(&self, id: &RoomId, cx: &App) -> Div {
         let t = self.t;
         let title = self.room(id).map(|r| self.chat_title(r)).unwrap_or_else(|| self.name(id).into());
-        let query = self.value(Field::Query, cx).to_lowercase();
+        let query = picker::fold(&self.value(Field::Query, cx));
         let mut list = fill().rounded(px(16.)).overflow_hidden().bg(rgb(self.p.panel));
         if let Some(members) = &self.members {
             let indices: Vec<_> = members
@@ -858,9 +841,7 @@ impl Salve {
                     (v.state != MemberState::Requesting || v.can_moderate)
                         && (!self.desk.banned || v.state == MemberState::Banned)
                         && self.role_filter.is_none_or(|r| v.role == r)
-                        && (query.is_empty()
-                            || v.person.id.as_str().to_lowercase().contains(&query)
-                            || v.person.name.to_lowercase().contains(&query))
+                        && (query.is_empty() || person_matches(&v.person, &query))
                 })
                 .map(|(i, _)| i)
                 .collect();
@@ -1048,5 +1029,53 @@ impl Salve {
             )
         }
         d
+    }
+}
+
+/// Member search, with a `query` already folded by [`picker::fold`].
+pub(super) fn person_matches(person: &Person, query: &str) -> bool {
+    picker::fold(&person.name).contains(query) || picker::fold(person.id.as_str()).contains(query)
+}
+
+/// The mode a bulk mute or unmute sets on a channel. `saved` holds what the mute replaced.
+fn bulk_mode(
+    saved: &mut HashMap<RoomId, NotifyMode>,
+    room: &RoomId,
+    current: NotifyMode,
+    mode: NotifyMode,
+) -> NotifyMode {
+    if mode != NotifyMode::Muted {
+        return saved.remove(room).unwrap_or(mode);
+    }
+    let previous = saved.entry(room.clone()).or_insert(current);
+    // An already muted channel keeps what an earlier bulk mute saved.
+    if current != NotifyMode::Muted {
+        *previous = current;
+    }
+    mode
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_search_ignores_accents_and_the_case_of_ids() {
+        let person = Person { id: UserId::new("@Old:example.org"), name: "João".into(), avatar: None };
+        assert!(person_matches(&person, &picker::fold("joao")));
+        assert!(person_matches(&person, &picker::fold("@old")));
+        assert!(!person_matches(&person, "maria"));
+    }
+
+    #[test]
+    fn bulk_unmute_restores_the_mode_each_channel_had_last() {
+        use NotifyMode::{All, MentionsOnly, Muted};
+        let room = RoomId::new("channel");
+        let mut saved = HashMap::new();
+        assert_eq!(bulk_mode(&mut saved, &room, All, Muted), Muted);
+        // The user changes this channel alone, then mutes the community again.
+        assert_eq!(bulk_mode(&mut saved, &room, MentionsOnly, Muted), Muted);
+        assert_eq!(bulk_mode(&mut saved, &room, Muted, Muted), Muted);
+        assert_eq!(bulk_mode(&mut saved, &room, Muted, All), MentionsOnly);
     }
 }

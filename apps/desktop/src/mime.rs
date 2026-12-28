@@ -54,7 +54,7 @@ pub fn video_extension(mime: &str) -> Option<&'static str> {
         .map(|(extension, _)| *extension)
 }
 
-/// Direction controls could disguise `foto\u{202E}gpj.exe` as an image.
+/// Direction controls could disguise `photo\u{202E}gpj.exe` as an image.
 const fn reorders_text(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
@@ -96,8 +96,8 @@ mod tests {
     fn file_names_cannot_leave_the_folder() {
         assert_eq!(safe_file_name("..\\..\\Windows\\a.dll"), "a.dll");
         assert_eq!(safe_file_name("../.."), "arquivo");
-        assert_eq!(safe_file_name("foto: 1?.png"), "foto_ 1_.png");
-        assert_eq!(safe_file_name("foto\u{202E}gpj.exe"), "foto_gpj.exe");
+        assert_eq!(safe_file_name("photo: 1?.png"), "photo_ 1_.png");
+        assert_eq!(safe_file_name("photo\u{202E}gpj.exe"), "photo_gpj.exe");
         let long = safe_file_name(&format!("{}.png.exe", "a".repeat(300)));
         assert_eq!((long.len(), long.ends_with(".png.exe")), (120, true));
     }

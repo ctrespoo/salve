@@ -40,6 +40,7 @@ impl Salve {
             (Field::Query, self.t.find_people),
             (Field::DirectoryQuery, self.t.directory_search),
             (Field::MemberQuery, self.t.search),
+            (Field::PaletteQuery, self.t.search),
         ] {
             self.fields[&key].update(cx, |i, cx| i.set_placeholder(text, w, cx));
         }
@@ -218,7 +219,7 @@ impl Salve {
                 }),
             Tab::Security => self.security_view(),
             Tab::Privacy => self.chat_privacy_view(),
-            Tab::Devices => self.device_view(),
+            Tab::Devices => self.device_choices(None),
             Tab::Profile => {
                 let Some(a) = self.account() else { return div() };
                 let value = self.value(Field::DisplayName, cx);
@@ -307,12 +308,7 @@ impl Salve {
                         )
                     })
                     .child(self.profile_editor(a, cx))
-                    .when_some(self.management_url(), |d, url| {
-                        d.child(
-                            self.btn("external-link", t.manage, move |s, _, _| s.platform.open_url(&url))
-                                .self_start(),
-                        )
-                    })
+                    .children(self.manage_button())
             }
             Tab::Shortcuts => col().gap_3().children(
                 [
@@ -347,7 +343,7 @@ impl Salve {
                         .rounded(px(12.))
                         .gap_3()
                         .child(label(action, 15., p.fg).flex_1().min_w_0().whitespace_normal())
-                        .child(pill(key, p.fg, p.soft).flex_none())
+                        .child(pill(key, p.fg, p.soft))
                 }),
             ),
             Tab::About => col()
@@ -701,19 +697,13 @@ impl Salve {
         }
         d
     }
-    fn device_view(&self) -> Div {
-        self.device_choices(None)
-    }
-    pub(super) fn device_menu(&self, camera: bool) -> Div {
-        self.device_choices(Some(camera))
-    }
     fn update_processing(&mut self, setting: &str, enabled: bool) {
         self.save_preference(setting, if enabled { "1" } else { "0" });
         if self.call.is_some() || self.pending(|cmd| matches!(cmd, Command::JoinCall { .. })) {
             self.send(Command::SetMicrophoneProcessing(self.talk.processing));
         }
     }
-    fn device_choices(&self, camera: Option<bool>) -> Div {
+    pub(super) fn device_choices(&self, camera: Option<bool>) -> Div {
         let t = self.t;
         let d = &self.devices;
         let mut body = col().gap_3().child(self.btn(
@@ -778,11 +768,10 @@ impl Salve {
         }
         body
     }
-    fn management_url(&self) -> Option<Arc<str>> {
-        match &self.account()?.management {
-            AccountManagement::Provider { url } => url.clone(),
-            AccountManagement::InApp => None,
-        }
+    fn manage_button(&self) -> Option<Button> {
+        let AccountManagement::Provider { url: Some(url) } = &self.account()?.management else { return None };
+        let url = url.clone();
+        Some(self.btn("external-link", self.t.manage, move |s, _, _| s.platform.open_url(&url)).self_start())
     }
 
     pub(super) fn device(&self, id: &DeviceId) -> Option<&Device> {
@@ -863,15 +852,7 @@ impl Salve {
                     send(Command::RefreshSecurity),
                 )));
             if self.account().is_some_and(|a| matches!(a.management, AccountManagement::Provider { .. })) {
-                body = body.child(self.hint(t.provider_session_help)).when_some(
-                    self.management_url(),
-                    |d, url| {
-                        d.child(
-                            self.btn("external-link", t.manage, move |s, _, _| s.platform.open_url(&url))
-                                .self_start(),
-                        )
-                    },
-                );
+                body = body.child(self.hint(t.provider_session_help)).children(self.manage_button());
             }
             body = body.children(sec.devices.iter().map(|dev| self.session_card(dev, true)));
             body = match sec.recovery {
@@ -1045,7 +1026,6 @@ impl Salve {
                         .child(self.primary("download", t.restart, |s, _, _| {
                             if s.call.is_none()
                                 && let Some(up) = &s.updater
-                                && matches!(up.state(), UpdateState::Ready { .. })
                             {
                                 up.restart_and_apply()
                             }

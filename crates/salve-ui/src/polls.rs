@@ -123,10 +123,15 @@ impl Salve {
         if self.connection != Connection::Online || self.poll_pending(target) {
             return;
         }
-        let Some(timeline) = self.timeline.as_ref().filter(|t| self.chat.as_ref() == Some(&t.room)) else {
-            return;
-        };
-        let answers = timeline.items.iter().find_map(|item| {
+        let Some(room) = &self.chat else { return };
+        let timeline = self.timeline.as_ref().filter(|t| t.room == *room);
+        let main = timeline.map(|t| &t.items);
+        // The thread pane can show a reply that the main timeline does not hold.
+        let thread = self.desk.discussion.as_ref().map(|view| &view.items);
+        // A focused timeline gets no live updates, so its copy of a poll goes stale.
+        let focused = timeline.is_some_and(|t| t.focus.is_some());
+        let copies = if focused { [thread, main] } else { [main, thread] };
+        let answers = copies.into_iter().flatten().flat_map(|items| items.iter()).find_map(|item| {
             if let TimelineItem::Message(message) = item
                 && message.event.as_ref() == Some(target)
                 && let Body::Poll(poll) = &message.body
@@ -136,7 +141,7 @@ impl Salve {
             None
         });
         if let Some(answers) = answers {
-            self.send(Command::Vote { room: timeline.room.clone(), event: target.clone(), answers });
+            self.send(Command::Vote { room: room.clone(), event: target.clone(), answers });
         }
     }
 
@@ -157,7 +162,6 @@ impl Salve {
             .gap_2()
             .w(px(if small { 275. } else { 384. }))
             .max_w_full()
-            .min_w_0()
             .py_1()
             .child(row().gap_2().child(icon("poll", 18., p.accent)).child(bold(
                 if poll.closed { t.poll_closed } else { t.poll },

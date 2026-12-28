@@ -38,6 +38,9 @@ struct Tray {
     window: HWND,
     language: Language,
     taskbar_created: u32,
+    /// The user's choice. It outlives the icon when Explorer is unavailable.
+    wanted: bool,
+    /// Whether Explorer holds the icon. Closing hides the window only then.
     shown: bool,
     badge: AppBadge,
     quiet_toggle: bool,
@@ -51,9 +54,14 @@ pub(super) fn attach(window: &impl HasWindowHandle, language: Language, enabled:
     let Ok(handle) = window.window_handle() else { return };
     let RawWindowHandle::Win32(raw) = handle.as_raw() else { return };
     // SAFETY: the live main window belongs to this thread. WM_NCDESTROY clears the handle.
-    if unsafe { hook(HWND(raw.hwnd.get() as *mut _), language) } && enabled && set_enabled(true) && background
-    {
-        hide();
+    if unsafe { hook(HWND(raw.hwnd.get() as *mut _), language) } && enabled {
+        // Explorer may still be starting at sign-in. Its broadcast adds the icon then.
+        if let Some(tray) = TRAY.get() {
+            TRAY.set(Some(Tray { wanted: true, ..tray }));
+        }
+        if set_enabled(true) && background {
+            hide();
+        }
     }
 }
 
@@ -71,6 +79,7 @@ unsafe fn hook(window: HWND, language: Language) -> bool {
         window,
         language,
         taskbar_created,
+        wanted: false,
         shown: false,
         badge: AppBadge::Clear,
         quiet_toggle: false,
@@ -159,13 +168,11 @@ fn icon(tray: Tray, action: NOTIFY_ICON_MESSAGE) -> bool {
 
 pub(super) fn set_enabled(enabled: bool) -> bool {
     let Some(tray) = TRAY.get() else { return false };
-    if enabled != tray.shown {
-        if !icon(tray, if enabled { NIM_ADD } else { NIM_DELETE }) && enabled {
-            log::warn!("Explorer did not accept the notification icon");
-            return false;
-        }
-        TRAY.set(Some(Tray { shown: enabled, ..tray }));
+    if enabled != tray.shown && !icon(tray, if enabled { NIM_ADD } else { NIM_DELETE }) && enabled {
+        log::warn!("Explorer did not accept the notification icon");
+        return false;
     }
+    TRAY.set(Some(Tray { wanted: enabled, shown: enabled, ..tray }));
     true
 }
 
@@ -245,12 +252,8 @@ unsafe extern "system" fn callback(
                 }
                 return LRESULT(0);
             }
-            msg if msg == tray.taskbar_created && tray.shown => {
-                TRAY.set(Some(Tray { shown: false, ..tray }));
-                if !set_enabled(true) {
-                    reveal();
-                }
-            }
+            // Sent when Explorer starts, and on DPI changes while the icon is still registered.
+            msg if msg == tray.taskbar_created && tray.wanted => update(Tray { shown: true, ..tray }),
             WM_NCDESTROY => {
                 TRAY.set(None);
                 if tray.shown {
@@ -311,6 +314,15 @@ mod tests {
             SendMessageW(window, WM_CLOSE, None, None);
             assert!(IsWindow(Some(window)).as_bool());
             assert!(!IsWindowVisible(window).as_bool());
+            // A DPI change repeats the broadcast while the icon is still registered.
+            let taskbar_created = TRAY.get().unwrap().taskbar_created;
+            SendMessageW(window, taskbar_created, None, None);
+            assert_eq!(enabled(), Some(true));
+            assert!(!IsWindowVisible(window).as_bool());
+            // A lost icon comes back while the user still wants it.
+            TRAY.set(TRAY.get().map(|tray| Tray { shown: false, ..tray }));
+            SendMessageW(window, taskbar_created, None, None);
+            assert_eq!(enabled(), Some(true));
             SendMessageW(
                 window,
                 CALLBACK,

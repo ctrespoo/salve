@@ -51,22 +51,16 @@ impl Salve {
     pub(super) fn search_snippet(&self, content: &PreviewContent, query: &str) -> Div {
         let p = self.p;
         let (text, hit) = excerpt(&self.preview_text(content), query);
-        let mut snippet = div().text_size(px(14.));
-        if let Some(range) = hit {
-            let mut styled = gpui_kit::StyledText::new(text);
-            styled = styled.with_highlights([(
-                range,
-                gpui_kit::HighlightStyle {
-                    background_color: Some(rgb(p.tint).into()),
-                    color: Some(rgb(p.accent).into()),
-                    ..Default::default()
-                },
-            )]);
-            snippet = snippet.child(styled)
-        } else {
-            snippet = snippet.child(text)
-        }
-        snippet
+        let snippet = div().text_size(px(14.));
+        let Some(range) = hit else { return snippet.child(text) };
+        snippet.child(gpui_kit::StyledText::new(text).with_highlights([(
+            range,
+            gpui_kit::HighlightStyle {
+                background_color: Some(rgb(p.tint).into()),
+                color: Some(rgb(p.accent).into()),
+                ..Default::default()
+            },
+        )]))
     }
 
     pub(super) fn toggle_pane(&mut self, pane: Pane, w: &mut Window, cx: &mut Cx) {
@@ -92,12 +86,7 @@ impl Salve {
         }
         self.close_panel();
         self.desk.pane = Some(pane);
-        self.desk.result_error = None;
-        self.desk.results.clear();
-        self.desk.next = None;
-        self.desk.query_id += 1;
-        self.desk.query.clear();
-        self.desk.busy = false;
+        self.desk.reset_results();
         match pane {
             Pane::Thread => {}
             Pane::Threads => {
@@ -108,7 +97,6 @@ impl Salve {
             Pane::Bookmarks => self.load_bookmarks(room, false),
             Pane::Members => {
                 self.set(Field::MemberQuery, "", w, cx);
-                self.fields[&Field::MemberQuery].update(cx, |i, cx| i.set_placeholder(self.t.search, w, cx));
                 self.focus_field(Field::MemberQuery, w, cx)
             }
             Pane::Search => {
@@ -297,7 +285,6 @@ impl Salve {
         let t = self.t;
         let mut panel =
             col()
-                .min_h_0()
                 .bg(rgb(p.side))
                 .border_l_1()
                 .border_color(rgb(p.line))
@@ -354,7 +341,7 @@ impl Salve {
         if pane == Pane::Members {
             panel = panel.child(div().px_3().py_2().child(self.field(Field::MemberQuery, "search", "")));
             let Some(all) = self.members.clone() else { return panel.child(self.members_wait()) };
-            let q = self.value(Field::MemberQuery, cx).to_lowercase();
+            let q = picker::fold(&self.value(Field::MemberQuery, cx));
             let mut groups = [
                 t.admin,
                 t.mod_role,
@@ -383,10 +370,7 @@ impl Salve {
                     },
                     MemberState::Requesting | MemberState::Banned => continue,
                 };
-                if q.is_empty()
-                    || m.person.name.to_lowercase().contains(&q)
-                    || m.person.id.as_str().contains(&q)
-                {
+                if people::person_matches(&m.person, &q) {
                     group.push(j);
                 }
             }
@@ -599,11 +583,7 @@ impl Salve {
     }
     pub(super) fn destination_name(&self, r: &Room) -> String {
         let name = self.chat_title(r);
-        if let Some(c) = self
-            .communities
-            .iter()
-            .find(|c| c.categories.iter().any(|cat| cat.channels.iter().any(|ch| ch.id == r.id)))
-        {
+        if let Some(c) = self.communities.iter().find(|c| c.has_channel(&r.id)) {
             format!("{name} · {}", self.name(&c.id))
         } else {
             name
@@ -633,11 +613,7 @@ impl Salve {
             return;
         }
         self.close(w, cx);
-        self.community = self
-            .communities
-            .iter()
-            .find(|c| c.categories.iter().any(|k| k.channels.iter().any(|ch| ch.id == id)))
-            .map(|c| c.id.clone());
+        self.community = self.communities.iter().find(|c| c.has_channel(&id)).map(|c| c.id.clone());
         self.open_chat(id, w, cx)
     }
     pub(super) fn switcher(&self, forward: Option<&Arc<[EventId]>>, cx: &App) -> Div {
@@ -665,12 +641,8 @@ impl Salve {
             );
         }
         if let Some(message) = forward.filter(|v| v.len() == 1).and_then(|v| v.first())
-            && let Some(m) = self.timeline.as_ref().and_then(|tl| {
-                tl.items.iter().find_map(|i| match i {
-                    TimelineItem::Message(m) if m.event.as_ref() == Some(message) => Some(m),
-                    _ => None,
-                })
-            })
+            && let Some(m) =
+                self.timeline.as_ref().and_then(|tl| messages::message_by_event(&tl.items, message))
         {
             d = d.child(
                 row()
@@ -936,10 +908,9 @@ impl Salve {
         let shared = profile.into_iter().flat_map(|pr| pr.shared_rooms.iter()).filter(|id| {
             other
                 && (self.space(id).is_some_and(|s| s.membership == Membership::Joined)
-                    || self.room(id).is_some_and(|r| {
-                        r.membership == Membership::Joined
-                            && !matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Notes { .. })
-                    }))
+                    || self
+                        .room(id)
+                        .is_some_and(|r| r.membership == Membership::Joined && !r.kind.is_personal()))
         });
         let count = shared.clone().count();
         let tab = match self.form.profile_tab {
@@ -1079,14 +1050,11 @@ impl Salve {
                     show(Dialog::Moderate(id.clone(), v.id.clone())),
                 ))
             }
-            d = d.child(
-                self.menu(
-                    "ban",
-                    if ignored { t.unignore } else { t.ignore },
-                    submit(Command::SetIgnored { user: v.id.clone(), ignored: !ignored }),
-                )
-                .text_color(rgb(if ignored { p.fg } else { p.bad })),
-            )
+            d = d.child(self.menu(
+                "ban",
+                if ignored { t.unignore } else { t.ignore },
+                submit(Command::SetIgnored { user: v.id.clone(), ignored: !ignored }),
+            ))
         }
         d
     }

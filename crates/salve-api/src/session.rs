@@ -68,7 +68,6 @@ pub enum Connection {
 /// Security state of this account on the current device.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Security {
-    pub this_device_verified: bool,
     pub recovery: RecoveryState,
     pub devices: Arc<[Device]>,
 }
@@ -96,8 +95,6 @@ pub struct Verification {
     pub id: VerificationId,
     pub user: UserId,
     pub device_name: Option<Arc<str>>,
-    /// Verification between two devices of the same account.
-    pub own_device: bool,
     pub step: VerificationStep,
 }
 

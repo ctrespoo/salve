@@ -282,7 +282,8 @@ impl Salve {
         let weak = self.weak.clone();
         button.on_hover(move |inside, w, cx| {
             let _ = weak.update(cx, |s, cx| {
-                if *inside && !w.last_input_was_touch() && s.dialog.is_none() {
+                // An open dialog occludes what is behind it, so only its own controls get here.
+                if *inside && !w.last_input_was_touch() {
                     let pos = w.mouse_position();
                     s.desk.tip = Some((name.clone(), pos.x.into(), pos.y.into(), s.platform.now_ms() + 420))
                 } else if s.desk.tip.as_ref().is_some_and(|v| v.0 == name) {
@@ -357,7 +358,6 @@ impl Salve {
             .justify_center()
             .flex_none()
             .size(px(40.))
-            .text_color(rgb(self.p.sub))
             .child(icon(ic, 20., color))
             .when(self.dialog.is_none(), |d| self.with_tip(d, n))
     }

@@ -1,6 +1,5 @@
 //! Provider failures against a minimal local HTTP server. Runs without `infra/dev`.
 #![cfg(windows)]
-#![allow(dead_code)]
 
 mod support;
 
@@ -12,8 +11,9 @@ use std::{
 };
 use support::{Device, data_dir};
 
-/// Return `features` from `versions`, hang on `/login` and return a 404 for unknown paths.
-fn provider(features: &'static str) -> Arc<str> {
+/// Return `features` from `versions` and a 404 for unknown paths. `/login` answers with the status in
+/// `login` and hangs without one.
+fn provider(features: &'static str, login: Option<&'static str>) -> Arc<str> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("available port");
     let address = listener.local_addr().expect("address");
     std::thread::spawn(move || {
@@ -24,11 +24,14 @@ fn provider(features: &'static str) -> Arc<str> {
                 while let Ok(read @ 1..) = stream.read(&mut buffer) {
                     let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
                     let path = request.split_whitespace().nth(1).unwrap_or_default();
-                    if path.ends_with("/login") {
+                    let failing = login.filter(|_| path.ends_with("/login"));
+                    if failing.is_none() && path.ends_with("/login") {
                         std::thread::sleep(std::time::Duration::from_secs(60));
                         return;
                     }
-                    let (status, body) = if path.starts_with("/_matrix/client/versions") {
+                    let (status, body) = if let Some(status) = failing {
+                        (status, r#"{"errcode":"M_UNKNOWN","error":"?"}"#.to_owned())
+                    } else if path.starts_with("/_matrix/client/versions") {
                         ("200 OK", format!(r#"{{"versions":["v1.11"],"unstable_features":{features}}}"#))
                     } else {
                         ("404 Not Found", r#"{"errcode":"M_UNRECOGNIZED","error":"?"}"#.to_owned())
@@ -50,9 +53,18 @@ fn provider(features: &'static str) -> Arc<str> {
 #[test]
 fn a_provider_without_sliding_sync_is_unsupported() {
     let mut device = Device::start("no sliding sync", &data_dir("unsupported"));
-    let server = provider("{}");
+    let server = provider("{}", None);
     let failure = device.call(Command::DiscoverProvider { server }).expect_err("missing MSC4186");
     assert_eq!(failure.kind, FailureKind::ProviderUnsupported, "{failure}");
+    device.assert_one_reply_each();
+}
+
+#[test]
+fn a_failing_login_endpoint_is_not_taken_for_an_unsupported_provider() {
+    let mut device = Device::start("login unavailable", &data_dir("login-unavailable"));
+    let server = provider(r#"{"org.matrix.simplified_msc3575":true}"#, Some("503 Service Unavailable"));
+    let failure = device.call(Command::DiscoverProvider { server }).expect_err("unavailable");
+    assert_eq!(failure.kind, FailureKind::ServerUnavailable, "{failure}");
     device.assert_one_reply_each();
 }
 
@@ -60,11 +72,11 @@ fn a_provider_without_sliding_sync_is_unsupported() {
 fn a_cancelled_sign_in_leaves_no_local_database() {
     let dir = data_dir("cancel");
     let mut device = Device::start("canceled", &dir);
-    let server = provider(r#"{"org.matrix.simplified_msc3575":true}"#);
+    let server = provider(r#"{"org.matrix.simplified_msc3575":true}"#, None);
     let pending = device.send(Command::SignInWithPassword {
         server,
         user: "ana".into(),
-        password: Secret::new("irrelevante"),
+        password: Secret::new("irrelevant"),
     });
     device.wait("joining", |state| matches!(state.session, Some(SessionState::SigningIn)).then_some(()));
     std::thread::sleep(std::time::Duration::from_secs(2));

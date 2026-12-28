@@ -48,12 +48,8 @@ impl Folders {
 
 /// OAuth registration requires the application's public URL. Embed it at build time.
 fn client_uri() -> Option<Url> {
-    let site = option_env!("SALVE_PUBLIC_URL").map(str::to_owned).or_else(|| {
-        let feed = Url::parse(option_env!("SALVE_UPDATE_URL")?).ok()?;
-        Some(feed.origin().ascii_serialization())
-    });
     // Use a reserved domain in development builds.
-    Url::parse(site.as_deref().unwrap_or("https://salve.invalid/")).ok()
+    Url::parse(option_env!("SALVE_PUBLIC_URL").unwrap_or("https://salve.invalid/")).ok()
 }
 
 fn config(home: &Path, platform: &dyn salve_api::Platform) -> Option<Config> {
@@ -94,6 +90,26 @@ fn startup_poll(updates: Updates) -> Box<dyn FnMut() -> SplashState> {
 /// `on_app_quit` allows just 200 ms, which may be shorter than a server round trip.
 const QUIT_LIMIT: Duration = Duration::from_secs(4);
 
+fn tray_wanted(platform: &dyn Platform) -> bool {
+    platform.read_setting("tray").as_deref() != Some("0")
+}
+
+/// Windows sign-in passes this so that Salve starts in the tray.
+fn background_start() -> bool {
+    std::env::args_os().skip(1).any(|arg| arg == "--background")
+}
+
+/// Wait for the startup update without the splash screen, which would put a window on screen and take focus.
+fn wait_unseen(mut poll: Box<dyn FnMut() -> SplashState>, done: Box<dyn FnOnce(&mut App)>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        while poll() != SplashState::Done {
+            cx.background_executor().timer(Duration::from_millis(60)).await;
+        }
+        cx.update(done);
+    })
+    .detach();
+}
+
 fn open(home: &Path, platform: Rc<dyn Platform>, quit: &Cell<Option<Shutdown>>, cx: &mut App) {
     let Some(config) = config(home, &*platform) else {
         log::error!("Invalid SALVE_PUBLIC_URL, rebuild with a public HTTPS address");
@@ -102,8 +118,8 @@ fn open(home: &Path, platform: Rc<dyn Platform>, quit: &Cell<Option<Shutdown>>, 
     let (connected, shutdown) = salve_core::start_with_shutdown(config);
     quit.set(Some(shutdown));
     let language = salve_i18n::Language::from_setting(platform.read_setting("language").as_deref());
-    let enabled = platform.read_setting("tray").as_deref() != Some("0");
-    let background = std::env::args_os().skip(1).any(|arg| arg == "--background");
+    let enabled = tray_wanted(&*platform);
+    let background = background_start();
     salve_ui::open_with_window(platform, connected, cx, move |window| {
         crate::tray::attach(window, language, enabled, background)
     });
@@ -131,38 +147,34 @@ fn bring_forward(mut activations: UnboundedReceiver<()>, cx: &mut App) {
 pub fn run() {
     let folders = Folders::find();
     // Keep running if logging is unavailable. There is no other diagnostic sink yet.
-    let logging = logger::init(&folders.home.join("logs"));
+    let _ = logger::init(&folders.home.join("logs"));
     let updates = salve_update::bootstrap();
     crate::notify::set_identity();
     log::info!("Starting Salve");
-    if let Err(error) = logging {
-        log::warn!(error:? = error; "Could not open the log file");
-    }
 
     let (activate, activations) = mpsc::unbounded();
-    let _instance = match system::single_instance(&folders.instance, activate.clone()) {
-        Ok(Some(instance)) => Some(instance),
-        Ok(None) => return log::info!("Salve is already open"),
-        Err(error) => {
-            log::warn!(error:? = error; "Single-instance lock unavailable");
-            None
-        }
-    };
+    match system::single_instance(&folders.instance, activate.clone()) {
+        Ok(true) => {}
+        Ok(false) => return log::info!("Salve is already open"),
+        Err(error) => log::warn!(error:? = error; "Single-instance lock unavailable"),
+    }
 
     let shutdown = Rc::new(Cell::new(None::<Shutdown>));
     let quit = Rc::clone(&shutdown);
     gpui_kit::application().with_assets(salve_ui::Assets).run(move |cx| {
         let updater: Rc<dyn salve_api::Updater> = Rc::new(updates.clone());
         let platform: Rc<dyn Platform> =
-            Rc::new(Desktop::new(&folders.home, &folders.cache, activate, Some(updater)));
+            Rc::new(Desktop::new(&folders.home, &folders.cache, activate, updater));
         bring_forward(activations, cx);
+        let hidden = background_start() && tray_wanted(&*platform);
         let main_window = Rc::clone(&platform);
-        salve_ui::open_splash(
-            platform,
-            startup_poll(updates),
-            Box::new(move |cx| open(&folders.home, main_window, &quit, cx)),
-            cx,
-        );
+        let poll = startup_poll(updates);
+        let done = Box::new(move |cx: &mut App| open(&folders.home, main_window, &quit, cx));
+        if hidden {
+            wait_unseen(poll, done, cx);
+        } else {
+            salve_ui::open_splash(platform, poll, done, cx);
+        }
     });
     if let Some(core) = shutdown.take()
         && !core.wait(QUIT_LIMIT)

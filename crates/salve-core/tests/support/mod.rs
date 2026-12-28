@@ -207,7 +207,6 @@ impl Device {
         request
     }
 
-    /// Return whether this request already received a response.
     pub fn finished(&mut self, request: RequestId) -> bool {
         self.pump();
         self.state.finished.contains_key(&request)
@@ -243,7 +242,6 @@ impl Device {
         }
     }
 
-    /// Check that every request received exactly one `Finished`.
     pub fn assert_one_reply_each(&mut self) {
         std::thread::sleep(Duration::from_millis(500));
         self.pump();
@@ -265,7 +263,7 @@ impl Device {
     }
 }
 
-pub const PASSWORD: &str = "Senha-de-teste-123";
+pub const PASSWORD: &str = "Test-password-123";
 
 pub fn server() -> Arc<str> {
     std::env::var("SALVE_E2E").expect("set SALVE_E2E=localhost:18008").into()
@@ -276,16 +274,58 @@ pub fn register(name: &'static str, user: &str) -> (Device, Account) {
 }
 
 pub fn register_at(name: &'static str, user: &str, dir: &DataDir) -> (Device, Account) {
+    register_on(server(), name, user, dir)
+}
+
+/// Register through another server address, such as a local proxy.
+pub fn register_on(server: Arc<str>, name: &'static str, user: &str, dir: &DataDir) -> (Device, Account) {
     let mut device = Device::start(name, dir);
-    device.ok(Command::Register {
+    device.ok(Command::Register { server, user: user.into(), password: Secret::new(PASSWORD), token: None });
+    let account = device.signed_in();
+    device.online();
+    (device, account)
+}
+
+/// Sign in to an existing account on a new device.
+pub fn sign_in(name: &'static str, user: &str) -> (Device, Account) {
+    let mut device = Device::start(name, &data_dir(name));
+    device.ok(Command::SignInWithPassword {
         server: server(),
         user: user.into(),
         password: Secret::new(PASSWORD),
-        token: None,
     });
     let account = device.signed_in();
     device.online();
     (device, account)
+}
+
+/// The guest accepts its invitation, then both wait for two members and open the timeline.
+pub fn join_and_open(host: &mut Device, guest: &mut Device, room: &RoomId) {
+    guest.wait("invitation", |state| state.room(room).map(|_| ()));
+    guest.ok(Command::Join(room.clone()));
+    for device in [guest, host] {
+        device.wait("both joined", |state| (state.room(room)?.member_count == 2).then_some(()));
+        device.ok(Command::OpenTimeline(room.clone()));
+    }
+}
+
+pub fn png(width: u32, height: u32) -> Upload {
+    let picture =
+        image::RgbImage::from_fn(width, height, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 7]));
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    picture.write_to(&mut bytes, image::ImageFormat::Png).expect("in-memory PNG");
+    Upload { file_name: "photo.png".into(), mime: "image/png".into(), bytes: bytes.into_inner().into() }
+}
+
+pub fn now_ms() -> i64 {
+    i64::try_from(std::time::UNIX_EPOCH.elapsed().expect("clock").as_millis()).expect("time")
+}
+
+/// Channel names in the order the community lists them.
+pub fn channel_names(device: &Device, community: &RoomId) -> Vec<String> {
+    let community = device.state.community(community);
+    let categories = community.into_iter().flat_map(|community| community.categories.iter());
+    categories.flat_map(|category| category.channels.iter()).map(|c| c.name.to_string()).collect()
 }
 
 pub fn step(text: &str) {
@@ -321,6 +361,11 @@ impl Raw {
         let token = response["access_token"].as_str().expect("token").to_owned();
         let user = response["user_id"].as_str().expect("user").to_owned();
         Self { token, user, sent: 0 }
+    }
+
+    pub fn create_room(&self, body: &Value) -> RoomId {
+        let response = request("POST", "/createRoom", &self.token, body);
+        RoomId::new(response["room_id"].as_str().expect("room"))
     }
 
     pub fn message(&mut self, room: &RoomId, content: Value) -> EventId {

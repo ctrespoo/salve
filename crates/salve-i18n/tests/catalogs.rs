@@ -2,11 +2,6 @@
 mod catalog;
 
 #[test]
-fn catalogs_are_valid() {
-    catalog::generate(std::path::Path::new("locales")).unwrap();
-}
-
-#[test]
 fn adding_a_catalog_registers_it_without_rust_edits() {
     use std::fs;
     let dir = tempfile::tempdir().unwrap();

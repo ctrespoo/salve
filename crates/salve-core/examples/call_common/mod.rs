@@ -88,7 +88,7 @@ impl Client {
         self.connected.backend.send(RequestId(self.next), command);
     }
 
-    /// Execute a command. Responses arrive in request order as `{"e":"done","id":n}`.
+    /// Execute a command. Each response is a `{"e":"done","id":n}` event.
     pub fn command(&mut self, line: &str) {
         let words: Vec<&str> = line.split_whitespace().collect();
         let on = |word: &str| word == "on";
@@ -97,7 +97,7 @@ impl Client {
             ["register", user] => Command::Register {
                 server: self.server.as_str().into(),
                 user: (*user).into(),
-                password: Secret::new("Senha-de-teste-123"),
+                password: Secret::new("Test-password-123"),
                 token: None,
             },
             ["group", name, invited @ ..] => Command::CreateGroup {
@@ -140,9 +140,8 @@ impl Client {
             ["login", user] => Command::SignInWithPassword {
                 server: self.server.as_str().into(),
                 user: (*user).into(),
-                password: Secret::new("Senha-de-teste-123"),
+                password: Secret::new("Test-password-123"),
             },
-            ["camera", value] => Command::SetCamera(on(value)),
             ["sources"] => Command::RefreshShareSources,
             ["share", source] => Command::StartShare {
                 source: (*source != "-").then(|| ShareSourceId::new(*source)),
@@ -156,7 +155,6 @@ impl Client {
                 });
                 Command::Watch(track.unwrap_or_else(|| TrackId::new("none")))
             }
-            ["unwatch"] => Command::StopWatching,
             _ => return,
         };
         self.send(command);

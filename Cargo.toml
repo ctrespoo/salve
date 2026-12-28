@@ -40,7 +40,7 @@ tar = { version = "0.4", default-features = false }
 tiny-skia = "0.12"
 zstd = "0.13"
 ureq = "3"
-# Platform applications (apps/desktop, apps/web)
+# Applications and shared dependencies
 jiff = "1.1.1"
 embed-resource = "3"
 js-sys = "0.3"
@@ -50,7 +50,7 @@ rfd = "0.18"
 rodio = { version = "0.22", default-features = false, features = ["playback", "flac", "mp3", "mp4", "vorbis", "wav"] }
 unsafe-libopus = "0.2"
 windows = "0.62"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync"] }
 blake3 = { version = "1.8", default-features = false }
 futures-channel = "0.3"
 futures-util = { version = "0.3", features = ["async-await-macro"] }

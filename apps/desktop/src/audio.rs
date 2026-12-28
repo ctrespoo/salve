@@ -33,9 +33,12 @@ struct Output {
 /// call settings.
 fn output_device(selected: Option<&str>) -> Option<cpal::Device> {
     let host = cpal::default_host();
-    selected
-        .and_then(|id| host.device_by_id(&cpal::DeviceId(cpal::HostId::Wasapi, id.to_owned())))
-        .or_else(|| host.default_output_device())
+    selected.and_then(|id| device_by_id(&host, id)).or_else(|| host.default_output_device())
+}
+
+/// Find an active input or output by the ID that call settings use.
+pub(crate) fn device_by_id(host: &cpal::Host, id: &str) -> Option<cpal::Device> {
+    host.device_by_id(&cpal::DeviceId(cpal::HostId::Wasapi, id.to_owned()))
 }
 
 fn device_id(device: &cpal::Device) -> Option<String> {
@@ -94,22 +97,16 @@ pub struct Audio {
     volume: Cell<f32>,
 }
 
-impl Default for Audio {
-    fn default() -> Self {
-        Self {
+impl Audio {
+    pub fn new() -> Self {
+        let audio = Self {
             selected: RefCell::default(),
             output: RefCell::default(),
             sounds: RefCell::default(),
             voice: RefCell::default(),
             speed: Arc::new(AtomicU32::new(1.0f32.to_bits())),
             volume: Cell::new(1.0),
-        }
-    }
-}
-
-impl Audio {
-    pub fn new() -> Self {
-        let audio = Self::default();
+        };
         // Open the device early to avoid delaying the first sound.
         audio.follow_device();
         audio
@@ -150,7 +147,10 @@ impl Audio {
         }
         let Some(device) = device else {
             log::warn!("No audio output");
-            return self.output.borrow_mut().take().map_or((), drop);
+            // Report a voice note as failed instead of playing into nothing.
+            self.voice.borrow_mut().take_if(|voice| !voice.player.empty());
+            self.output.borrow_mut().take();
+            return;
         };
         let before = self.output.replace(Output::open(device));
         if before.is_none() {
@@ -162,10 +162,9 @@ impl Audio {
         for sound in ringing {
             self.play_sound(sound);
         }
-        let voice = self.voice.borrow_mut().take();
-        if let Some(voice) = voice
-            && !voice.player.empty()
-        {
+        // A finished note stays, so that its end is still reported.
+        let voice = self.voice.borrow_mut().take_if(|voice| !voice.player.empty());
+        if let Some(voice) = voice {
             let (paused, from) = (voice.player.is_paused(), voice.position_ms());
             self.play_voice(&voice.id, &voice.mime, voice.bytes, from);
             if paused {
@@ -221,12 +220,11 @@ impl Audio {
         }
     }
 
-    pub fn play_voice(&self, id: &str, mime: &str, bytes: Arc<[u8]>, from_ms: u64) {
+    pub fn play_voice(&self, id: &str, mime: &str, bytes: Arc<[u8]>, mut from_ms: u64) {
         self.voice.borrow_mut().take();
         let Some(player) = self.connect() else {
             return log::warn!("No output available for playback");
         };
-        let mut from_ms = from_ms;
         let pace = Arc::new(Pace::new(Arc::clone(&self.speed)));
         if is_ogg_opus(&bytes) {
             match OpusSource::new(Arc::clone(&bytes), from_ms) {
@@ -261,6 +259,8 @@ impl Audio {
     }
 
     pub fn resume_voice(&self) {
+        // The output may have died or changed while paused.
+        self.follow_device();
         if let Some(voice) = &*self.voice.borrow() {
             voice.player.play();
         }
@@ -271,6 +271,10 @@ impl Audio {
     }
 
     pub fn voice_status(&self) -> Option<PlayerStatus> {
+        // The output can die during playback, for example when a headset is unplugged.
+        if self.output.borrow().as_ref().is_some_and(|out| out.broken.load(Ordering::Relaxed)) {
+            self.follow_device();
+        }
         self.voice.borrow().as_ref().map(|voice| {
             let ended = voice.player.empty();
             PlayerStatus {
@@ -312,7 +316,7 @@ mod tests {
         let file: Arc<[u8]> = encoder.finish().unwrap().into();
         let wait = || std::thread::sleep(Duration::from_secs(1));
         let position = || audio.voice_status().unwrap().position_ms;
-        audio.play_voice("voz", "audio/ogg", file, 0);
+        audio.play_voice("voice", "audio/ogg", file, 0);
         wait();
         let normal = position();
         assert!((700..1_300).contains(&normal), "{normal}");
@@ -320,8 +324,13 @@ mod tests {
         wait();
         let fast = position() - normal;
         assert!((1_600..2_400).contains(&fast), "{fast}");
-        // Falling back to the default output preserves the playback position.
-        audio.set_output_device(Some("nenhum"));
+        let broken = || audio.output.borrow().as_ref().unwrap().broken.load(Ordering::Relaxed);
+        let fail = || audio.output.borrow().as_ref().unwrap().broken.store(true, Ordering::Relaxed);
+        // A failed output is reopened, on the default because the selected one does not exist, and playback
+        // keeps its position.
+        fail();
+        audio.set_output_device(Some("missing"));
+        assert!(!broken());
         audio.set_output_device(None);
         audio.pause_voice();
         assert!(position() >= normal + fast - 100);
@@ -330,6 +339,14 @@ mod tests {
         audio.resume_voice();
         wait();
         assert!(position() > paused);
+        // A failed output is replaced when playback resumes, and while it is playing.
+        audio.pause_voice();
+        fail();
+        audio.resume_voice();
+        assert!(!broken());
+        fail();
+        assert_eq!(audio.voice_status().unwrap().state, PlayerState::Playing);
+        assert!(!broken());
         audio.stop_voice();
         assert!(audio.voice_status().is_none());
         audio.play_sound(Sound::Deafened);

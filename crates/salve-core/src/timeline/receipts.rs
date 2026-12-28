@@ -12,8 +12,9 @@ use matrix_sdk::{
             AnySyncEphemeralRoomEvent,
             receipt::{ReceiptThread, ReceiptType},
         },
+        serde::Raw,
     },
-    sync::RoomUpdates,
+    sync::{RoomUpdates, State},
 };
 use matrix_sdk_ui::timeline::TimelineItemContent;
 use salve_api::{Person, ReadReceipt};
@@ -25,18 +26,24 @@ use std::{
 #[derive(Default)]
 pub(super) struct Changes {
     users: HashSet<OwnedUserId>,
+    /// Members whose name or avatar may have changed.
+    members: HashSet<OwnedUserId>,
     reset: bool,
 }
 
 impl Timelines {
     /// A receipt on an older message can be hidden behind a more recent
-    /// implicit receipt. Wake an open view even if its SDK items did not move.
+    /// implicit receipt, and a reader's profile can change without any.
+    /// Wake an open view even if its SDK items did not move.
     pub(crate) fn receipt_changes(&self, updates: &RoomUpdates) {
         for map in [&self.open, &self.threads] {
             for (room, open) in map.borrow().iter() {
                 let Some(update) = updates.joined.get(room) else { continue };
                 let mut changes = open.receipt_changes.borrow_mut();
-                let before = changes.users.len();
+                let before = (changes.users.len(), changes.members.len());
+                let (State::Before(state) | State::After(state)) = &update.state;
+                let timeline = update.timeline.events.iter().filter_map(|event| member(event.raw()));
+                changes.members.extend(state.iter().filter_map(member).chain(timeline));
                 for raw in &update.ephemeral {
                     let Ok(AnySyncEphemeralRoomEvent::Receipt(event)) = raw.deserialize() else { continue };
                     for (_, mut kinds) in event.content {
@@ -49,7 +56,7 @@ impl Timelines {
                         }
                     }
                 }
-                if before != changes.users.len() {
+                if before != (changes.users.len(), changes.members.len()) {
                     let _ = open.refresh.unbounded_send(());
                 }
             }
@@ -64,6 +71,14 @@ impl Timelines {
             }
         }
     }
+}
+
+/// The account described by an `m.room.member` event.
+fn member<T>(event: &Raw<T>) -> Option<OwnedUserId> {
+    if event.get_field::<&str>("type").ok()?? != "m.room.member" {
+        return None;
+    }
+    event.get_field("state_key").ok()?
 }
 
 fn applies(view: &View, scope: &ReceiptThread) -> bool {
@@ -126,10 +141,12 @@ impl Positions {
         open: &Open,
         items: &matrix_sdk_ui::eyeball_im::Vector<Arc<SdkItem>>,
     ) -> Readers {
-        let Changes { mut users, reset } = open.receipt_changes.take();
+        let Changes { mut users, members, reset } = open.receipt_changes.take();
         if reset {
             self.known.clear();
         }
+        // Load known readers again so their name and avatar stay current.
+        users.extend(members.into_iter().filter(|user| self.known.get(user).is_some_and(Option::is_some)));
         let me = room.own_user_id();
         let mut indexes = HashMap::<&EventId, usize>::new();
         let mut last_message = None;
@@ -203,6 +220,14 @@ impl Positions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_member_events_name_a_profile_to_reload() {
+        let read = |json: &str| member(&Raw::<()>::from_json_string(json.to_owned()).unwrap());
+        let ana = OwnedUserId::try_from("@ana:x").unwrap();
+        assert_eq!(read(r#"{"type":"m.room.member","state_key":"@ana:x"}"#), Some(ana));
+        assert_eq!(read(r#"{"type":"m.room.topic","state_key":""}"#), None);
+    }
 
     #[test]
     fn threads_never_turn_the_main_chat_gold() {

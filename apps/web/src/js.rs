@@ -31,10 +31,6 @@ extern "C" {
     #[wasm_bindgen(catch)]
     pub fn prefers_dark() -> Result<bool, JsValue>;
     #[wasm_bindgen(catch)]
-    pub fn now_ms() -> Result<f64, JsValue>;
-    #[wasm_bindgen(catch)]
-    pub fn utc_offset_minutes(timestamp: f64) -> Result<f64, JsValue>;
-    #[wasm_bindgen(catch)]
     pub fn app_ready() -> Result<(), JsValue>;
     #[wasm_bindgen(catch)]
     pub fn install_state() -> Result<u8, JsValue>;
@@ -86,6 +82,7 @@ extern "C" {
     pub fn start_recording(
         echo_cancellation: bool,
         noise_suppression: bool,
+        microphone: &str,
     ) -> Result<js_sys::Promise, JsValue>;
     #[wasm_bindgen(catch)]
     pub fn cancel_recording_request() -> Result<(), JsValue>;

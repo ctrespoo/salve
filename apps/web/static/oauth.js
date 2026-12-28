@@ -12,7 +12,9 @@ const setting = (key) => {
 };
 const english = !/^pt(?:-|$)/i.test(setting('language') || navigator.language || 'en');
 document.documentElement.lang = english ? 'en' : 'pt-BR';
-document.documentElement.dataset.theme = setting('theme') === 'light' ? 'light' : 'dark';
+const theme = setting('theme');
+const light = theme === 'light' || (theme === 'system' && matchMedia('(prefers-color-scheme: light)').matches);
+document.documentElement.dataset.theme = light ? 'light' : 'dark';
 
 const state = response.searchParams.get('state');
 let sent = false;

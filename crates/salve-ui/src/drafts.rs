@@ -10,8 +10,6 @@ pub(super) struct Persistence {
     /// Rooms modified since the initial read began, even if now empty.
     loading: Option<std::collections::HashSet<RoomId>>,
     due: Option<i64>,
-    /// Ignore the change emitted by setting an editor value programmatically.
-    pub(super) prefilled: Option<SharedString>,
 }
 
 impl Persistence {
@@ -26,8 +24,11 @@ impl Persistence {
         self.due.is_some_and(|time| now >= time)
     }
 
-    pub(super) fn ignore_change(&mut self, value: &str) -> bool {
-        self.prefilled.take().is_some_and(|expected| expected.as_ref() == value)
+    /// The initial read without empty drafts and rooms modified while it was in flight.
+    fn late_read(&mut self, mut drafts: Vec<TextDraft>) -> Vec<TextDraft> {
+        let Some(changed) = self.loading.take() else { return Vec::new() };
+        drafts.retain(|item| !changed.contains(&item.room) && !item.text.is_empty());
+        drafts
     }
 }
 
@@ -47,9 +48,8 @@ impl Salve {
     }
 
     pub(super) fn receive_drafts(&mut self, drafts: Vec<TextDraft>, w: &mut Window, cx: &mut Cx) {
-        let Some(changed) = self.local_drafts.loading.take() else { return };
-        for item in drafts {
-            if changed.contains(&item.room) || item.text.is_empty() || self.drafts.contains_key(&item.room) {
+        for item in self.local_drafts.late_read(drafts) {
+            if self.drafts.contains_key(&item.room) {
                 continue;
             }
             let draft = Draft {
@@ -91,10 +91,7 @@ impl Salve {
 
     pub(super) fn resolve_reply(&mut self, timeline: &Timeline) {
         if let Compose::RestoredReply(event) = &self.compose
-            && let Some(message) = timeline.items.iter().find_map(|item| match item {
-                TimelineItem::Message(message) if message.event.as_ref() == Some(event) => Some(message),
-                _ => None,
-            })
+            && let Some(message) = messages::message_by_event(&timeline.items, event)
         {
             self.compose = Compose::Reply(Arc::clone(message));
         }
@@ -113,16 +110,9 @@ mod tests {
         state.touch(&room, 300);
         assert!(!state.due(500));
         assert!(state.due(750));
-        assert!(state.loading.unwrap().contains(&room));
-    }
-
-    #[test]
-    fn a_restored_value_never_counts_as_live_typing() {
-        let mut state = Persistence { prefilled: Some("draft".into()), ..Default::default() };
-        assert!(state.ignore_change("draft"));
-        assert!(!state.ignore_change("draft 2"));
-        state.prefilled = Some("previous".into());
-        assert!(!state.ignore_change("new text"));
+        let other = RoomId::new("two");
+        let draft = |room: &RoomId| TextDraft { room: room.clone(), text: "saved".into(), reply_to: None };
+        assert_eq!(state.late_read(vec![draft(&room), draft(&other)]), vec![draft(&other)]);
     }
 
     #[test]

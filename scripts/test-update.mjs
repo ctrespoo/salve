@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 assert.equal(process.platform, 'win32', 'The installer runs on Windows');
 const root = fileURLToPath(new URL('../',import.meta.url));
 const env = { ...process.env, PROBE_RUN_SECS:'0' };
-for (const key of ['SALVE_UPDATE_URL','SALVE_UPDATE_PUBKEY','SALVE_UPDATE_KEY_PASSWORD','PROBE_APPLY']) {
+for (const key of ['SALVE_UPDATE_URL','SALVE_UPDATE_PUBKEY','SALVE_UPDATE_KEY_PASSWORD']) {
   delete env[key];
 }
 const options = {cwd:root, env, windowsHide:true, encoding:'utf8'};

@@ -58,12 +58,12 @@ impl Source {
 
     /// Latest published release.
     pub(crate) fn latest(&self) -> Result<Release, UpdateError> {
-        let refused = |error: String| UpdateError::Rejected(error);
         let bytes = self.get_small(FEED_NAME)?;
         let signature = self.get_small(&format!("{FEED_NAME}.minisig"))?;
-        let signature = String::from_utf8(signature).map_err(|error| refused(error.to_string()))?;
+        let signature =
+            String::from_utf8(signature).map_err(|error| UpdateError::Rejected(error.to_string()))?;
         feed::verify_feed(&bytes, &signature, self.public_key, &self.app_id)
-            .map_err(|error| refused(error.to_string()))
+            .map_err(|error| UpdateError::Rejected(error.to_string()))
     }
 
     /// Write a package to `file`, reporting the bytes received so far. The caller verifies the contents.

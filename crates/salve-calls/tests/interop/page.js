@@ -1,10 +1,8 @@
 import init, { Harness } from './pkg/interop_web.js';
 
 await init();
-window.log = [];
 window.start = (identity) => {
-  const harness = new Harness(identity);
-  window.harness = harness;
+  window.harness = new Harness(identity);
   setInterval(() => {
     for (const line of (window.harness?.poll() ?? '').split('\n')) if (line) console.log(line);
   }, 100);

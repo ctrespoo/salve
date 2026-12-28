@@ -35,6 +35,10 @@ impl Salve {
     }
 
     pub(super) fn refresh_picker(&mut self, picker: SharePicker, cx: &mut Cx) {
+        // A refresh keeps the list, and the choice made in it, until the new one arrives.
+        if matches!((&self.picker, &picker), (SharePicker::Sources(_), SharePicker::Loading)) {
+            return;
+        }
         let mut previous = std::mem::take(&mut self.thumbs);
         let mut initial = true;
         if let SharePicker::Sources(items) = &picker {
@@ -284,7 +288,7 @@ impl Salve {
                             s.choose_source(None)
                         }))
                         .child(space())
-                        .child(self.tool("refresh-cw", t.retry, show(Dialog::Picker))),
+                        .child(self.tool("refresh-cw", t.retry, send(Command::RefreshShareSources))),
                 );
                 let width = if self.width < 680. { (self.width - 76.).min(340.) } else { 296. };
                 let mut grid = row().flex_wrap().gap_4();
@@ -328,10 +332,8 @@ impl Salve {
                 };
                 let mut audio =
                     col().gap_2().bg(rgb(p.panel)).rounded(px(14.)).p_4().child(bold(t.game, 15., p.fg));
-                let mut has_audio = false;
                 for kind in [ShareAudio::Application, ShareAudio::System] {
                     if src.audio.contains(&kind) {
-                        has_audio = true;
                         audio = audio.child(self.toggle(
                             if kind == ShareAudio::Application { t.app_audio } else { t.system_audio },
                             self.audio == kind,
@@ -339,7 +341,7 @@ impl Salve {
                         ))
                     }
                 }
-                if !has_audio || self.audio == ShareAudio::None {
+                if self.audio == ShareAudio::None {
                     audio = audio.child(self.hint(format!(
                         "{} · {}",
                         t.game_none,

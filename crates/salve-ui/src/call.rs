@@ -51,6 +51,15 @@ fn camera_status(ready: bool, last: Option<i64>, now: i64) -> CameraStatus {
     }
 }
 
+fn rect(b: Bounds<gpui_kit::Pixels>) -> Rect {
+    Rect {
+        x: b.origin.x.into(),
+        y: b.origin.y.into(),
+        width: b.size.width.into(),
+        height: b.size.height.into(),
+    }
+}
+
 // The Web bridge accepts rectangles. Split just the rounded corners into one-pixel strips.
 fn cover_rounded(out: &mut Vec<Rect>, b: Rect, radius: u8) {
     let r = f32::from(radius).min(b.width * 0.5).min(b.height * 0.5).floor();
@@ -86,9 +95,6 @@ impl Video {
             covers: Default::default(),
         }
     }
-    pub(super) fn cover(&self) -> impl Fn(Vec<Bounds<gpui_kit::Pixels>>, &mut Window, &mut App) + use<> {
-        self.cover_layers(false, 0)
-    }
     pub(super) fn rounded_cover(
         &self,
         radius: u8,
@@ -108,16 +114,7 @@ impl Video {
             }
             let skip = if tile { 1 } else { children.len().saturating_sub(1) };
             for b in children.into_iter().skip(skip) {
-                cover_rounded(
-                    &mut covers.borrow_mut(),
-                    Rect {
-                        x: b.origin.x.into(),
-                        y: b.origin.y.into(),
-                        width: b.size.width.into(),
-                        height: b.size.height.into(),
-                    },
-                    radius,
-                )
+                cover_rounded(&mut covers.borrow_mut(), rect(b), radius)
             }
         }
     }
@@ -185,14 +182,7 @@ impl Video {
                 canvas(
                     move |b, w, _| {
                         let clip = b.intersect(&w.content_mask().bounds);
-                        let rect = |b: Bounds<gpui_kit::Pixels>| Rect {
-                            x: b.origin.x.into(),
-                            y: b.origin.y.into(),
-                            width: b.size.width.into(),
-                            height: b.size.height.into(),
-                        };
                         let mut area = rect(b);
-                        let clip = clip.intersect(&b);
                         if let Some((x, y)) = output.size(&id)
                             && x > 0
                             && y > 0
@@ -219,7 +209,7 @@ impl Video {
         }
         d
     }
-    pub fn end(&mut self, _w: &Window, cx: &mut Cx) {
+    pub fn end(&mut self, cx: &mut Cx) {
         let next = self.next.get_mut();
         for id in self.shown.difference(next) {
             self.last_video.remove(id);
@@ -520,9 +510,7 @@ impl Salve {
                 self.unanswered = None;
                 // A call can be restored before the user opens its channel.
                 let voice = c.room.clone();
-                if let Some(space) = self.communities.iter().find(|space| {
-                    space.categories.iter().any(|category| category.channels.iter().any(|ch| ch.id == voice))
-                }) {
+                if let Some(space) = self.communities.iter().find(|space| space.has_channel(&voice)) {
                     if self.community.as_ref() != Some(&space.id) {
                         self.choose_space(space.id.clone(), w, cx);
                     }
@@ -679,8 +667,7 @@ impl Salve {
     }
     fn microphone(&self, c: &Call) -> Button {
         let changing = self.pending(|cmd| matches!(cmd, Command::SetMicrophone(_)));
-        let active = c.phase == CallPhase::Connected
-            && c.participants.first().is_some_and(|v| v.me && v.connected && v.microphone == Some(true));
+        let active = transport_ready(c) && c.participants[0].microphone == Some(true);
         let state = voice_state(c);
         if self.talk.enabled {
             if !transport_ready(c) {
@@ -721,7 +708,6 @@ impl Salve {
             )
         })
         .bg(rgb(surface))
-        .text_color(rgb(color))
     }
     pub(super) fn call_failure(&self, room: &RoomId, reason: &Failure) -> Div {
         let p = self.p;
@@ -832,13 +818,11 @@ impl Salve {
             .child(self.microphone(c).id("summary-mic").size(px(32.)))
             .child(self.headset(c).id("summary-ear").size(px(32.)))
             .child(
-                self.tool("phone-off", self.t.leave, Self::leave_voice)
+                self.tinted_tool("phone-off", self.t.leave, p.bad, Self::leave_voice)
                     .id("summary-leave")
-                    .bg(rgb(p.risk))
-                    .text_color(rgb(p.bad)),
+                    .bg(rgb(p.risk)),
             )
     }
-    /// The user's own badge is informational.
     pub(super) fn live_badge(&self, room: &RoomId, person: &Person) -> Button {
         let id = room.clone();
         let user = person.id.clone();
@@ -857,7 +841,7 @@ impl Salve {
                         s.send(Command::Watch(share.track.clone()));
                         s.preview = false;
                     }
-                } else if s.call.is_none() && s.room(&id).is_some_and(|r| r.permissions.join_call) {
+                } else if s.room(&id).is_some_and(|r| r.permissions.join_call) {
                     s.watch_user = Some((id.clone(), user.clone()));
                 }
                 s.join_voice(id.clone(), w, cx)
@@ -988,7 +972,7 @@ impl Salve {
                     .gap_2()
                     .child(icon(ic, 18., p.accent))
                     .child(bold(self.failure(problem), 14., p.accent).flex_1());
-                let again = match problem {
+                let mut again = match problem {
                     FailureKind::CameraDenied => {
                         Some(self.btn("video", t.retry, send(Command::SetCamera(true))))
                     }
@@ -1005,7 +989,6 @@ impl Salve {
                     }
                     _ => None,
                 };
-                let mut again = again;
                 if !compact {
                     bar = bar.children(again.take())
                 }
@@ -1120,7 +1103,7 @@ impl Salve {
             self.tile(i, &c.participants[i], strip)
         };
         let mut stage = fill().px(px(pad));
-        if !ready(c) && c.participants.is_empty() {
+        if c.participants.is_empty() {
             stage = stage
                 .items_center()
                 .justify_center()
@@ -1139,13 +1122,12 @@ impl Salve {
             let owner = c
                 .participants
                 .iter()
-                .enumerate()
-                .find(|(_, v)| !self.preview && v.share.as_ref().is_some_and(|s| s.track == *track));
+                .find(|v| !self.preview && v.share.as_ref().is_some_and(|s| s.track == *track));
             let mut info = row()
                 .h(px(if compact { 44. } else { 65. }))
                 .flex_none()
                 .gap_2()
-                .when_some(owner, |d, (_, v)| {
+                .when_some(owner, |d, v| {
                     let name = self.participant_name(v, &v.person.name);
                     let title = if self.small() { name } else { t.screen_of.replace("{}", &name) };
                     d.when(self.width >= 360., |d| {
@@ -1159,7 +1141,7 @@ impl Salve {
                 .when(self.preview, |d| d.child(bold(t.you, 14., p.fg)))
                 .when(playing, |d| d.child(live(t.live)))
                 .child(space());
-            if let Some((_, v)) = owner
+            if let Some(v) = owner
                 && v.share.as_ref().is_some_and(|s| s.has_audio)
             {
                 info = info.child(self.tool(
@@ -1392,8 +1374,7 @@ impl Salve {
                 })
                 .when(strip, |d| d.child(icon(state_icon, 16., tone).absolute().bottom_1().right_1()));
         }
-        let camera_track =
-            v.camera.as_ref().filter(|_| v.me || self.call.as_deref().is_some_and(transport_ready));
+        let camera_track = v.camera.as_ref();
         let camera = camera_track.map(|cam| self.video.camera(cam, self.platform.now_ms()));
         if let Some(state) = camera.filter(|s| *s != CameraStatus::Playing) {
             let stalled = state == CameraStatus::Stalled;
@@ -1431,14 +1412,14 @@ impl Salve {
                 },
             )))
         }
-        let color = if strip && v.camera.is_none() { p.fg } else { WHITE };
+        let color = if strip { p.fg } else { WHITE };
         let info = row()
             .gap_2()
             .px_3()
             .py_2()
             .when(self.small(), |d| d.px_2().gap_1())
             .rounded(px(10.))
-            .when(!strip || v.camera.is_some(), |d| {
+            .when(!strip, |d| {
                 d.absolute()
                     .left_3()
                     .bottom_3()
@@ -1454,16 +1435,12 @@ impl Salve {
             .child(
                 bold(self.participant_name(v, name), if self.small() { 12. } else { 14. }, color).truncate(),
             )
-            .when(
-                v.share.is_some() && self.call.as_deref().is_some_and(transport_ready) && !self.small(),
-                |d| d.child(icon("monitor-up", 16., color)),
-            );
+            .when(v.share.is_some() && !self.small(), |d| d.child(icon("monitor-up", 16., color)));
         if !strip || self.width >= 1200. && v.camera.is_none() {
             d = d.child(info)
         }
         if !v.me
             && let Some(share) = &v.share
-            && self.call.as_deref().is_some_and(transport_ready)
             && !strip
         {
             d = d.child(
@@ -1486,8 +1463,7 @@ impl Salve {
                 .right_3()
                 .bottom_3()
                 .when(self.small(), |d| d.size(px(30.)).right_2().bottom_2())
-                .bg(rgba(0x17181edc))
-                .text_color(rgb(WHITE)),
+                .bg(rgba(0x17181edc)),
             )
         }
         d.when(v.camera.is_some(), |d| d.on_children_prepainted(self.video.cover_layers(true, 0)))
@@ -1512,8 +1488,7 @@ impl Salve {
                     if cam { p.fg } else { p.bad },
                     send(Command::SetCamera(!cam)),
                 )
-                .bg(rgb(if cam { p.soft } else { p.risk }))
-                .text_color(rgb(if cam { p.fg } else { p.bad })),
+                .bg(rgb(if cam { p.soft } else { p.risk })),
             );
         if self.width >= 420. {
             d = d.child(self.tool("chevron-down", t.camera, show(Dialog::Devices(true))).size(px(25.)))

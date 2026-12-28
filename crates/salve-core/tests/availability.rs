@@ -20,7 +20,7 @@ fn status_in_direct_profile_and_hidden_mode_after_restart() {
     bia.wait("invitation", |state| state.room(&room).map(|_| ()));
     bia.ok(Command::Join(room.clone()));
     bia.wait("presence active", |s| (s.own_presence.as_ref()?.observed == Presence::Online).then_some(()));
-    let status = "Pausa pro café ☕";
+    let status = "Café break ☕";
     assert!(ana.call(set(Availability::Invisible, status)).is_err());
     assert!(ana.call(set(Availability::Away, "A\nB")).is_err());
     ana.ok(set(Availability::Away, status));

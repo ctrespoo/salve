@@ -2,16 +2,13 @@
 // The browser audio graph supplies the samples. The remote speaker list stays empty.
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {base, chromium, overrides, server} from './test-server.mjs';
+import {base, launch, overrides, server} from './test-server.mjs';
 
 overrides.set('/salve/voice.html', '<!doctype html><title>Microphone test</title>');
 overrides.set('/salve/bridge.js', await readFile('crates/salve-calls/js/dist/bridge.js'));
 let browser;
 try {
-  browser = await chromium.launch({
-    channel: process.env.BROWSER_CHANNEL || 'msedge',
-    args: ['--autoplay-policy=no-user-gesture-required','--mute-audio'],
-  });
+  browser = await launch('--autoplay-policy=no-user-gesture-required','--mute-audio');
   const page = await browser.newPage({permissions: []});
   await page.route('**/*', route => new URL(route.request().url()).origin === new URL(base).origin
     ? route.continue() : route.abort());

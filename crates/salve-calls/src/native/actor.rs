@@ -80,6 +80,7 @@ pub(super) enum Msg {
     ShareFrame(u64, NativeVideoSource, Arc<str>),
     ResumeShare,
     ShareEnded(u64, Failure),
+    ShareAudioLost(u64, Failure),
     AudioLost(Direction, Failure),
     MicEvent(u64, audio::MicEvent),
     RemoteVoice(TrackId, u64, Option<bool>),
@@ -98,8 +99,8 @@ struct Link {
     publish: bool,
     encrypted: bool,
     room: Option<Room>,
-    /// Pending join or room event forwarding.
-    _task: Task,
+    /// Room event forwarding, once joined.
+    _forward: Option<Task>,
     /// Deafen state announcements sent after joining.
     state: Option<(UnboundedSender<DataPacket>, Task)>,
 }
@@ -161,6 +162,34 @@ struct Share {
     sound: Option<TrackSid>,
 }
 
+impl Share {
+    /// Stop sharing audio for good. Clearing the target keeps a republication from capturing it again.
+    fn end_audio(&mut self) {
+        self.audio = ShareAudio::None;
+        self.audio_capture = None;
+        self.sound_source = None;
+        self.target = None;
+    }
+}
+
+/// When each audio direction was last restarted, so losing one device does not use up the other's retry.
+#[derive(Default)]
+struct Restarts {
+    capture: Option<Instant>,
+    render: Option<Instant>,
+}
+
+impl Restarts {
+    /// Record a loss and report whether that direction is due another attempt.
+    fn retry(&mut self, direction: Direction, now: Instant) -> bool {
+        let last = match direction {
+            Direction::Capture => &mut self.capture,
+            Direction::Render => &mut self.render,
+        };
+        last.replace(now).is_none_or(|previous| now.duration_since(previous) > Duration::from_secs(3))
+    }
+}
+
 struct Actor {
     inbox: UnboundedSender<Msg>,
     events: Events,
@@ -174,7 +203,9 @@ struct Actor {
     speaking_sent: BTreeSet<ParticipantId>,
     mixer: SharedMixer,
     apm: SharedApm,
-    speaker: Option<(Worker, Option<String>)>,
+    /// Playback for the call, present from the first joined connection until leaving. The worker is absent
+    /// after its device failed. The id is the default output last seen.
+    speaker: Option<(Option<Worker>, Option<String>)>,
     deafened: bool,
     microphone: Option<Microphone>,
     microphone_wanted: Option<audio::MicPermit>,
@@ -185,7 +216,7 @@ struct Actor {
     selected_speaker: Option<MediaDeviceId>,
     selected_camera: Option<MediaDeviceId>,
     generation: u64,
-    audio_restarted: Instant,
+    restarts: Restarts,
     closing: Vec<JoinHandle<()>>,
 }
 
@@ -254,8 +285,30 @@ pub(super) fn run(
         }
     };
     runtime.block_on(async move {
-        let mut actor = Actor {
-            inbox: sender,
+        let mut actor = Actor::new(sender, events, frames);
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                message = inbox.recv() => match message {
+                    Some(Msg::Shutdown) | None => break,
+                    Some(message) => actor.handle(message).await,
+                },
+                _ = tick.tick() => actor.follow_default_devices(),
+            }
+        }
+        actor.leave();
+        for close in actor.closing.drain(..) {
+            if tokio::time::timeout(Duration::from_secs(3), close).await.is_err() {
+                log::warn!("Room shutdown timed out");
+            }
+        }
+    });
+}
+
+impl Actor {
+    fn new(inbox: UnboundedSender<Msg>, events: Events, frames: Arc<video::Frames>) -> Self {
+        Self {
+            inbox,
             events,
             frames,
             keys: key_provider(),
@@ -278,29 +331,11 @@ pub(super) fn run(
             selected_speaker: None,
             selected_camera: None,
             generation: 0,
-            audio_restarted: Instant::now(),
+            restarts: Restarts::default(),
             closing: Vec::new(),
-        };
-        let mut tick = tokio::time::interval(Duration::from_secs(2));
-        loop {
-            tokio::select! {
-                message = inbox.recv() => match message {
-                    Some(Msg::Shutdown) | None => break,
-                    Some(message) => actor.handle(message).await,
-                },
-                _ = tick.tick() => actor.follow_default_devices(),
-            }
         }
-        actor.leave();
-        for close in actor.closing.drain(..) {
-            if tokio::time::timeout(Duration::from_secs(3), close).await.is_err() {
-                log::warn!("Room shutdown timed out");
-            }
-        }
-    });
-}
+    }
 
-impl Actor {
     fn emit(&self, event: EngineEvent) {
         // The caller has dropped the engine and stopped reading events.
         let _ = self.events.unbounded_send(event);
@@ -324,11 +359,7 @@ impl Actor {
     async fn handle(&mut self, message: Msg) {
         match message {
             Msg::Connect(connect) => self.connect(connect),
-            Msg::Disconnect(connection) => {
-                if self.links.contains_key(&connection) {
-                    self.drop_link(&connection, None, false);
-                }
-            }
+            Msg::Disconnect(connection) => self.drop_link(&connection, None, false),
             Msg::Leave => self.leave(),
             Msg::SetKey(participant, index, key) => {
                 let identity = ParticipantIdentity(participant.0.to_string());
@@ -411,6 +442,7 @@ impl Actor {
                     self.problem(failure);
                 }
             }
+            Msg::ShareAudioLost(generation, failure) => self.share_audio_lost(generation, failure).await,
             Msg::AudioLost(direction, failure) => self.audio_lost(direction, failure),
             Msg::MicEvent(generation, event) => {
                 if self
@@ -447,9 +479,7 @@ impl Actor {
     #[expect(deprecated, reason = "`e2ee` encrypts media while leaving data messages available")]
     fn connect(&mut self, connect: Connect) {
         let Connect { connection, url, token, publish, encrypted } = connect;
-        if self.links.contains_key(&connection) {
-            self.drop_link(&connection, None, false);
-        }
+        self.drop_link(&connection, None, false);
         let generation = self.next_generation();
         let mut options = RoomOptions::default();
         // Manage subscriptions individually so screen sharing requires a choice to watch.
@@ -462,7 +492,8 @@ impl Actor {
         }
         let inbox = self.inbox.clone();
         let name = connection.clone();
-        let task = Task(tokio::spawn(async move {
+        // Never aborted with its link: `joined` must receive the room of a canceled join to close it.
+        tokio::spawn(async move {
             // Isolate SDK panics in a separate task so the join returns an error.
             let attempt = tokio::spawn(async move { Room::connect(&url, &token, options).await });
             let abort = attempt.abort_handle();
@@ -475,10 +506,10 @@ impl Actor {
                 }
             };
             let _ = inbox.send(Msg::Joined(name, generation, Box::new(result)));
-        }));
+        });
         self.links.insert(
             connection,
-            Link { generation, publish, encrypted, room: None, _task: task, state: None },
+            Link { generation, publish, encrypted, room: None, _forward: None, state: None },
         );
     }
 
@@ -515,21 +546,16 @@ impl Actor {
             }
         }));
         link.state = Some((state, sender));
+        let present: Vec<ParticipantId> = room.remote_participants().keys().map(participant_id).collect();
         link.room = Some(room);
-        link._task = forward;
+        link._forward = Some(forward);
         let publish = link.publish;
         // Announce existing participants first to prevent a brief absence in the UI.
-        let present: Vec<ParticipantId> = link
-            .room
-            .iter()
-            .flat_map(|room| room.remote_participants().into_keys())
-            .map(|identity| participant_id(&identity))
-            .collect();
         for participant in present {
             self.emit(EngineEvent::ParticipantJoined { connection: connection.clone(), participant });
         }
         self.emit(EngineEvent::Connected(connection));
-        if self.speaker.is_none() {
+        if self.speaker.as_ref().is_none_or(|(worker, _)| worker.is_none()) {
             self.start_speaker();
         }
         if publish {
@@ -832,8 +858,7 @@ impl Actor {
             }
             RoomEvent::LocalTrackPublished { .. } => self.apply_sender_key(),
             RoomEvent::LocalTrackRepublished { previous_sid, publication, .. } => {
-                self.republished(&previous_sid, publication.sid());
-                self.apply_sender_key();
+                self.republished(&previous_sid, publication.sid())
             }
             RoomEvent::Reconnecting => self.emit(EngineEvent::Reconnecting(connection)),
             RoomEvent::Reconnected => {
@@ -915,9 +940,8 @@ impl Actor {
     }
 
     fn republished(&mut self, previous: &TrackSid, new: TrackSid) {
-        let frames = Arc::clone(&self.frames);
         let renamed = |preview: &camera::Preview| {
-            frames.open(track_id(&new));
+            self.frames.open(track_id(&new));
             *preview.lock().unwrap_or_else(PoisonError::into_inner) = Some(track_id(&new));
         };
         if let Some(camera) = &mut self.camera
@@ -958,13 +982,7 @@ impl Actor {
     async fn set_microphone(&mut self, permit: Option<audio::MicPermit>) {
         self.microphone_wanted = permit.filter(audio::MicPermit::active);
         if self.microphone_wanted.is_none() {
-            if let Some(microphone) = &mut self.microphone {
-                microphone.capture = None;
-                if let Some(track) = &microphone.track {
-                    track.mute();
-                }
-            }
-            return self.emit(EngineEvent::Microphone(false));
+            return self.release_microphone();
         }
         let microphone = self.microphone.get_or_insert_with(|| Microphone {
             generation: 0,
@@ -1010,6 +1028,16 @@ impl Actor {
         self.emit(EngineEvent::Microphone(on));
     }
 
+    fn release_microphone(&mut self) {
+        if let Some(microphone) = &mut self.microphone {
+            microphone.capture = None;
+            if let Some(track) = &microphone.track {
+                track.mute();
+            }
+        }
+        self.emit(EngineEvent::Microphone(false));
+    }
+
     /// Open the selected device, returning `false` on failure.
     fn restart_microphone_capture(&mut self) -> bool {
         let generation = self.next_generation();
@@ -1041,11 +1069,8 @@ impl Actor {
                 true
             }
             Err(failure) => {
-                if let Some(track) = &self.microphone.as_ref().and_then(|one| one.track.as_ref()) {
-                    track.mute();
-                }
                 self.problem(failure);
-                self.emit(EngineEvent::Microphone(false));
+                self.release_microphone();
                 false
             }
         }
@@ -1068,42 +1093,44 @@ impl Actor {
                 let _ = inbox.send(Msg::AudioLost(Direction::Render, failure));
             },
         );
-        match started {
-            Ok(worker) => self.speaker = Some((worker, audio::default_device_id(Direction::Render))),
-            Err(failure) => self.problem(failure),
-        }
+        let worker = started.map_err(|failure| self.problem(failure)).ok();
+        self.speaker = Some((worker, audio::default_device_id(Direction::Render)));
     }
 
     /// Retry an unresponsive device once. Fall back to the default if the device disappeared.
     fn audio_lost(&mut self, direction: Direction, failure: Failure) {
         self.problem(failure);
-        let retry = self.audio_restarted.elapsed() > Duration::from_secs(3);
-        self.audio_restarted = Instant::now();
+        let retry = self.restarts.retry(direction, Instant::now());
         match direction {
             Direction::Capture if retry => self.restart_microphone(),
             Direction::Render if retry => self.start_speaker(),
-            Direction::Capture => {
-                if let Some(microphone) = &mut self.microphone {
-                    microphone.capture = None;
-                    if let Some(track) = &microphone.track {
-                        track.mute();
-                    }
+            Direction::Capture => self.release_microphone(),
+            Direction::Render => {
+                if let Some((worker, _)) = &mut self.speaker {
+                    *worker = None;
                 }
-                self.emit(EngineEvent::Microphone(false));
             }
-            Direction::Render => self.speaker = None,
         }
         self.refresh_devices();
     }
 
     /// Follow Windows defaults when the user has no preferred device.
     fn follow_default_devices(&mut self) {
-        if self.selected_speaker.is_none()
-            && let Some((_, current)) = &self.speaker
-            && *current != audio::default_device_id(Direction::Render)
+        // A failed speaker waits for the default output to change, even with a preferred device: reopening
+        // it on every tick would repeat the same error.
+        if let Some((worker, seen)) = &mut self.speaker
+            && (worker.is_none() || self.selected_speaker.is_none())
         {
-            self.start_speaker();
-            self.refresh_devices();
+            let current = audio::default_device_id(Direction::Render);
+            if *seen != current {
+                // With no output left there is nothing to open. Remember that, so a replug counts as a change.
+                if worker.is_none() && current.is_none() {
+                    *seen = None;
+                } else {
+                    self.start_speaker();
+                    self.refresh_devices();
+                }
+            }
         }
         if self.selected_microphone.is_none()
             && let Some(microphone) = &self.microphone
@@ -1214,7 +1241,7 @@ impl Actor {
         if let Some(camera) = self.camera.take()
             && let Some(sid) = camera.published
         {
-            // Stop the thread first to prevent a late preview from reappearing.
+            // Release the camera before waiting for the unpublish.
             drop(camera._capture);
             self.frames.remove(&track_id(&sid));
             self.unpublish(&sid).await;
@@ -1354,11 +1381,17 @@ impl Actor {
             (Some(source), _) => Ok(source.clone()),
             (None, Some(target)) => {
                 let source = NativeAudioSource::new(AudioSourceOptions::default(), audio::RATE, 2, 100);
-                audio::share_audio(target, source.clone(), tokio::runtime::Handle::current()).map(|capture| {
-                    share.audio_capture = Some(capture);
-                    share.sound_source = Some(source.clone());
-                    source
-                })
+                let (inbox, generation) = (self.inbox.clone(), share.generation);
+                let lost = move |failure| {
+                    let _ = inbox.send(Msg::ShareAudioLost(generation, failure));
+                };
+                audio::share_audio(target, source.clone(), tokio::runtime::Handle::current(), lost).map(
+                    |capture| {
+                        share.audio_capture = Some(capture);
+                        share.sound_source = Some(source.clone());
+                        source
+                    },
+                )
             }
             (None, None) => {
                 if std::mem::replace(&mut share.audio, ShareAudio::None) != ShareAudio::None {
@@ -1389,12 +1422,29 @@ impl Actor {
             Ok(sid) => share.sound = Some(sid),
             // Keep sharing video and report why audio is unavailable.
             Err(failure) => {
-                share.audio = ShareAudio::None;
-                share.audio_capture = None;
-                share.sound_source = None;
+                share.end_audio();
                 self.problem(failure);
             }
         }
+    }
+
+    /// Keep sharing video after the audio capture fails mid-share.
+    async fn share_audio_lost(&mut self, generation: u64, failure: Failure) {
+        let Some(share) = &mut self.share else { return };
+        // A capture already given up on, such as one that failed to publish, has been reported.
+        if share.generation != generation || share.audio_capture.is_none() {
+            return;
+        }
+        share.end_audio();
+        let published = share.video.is_some();
+        if let Some(sid) = share.sound.take() {
+            self.unpublish(&sid).await;
+        }
+        // Without a video track the share is still starting or interrupted.
+        if published {
+            self.emit_share();
+        }
+        self.problem(failure);
     }
 
     fn emit_share(&self) {
@@ -1453,5 +1503,50 @@ impl Actor {
 
     fn set_volume(&self, participant: ParticipantId, kind: Kind, percent: u16) {
         self.mixer.lock().unwrap_or_else(PoisonError::into_inner).set_volume(participant, kind, percent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn losing_one_audio_device_leaves_the_other_its_retry() {
+        let mut restarts = Restarts::default();
+        let unplugged = Instant::now();
+        assert!(restarts.retry(Direction::Capture, unplugged));
+        assert!(restarts.retry(Direction::Render, unplugged));
+        let again = unplugged + Duration::from_secs(1);
+        assert!(!restarts.retry(Direction::Capture, again));
+        assert!(!restarts.retry(Direction::Render, again));
+        assert!(restarts.retry(Direction::Render, again + Duration::from_secs(4)));
+    }
+
+    #[tokio::test]
+    async fn failed_share_audio_is_reported_off_and_not_captured_again() {
+        let (events, mut received) = mpsc::unbounded();
+        let mut actor = Actor::new(unbounded_channel().0, events, Arc::default());
+        actor.share = Some(Share {
+            generation: 1,
+            _capture: Worker::spawn("test-video", |_| {}).unwrap(),
+            audio_capture: Some(Worker::spawn("test-audio", |_| {}).unwrap()),
+            preview: camera::Preview::default(),
+            title: Arc::from(""),
+            target: Some(super::super::loopback::Target::AllButSalve),
+            audio: ShareAudio::System,
+            source: None,
+            sound_source: None,
+            interrupted: false,
+            video: None,
+            sound: None,
+        });
+        let lost = Failure::new(FailureKind::CaptureDenied, "test");
+        actor.handle(Msg::ShareAudioLost(1, lost.clone())).await;
+        assert_eq!(received.try_recv().ok(), Some(EngineEvent::Problem(lost)));
+        // With no target left, republishing opens nothing and reports nothing.
+        actor.publish_share_audio().await;
+        assert!(received.try_recv().is_err());
+        let share = actor.share.as_ref().unwrap();
+        assert!(share.target.is_none() && share.audio_capture.is_none() && share.audio == ShareAudio::None);
     }
 }

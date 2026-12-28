@@ -353,9 +353,14 @@ impl Platform for Web {
 
     fn start_recording(
         &self,
+        microphone: Option<&MediaDeviceId>,
         processing: salve_api::MicrophoneProcessing,
     ) -> LocalFuture<Result<Box<dyn Recorder>, Failure>> {
-        let starting = js::start_recording(processing.echo_cancellation, processing.noise_suppression);
+        let starting = js::start_recording(
+            processing.echo_cancellation,
+            processing.noise_suppression,
+            microphone.map_or("", MediaDeviceId::as_str),
+        );
         Box::pin(async move {
             let session =
                 JsFuture::from(starting.map_err(microphone_failure)?).await.map_err(microphone_failure)?;
@@ -397,11 +402,12 @@ impl Platform for Web {
     }
 
     fn utc_offset_minutes(&self, timestamp_ms: i64) -> i32 {
-        report("time zone", js::utc_offset_minutes(timestamp_ms as f64)).map_or(0, |minutes| minutes as i32)
+        // JavaScript reports the offset west of UTC, so flip its sign.
+        -js_sys::Date::new(&JsValue::from_f64(timestamp_ms as f64)).get_timezone_offset() as i32
     }
 
     fn now_ms(&self) -> i64 {
-        report("clock", js::now_ms()).map_or(0, |ms| ms as i64)
+        js_sys::Date::now() as i64
     }
 
     fn system_prefers_dark(&self) -> Option<bool> {

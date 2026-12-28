@@ -53,6 +53,13 @@ version = "1.10"
 [dev-dependencies.anyhow]
 version = "1.0.86"
 
+[dev-dependencies.gpui]
+version = "=0.3.0"
+default-features = false
+
+[dev-dependencies.gpui_util]
+version = "=0.3.0"
+
 [dev-dependencies.smallvec]
 version = "1.6"
 features = [
@@ -172,10 +179,7 @@ features = [
     "ReadableStreamDefaultReader",
     "ReadableStreamReadResult",
     "ResizeObserver",
-    "ResizeObserverBoxOptions",
     "ResizeObserverEntry",
-    "ResizeObserverSize",
-    "ResizeObserverOptions",
     "Screen",
     "Storage",
     "TextMetrics",

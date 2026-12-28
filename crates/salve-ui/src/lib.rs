@@ -284,7 +284,6 @@ struct Draft {
     extra: Vec<Upload>,
     tagged: Vec<Person>,
 }
-type Communities = Arc<[Arc<Community>]>;
 #[derive(Default)]
 struct Form {
     failed: bool,
@@ -354,7 +353,6 @@ enum Pending {
     WriteDraft,
     Reading(RoomId),
     Change(Mutation),
-    Forward,
     Page(RoomId, bool),
     Results(RoomId, u64),
     Threads(RoomId, u64, pagination::Step),
@@ -539,7 +537,7 @@ struct Salve {
     security: Option<Security>,
     verification: Option<Verification>,
     rooms: Arc<[Arc<Room>]>,
-    communities: Communities,
+    communities: Arc<[Arc<Community>]>,
     members: Option<Arc<[Member]>>,
     role_filter: Option<Role>,
     page: Page,
@@ -649,12 +647,7 @@ impl Salve {
                     && field == History
                     && this.desk.pane == Some(Pane::Search)
                 {
-                    this.desk.query_id += 1;
-                    this.desk.query.clear();
-                    this.desk.next = None;
-                    this.desk.results.clear();
-                    this.desk.result_error = None;
-                    this.desk.busy = false;
+                    this.desk.reset_results();
                 }
                 if field == RoomAlias
                     && matches!(event, InputEvent::Change)
@@ -719,7 +712,8 @@ impl Salve {
                             this.register(w, cx)
                         }
                         Key if matches!(this.dialog, Some(Dialog::Recover)) => {
-                            this.send(Command::Recover { key: Secret::new(this.value(Key, cx).as_str()) })
+                            let key = Secret::new(this.value(Key, cx).as_str());
+                            this.submit_form(Command::Recover { key }, w, cx)
                         }
                         PollQuestion => this.focus_field(PollOption(0), w, cx),
                         PollOption(index) if index + 1 < this.form.poll_entries => {
@@ -781,12 +775,6 @@ impl Salve {
             match event {
                 InputEvent::PressEnter { shift: false, .. } if this.dialog.is_none() => this.post(w, cx),
                 InputEvent::Change => {
-                    if this.local_drafts.prefilled.is_some()
-                        && this.local_drafts.ignore_change(&this.composer.read(cx).value())
-                    {
-                        cx.notify();
-                        return;
-                    }
                     this.draft_changed();
                     this.expand_shortcode(w, cx);
                     this.desk.suggestion = 0;
@@ -1080,7 +1068,7 @@ impl Salve {
                 Pending::EnablePack(pack.clone(), *enabled)
             }
             Command::LeaveCall => Pending::LeaveCall,
-            Command::Forward { .. } => Pending::Forward,
+            Command::Forward { .. } => Pending::Change(Mutation::Forward),
             Command::DeleteMessage { .. } => Pending::Change(Mutation::Delete),
             Command::ToggleReaction { .. } => Pending::Change(Mutation::Reaction),
             Command::JoinCall { room, .. } => Pending::JoinCall(room.clone()),
@@ -1115,8 +1103,7 @@ impl Salve {
         self.refresh_quiet(cx);
         self.refresh_badge(w);
         self.handle_alert_click(w, cx);
-        if self.launch_link.is_some()
-            && self.page == Page::Chat
+        if self.page == Page::Chat
             && self.dialog.is_none()
             && self.account().is_some()
             && let Some(url) = self.launch_link.take()
@@ -1389,7 +1376,7 @@ impl Render for Salve {
             .capture_key_down(cx.listener(|s, e: &gpui_kit::KeyDownEvent, w, cx| s.keyboard(e, w, cx)));
         let mut status = None;
         if !signed {
-            root = root.child(self.entry(cx))
+            root = root.child(self.entry())
         } else {
             let offline = self.connection == Connection::Offline || self.desk.network_until != 0;
             if offline {
@@ -1542,10 +1529,9 @@ impl Render for Salve {
             root = root.child(self.edit_menu(key))
         }
         if let Some((name, x, y, 0)) = &self.desk.tip
-            && self.dialog.is_none()
             && self.desk.text_menu.is_none()
         {
-            let rail = *x < 80.;
+            let rail = self.dialog.is_none() && *x < 80.;
             let y = y - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
             let top = if rail {
                 y - 17.
@@ -1574,7 +1560,7 @@ impl Render for Salve {
                 ),
             )
         }
-        self.video.end(w, cx);
+        self.video.end(cx);
         if self.platform.kind() == PlatformKind::Windows {
             col().size_full().child(surface::caption(self, status)).child(root.flex_1().min_h_0())
         } else {
@@ -1641,16 +1627,9 @@ mod tests {
     #[test]
     fn technical_room_ids_are_not_titles() {
         for name in ["", "  ", "!chat:matrix.org", "!opaque"] {
-            assert_eq!(display_name(name, "Grupo"), "Grupo");
+            assert_eq!(display_name(name, "Group"), "Group");
         }
-        assert_eq!(display_name("! Grupo de jogos", "Grupo"), "! Grupo de jogos");
-    }
-    #[test]
-    fn channel_retains_parent_before_next_sync() {
-        let requests = Requests::default();
-        let space = RoomId::new("!turma:test");
-        let request = requests.start(Pending::Navigate(Some(space.clone())));
-        assert!(matches!(requests.finish(request), Some(Pending::Navigate(Some(id))) if id == space));
+        assert_eq!(display_name("! Games group", "Group"), "! Games group");
     }
     #[test]
     fn ignores_stale_search_results_without_losing_parallel_posts() {

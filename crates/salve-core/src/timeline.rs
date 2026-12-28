@@ -75,6 +75,8 @@ impl View {
 }
 
 const PAGE: u16 = 30;
+/// Reply targets fetched at once.
+const REPLY_FETCHES: usize = 4;
 /// Maximum history requests per action.
 const ROUNDS: u8 = 6;
 const COALESCE: Duration = Duration::from_millis(50);
@@ -83,6 +85,9 @@ const ECHO: Duration = Duration::from_secs(2);
 /// Messages to load around a focused event.
 const CONTEXT: u16 = 40;
 
+/// Messages from this account in the last snapshot sent to the UI. None before the first one.
+type Mine = Option<HashSet<MessageId>>;
+
 pub(crate) struct Open {
     timeline: Rc<Timeline>,
     view: View,
@@ -90,17 +95,8 @@ pub(crate) struct Open {
     history: RefCell<History>,
     newer: RefCell<History>,
     refresh: UnboundedSender<()>,
-    /// Messages from this account in the last snapshot sent to the UI.
-    mine: watch::Sender<HashSet<MessageId>>,
+    mine: watch::Sender<Mine>,
     task: RefCell<Option<AbortHandle>>,
-}
-
-impl Drop for Open {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.get_mut().take() {
-            task.abort();
-        }
-    }
 }
 
 #[derive(Default)]
@@ -108,6 +104,8 @@ pub(crate) struct Timelines {
     open: RefCell<HashMap<OwnedRoomId, Rc<Open>>>,
     threads: RefCell<HashMap<OwnedRoomId, Rc<Open>>>,
     loading_threads: RefCell<HashMap<OwnedRoomId, (salve_api::EventId, AbortHandle)>>,
+    /// Jumps still waiting for the provider.
+    focusing: RefCell<HashMap<OwnedRoomId, AbortHandle>>,
     /// Callers requesting a room that is opening wait for it to become ready.
     opening: Mutex<()>,
     built: Cell<u32>,
@@ -116,6 +114,9 @@ pub(crate) struct Timelines {
 impl Timelines {
     pub(crate) fn clear(&self) {
         for (_, (_, pending)) in self.loading_threads.borrow_mut().drain() {
+            pending.abort();
+        }
+        for (_, pending) in self.focusing.borrow_mut().drain() {
             pending.abort();
         }
         // The task holds a reference to its own `Open`. Abort it explicitly on close.
@@ -130,10 +131,17 @@ impl Timelines {
         if let Some((_, pending)) = self.loading_threads.borrow_mut().remove(room) {
             pending.abort();
         }
+        self.cancel_focus(room);
         for map in [&self.open, &self.threads] {
             if let Some(open) = map.borrow_mut().remove(room) {
                 abort(&open);
             }
+        }
+    }
+
+    fn cancel_focus(&self, room: &matrix_sdk::ruma::RoomId) {
+        if let Some(pending) = self.focusing.borrow_mut().remove(room) {
+            pending.abort();
         }
     }
 
@@ -180,13 +188,13 @@ fn abort(open: &Open) {
 }
 
 /// Messages already visible before a send.
-pub(crate) struct Shown(Option<(watch::Receiver<HashSet<MessageId>>, HashSet<MessageId>)>);
+pub(crate) struct Shown(Option<(watch::Receiver<Mine>, HashSet<MessageId>)>);
 
 impl Shown {
     /// Wait briefly for the sent message to replace the placeholder without flicker. Continue on timeout.
     pub(crate) async fn wait(self) {
         let Some((mut now, before)) = self.0 else { return };
-        let appeared = pin!(now.wait_for(|mine| !mine.is_subset(&before)));
+        let appeared = pin!(now.wait_for(|mine| mine.as_ref().is_some_and(|mine| !mine.is_subset(&before))));
         future::select(appeared, pin!(sleep(ECHO))).await;
     }
 }
@@ -195,7 +203,7 @@ impl Session {
     pub(crate) fn shown(&self, id: &RoomId) -> Result<Shown> {
         Ok(Shown(self.timelines.get(&parse_room(id)?).map(|open| {
             let now = open.mine.subscribe();
-            let before = now.borrow().clone();
+            let before = now.borrow().clone().unwrap_or_default();
             (now, before)
         })))
     }
@@ -313,21 +321,31 @@ impl Session {
     ) -> Result<Outcome> {
         let target = parse_event(event)?;
         let room = self.room(id)?;
-        let _guard = self.timelines.opening.lock().await;
-        let open = self.timelines.get(room.room_id());
+        let room_id = room.room_id().to_owned();
+        let guard = self.timelines.opening.lock().await;
+        self.timelines.cancel_focus(&room_id);
+        let open = self.timelines.get(&room_id);
         let open = open.ok_or_else(|| error::not_found("This chat is closed"))?;
         // Already loaded. The UI only needs to scroll to it.
         if open.timeline.item_by_event_id(&target).await.is_some() {
             return Ok(Outcome::Done);
         }
-        // This fails for missing or inaccessible messages.
-        let view = View::Context(target.clone());
-        let timeline = self.build_timeline(&room, &view).await?;
-        if timeline.item_by_event_id(&target).await.is_none() {
-            return Err(error::not_found("The message is outside this chat"));
-        }
-        self.install(ctx, room, timeline, view)?;
-        Ok(Outcome::Done)
+        // A slow provider must not block other commands, so the request runs without the lock. Closing
+        // the chat, sending or jumping elsewhere aborts it.
+        let (focus, cancel) = future::abortable(async move {
+            // This fails for missing or inaccessible messages.
+            let view = View::Context(target.clone());
+            let timeline = self.build_timeline(&room, &view).await?;
+            if timeline.item_by_event_id(&target).await.is_none() {
+                return Err(error::not_found("The message is outside this chat"));
+            }
+            let _guard = self.timelines.opening.lock().await;
+            self.install(ctx, room, timeline, view)?;
+            Ok(Outcome::Done)
+        });
+        self.timelines.focusing.borrow_mut().insert(room_id, cancel);
+        drop(guard);
+        focus.await.map_err(|_| Failure::new(FailureKind::Cancelled, "Jump canceled"))?
     }
 
     pub(crate) async fn focus_latest(self: &Rc<Self>, ctx: &Ctx, id: &RoomId) -> Result<Outcome> {
@@ -337,7 +355,13 @@ impl Session {
 
     /// Return to the latest messages before sending.
     pub(crate) async fn show_latest(self: &Rc<Self>, ctx: &Ctx, id: &RoomId) -> Result<()> {
-        self.go_latest(ctx, id, None, None).await
+        self.go_latest(ctx, id, None, None).await?;
+        // `shown` needs the messages from before the send, so wait for a new timeline to publish them.
+        if let Some(open) = self.timelines.get(&parse_room(id)?) {
+            let mut mine = open.mine.subscribe();
+            future::select(pin!(mine.wait_for(Option::is_some)), pin!(sleep(ECHO))).await;
+        }
+        Ok(())
     }
 
     /// Replace the focused timeline with the live timeline. Load back to `anchor` if supplied. If `only` is
@@ -351,6 +375,10 @@ impl Session {
     ) -> Result<()> {
         let room_id = parse_room(id)?;
         let guard = self.timelines.opening.lock().await;
+        // Returning on request overrides a pending jump. Reaching the present by scrolling does not.
+        if only.is_none() {
+            self.timelines.cancel_focus(&room_id);
+        }
         let wanted =
             |open: &Rc<Open>| open.view.focus().is_some() && only.is_none_or(|only| Rc::ptr_eq(only, open));
         if !self.timelines.get(&room_id).is_some_and(|open| wanted(&open)) {
@@ -539,6 +567,15 @@ async fn publish(
     let mut thread_order = threads::Order::default();
     let mut fetched = HashSet::new();
     let mut published: Option<salve_api::Timeline> = None;
+    // Reply targets may need the provider. Fetch them beside the loop, so that no request holds back the
+    // next snapshot.
+    let (wanted, unfetched) = mpsc::unbounded::<OwnedEventId>();
+    let timeline = &open.timeline;
+    let replies = unfetched.for_each_concurrent(REPLY_FETCHES, |event| async move {
+        if let Err(error) = timeline.fetch_details_for_event(&event).await {
+            log::debug!("Reply target unavailable: {error}");
+        }
+    });
     // Resolve names for readers and reactors. The SDK supplies senders. Poll alongside the loop to avoid
     // holding a lock needed by the next snapshot.
     let named = Cell::new(false);
@@ -565,13 +602,11 @@ async fn publish(
                         Event::Thread { root: salve_api::EventId::new(root.as_str()), timeline }
                     }
                 });
-                open.mine.send_replace(mine);
+                open.mine.send_replace(Some(mine));
             }
             for event in missing {
-                if fetched.insert(event.clone())
-                    && let Err(error) = open.timeline.fetch_details_for_event(&event).await
-                {
-                    log::debug!("Reply target unavailable: {error}");
+                if fetched.insert(event.clone()) {
+                    let _ = wanted.unbounded_send(event);
                 }
             }
             let expiry = expires.map(|at| {
@@ -581,15 +616,16 @@ async fn publish(
             let mut expiry: OptionFuture<_> = expiry.into();
             select! {
                 _ = expiry => {}
-                change = changes.next() => if change.is_none() { return },
+                change = changes.next() => if change.is_none() { break },
                 _ = refreshes.next() => {}
             }
             sleep(COALESCE).await;
             while let Some(Some(_)) = changes.next().now_or_never() {}
             while let Some(Some(())) = refreshes.next().now_or_never() {}
         }
+        wanted.close_channel();
     };
-    futures_util::future::join(members, publishing).await;
+    futures_util::future::join3(members, replies, publishing).await;
 }
 
 /// Full snapshot plus the replies whose original messages still need fetching.
@@ -609,7 +645,7 @@ async fn snapshot(
     let newer = if open.view.focus().is_some() { open.newer.borrow().clone() } else { History::Complete };
     let me = session.client.user_id();
     let can_redact = match me {
-        Some(me) => rooms::power_levels(room).await.user_can_redact_event_of_other(me),
+        Some(me) => room.power_levels_or_default().await.user_can_redact_event_of_other(me),
         None => false,
     };
     let online = session.online.get();
@@ -622,17 +658,13 @@ async fn snapshot(
     let receipts::Readers { counts: readers, mut anchors } =
         positions.resolve(session, room, open, &items).await;
 
-    let ids: HashMap<&matrix_sdk::ruma::EventId, &str> = items
-        .iter()
-        .filter_map(|item| Some((item.as_event()?.event_id()?, item.unique_id().0.as_str())))
-        .collect();
-
     let mut translated = Vec::with_capacity(items.len());
     let mut next_cache = HashMap::with_capacity(items.len());
     let mut missing = Vec::new();
     // SDK thread pagination inserts the root when /relations has no next
     // token. It may still return false for reached_start on a filled gap.
-    let mut reached_start = matches!(&open.view, View::Thread(root) if ids.contains_key::<EventId>(root));
+    let mut reached_start = matches!(&open.view, View::Thread(root)
+        if items.iter().any(|item| item.as_event().and_then(EventTimelineItem::event_id) == Some(&**root)));
     let pending = queue::pending(room).await;
     let leaving = match me {
         Some(me) => reaction::leaving(room, me, &pending).await,
@@ -706,7 +738,6 @@ async fn snapshot(
                     session,
                     room,
                     items: &items,
-                    ids: &ids,
                     online,
                     can_redact,
                     blocked,
@@ -743,7 +774,7 @@ async fn snapshot(
                 Arc::make_mut(message).read_by = anchor.unwrap_or_default();
             }
         }
-        // Keep pending sends last, in queue order.
+        // Pending sends come last in queue order, so this blocks only those behind the rejected one.
         if let Some(event) = item.as_event()
             && matches!(event.send_state(), Some(EventSendState::SendingFailed { is_recoverable: false, .. }))
         {
@@ -781,7 +812,6 @@ struct Context<'a> {
     session: &'a Session,
     room: &'a SdkRoom,
     items: &'a Vector<Arc<SdkItem>>,
-    ids: &'a HashMap<&'a matrix_sdk::ruma::EventId, &'a str>,
     online: bool,
     can_redact: bool,
     blocked: bool,
@@ -848,10 +878,7 @@ impl Context<'_> {
                 }
             }
             TimelineItemContent::ProfileChange(change) => match change.displayname_change() {
-                Some(name) => Notice::NameChanged {
-                    old: name.old.as_deref().map(Into::into),
-                    new: name.new.as_deref().map(Into::into),
-                },
+                Some(name) => Notice::NameChanged { new: name.new.as_deref().map(Into::into) },
                 None => Notice::AvatarChanged,
             },
             TimelineItemContent::OtherState(state) => state_notice(state.content())?,
@@ -921,6 +948,8 @@ impl Context<'_> {
                     (poll.map_or(Body::Unsupported, Body::Poll), state.is_edit())
                 }
                 MsgLikeKind::Sticker(sticker) => {
+                    cited.me =
+                        event.original_json().zip(me).is_some_and(|(raw, me)| mentions::notifies(raw, me));
                     let sticker = sticker.content();
                     let source = MediaSource::from(sticker.source.clone());
                     let media = Media {
@@ -1091,7 +1120,6 @@ impl Context<'_> {
     }
 
     async fn reply(&self, event_id: OwnedEventId, details: &TimelineDetails<Box<EmbeddedEvent>>) -> Reply {
-        let id = self.ids.get(&*event_id).map_or(event_id.as_str(), |id| id);
         let original = match details {
             TimelineDetails::Ready(original) => Some(original),
             _ => None,
@@ -1101,7 +1129,6 @@ impl Context<'_> {
             None => None,
         };
         Reply {
-            id: MessageId::new(id),
             event: salve_api::EventId::new(event_id.as_str()),
             sender: original.map(|original| self.sender(&original.sender, &original.sender_profile)),
             preview,
@@ -1234,10 +1261,9 @@ fn state_notice(change: &AnyOtherStateEventContentChange) -> Option<Notice> {
     Some(match change {
         State::RoomCreate(_) => Notice::Created,
         State::RoomEncryption(_) => Notice::EncryptionEnabled,
-        State::RoomName(StateEventContentChange::Original { content, prev_content }) => Notice::RoomRenamed {
-            old: prev_content.as_ref().and_then(|previous| previous.name.as_deref()).map(Into::into),
-            new: content.name.as_str().into(),
-        },
+        State::RoomName(StateEventContentChange::Original { content, .. }) => {
+            Notice::RoomRenamed { new: content.name.as_str().into() }
+        }
         State::RoomTopic(StateEventContentChange::Original { content, .. }) => {
             Notice::TopicChanged(content.topic.as_str().into())
         }
@@ -1315,7 +1341,7 @@ mod tests {
             sender: Person { id: PersonId::new("@ana:x"), name: "Ana".into(), avatar: None },
             mine,
             timestamp_ms: 0,
-            body: Body::Text("oi".into()),
+            body: Body::Text("hi".into()),
             reply_to: None,
             thread: None,
             reactions: Arc::default(),

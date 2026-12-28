@@ -748,6 +748,10 @@ impl WebWindowInner {
                 return;
             }
 
+            // Salve: GPUI has the whole of Enter, also when its action propagates. Left to the
+            // browser, the mirror would report a line break and deliver Enter a second time.
+            let is_enter = key == "enter";
+
             let keystroke = Keystroke {
                 modifiers: keystroke_modifiers(&key, modifiers),
                 key,
@@ -761,7 +765,7 @@ impl WebWindowInner {
             }));
 
             if let Some(result) = result {
-                if !result.propagate {
+                if !result.propagate || is_enter {
                     event.prevent_default();
                     this.schedule_ime_mirror_sync();
                     return;
@@ -1020,8 +1024,9 @@ impl WebWindowInner {
     /// intercepts the intents that must not mutate the mirror element;
     /// ordinary edits deliberately proceed to the element and are imported
     /// by `register_input`. Desktop keystrokes never reach this handler,
-    /// because `register_key_down` calls `preventDefault()` for every
-    /// keystroke it inserts, which cancels the corresponding `beforeinput`.
+    /// because `register_key_down` calls `preventDefault()` for Enter and
+    /// every keystroke it inserts, which cancels the corresponding
+    /// `beforeinput`.
     fn register_before_input(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
         self.listen_input("beforeinput", move |event: JsValue| {
@@ -1069,10 +1074,13 @@ impl WebWindowInner {
             let Some(clipboard_data) = event.clipboard_data() else {
                 return;
             };
+            // Salve: the mirror textarea keeps only LF, so a CR in the document would shift the
+            // offsets that IME edits are applied at.
             let text = clipboard_data
                 .get_data("text/plain")
                 .ok()
-                .filter(|text| !text.is_empty());
+                .filter(|text| !text.is_empty())
+                .map(|text| text.replace("\r\n", "\n").replace('\r', "\n"));
 
             // File handles must be collected synchronously: the browser
             // clears `clipboardData`'s item list once this handler returns,

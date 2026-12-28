@@ -4,7 +4,7 @@
 mod support;
 
 use salve_api::*;
-use support::{Device, PASSWORD, data_dir, register, say, see, server};
+use support::{Device, data_dir, join_and_open, register, say, see, sign_in};
 
 #[test]
 #[ignore = "requires infra/dev"]
@@ -32,14 +32,8 @@ fn archive_and_pin_are_personal_and_independent_of_favourites_notifications_and_
     main.wait("pinned", |s| s.room(&room)?.chat_pinned.then_some(()));
     main.ok(Command::SetArchived { room: room.clone(), archived: true });
     main.wait("archived", |s| s.room(&room)?.archived.then_some(()));
-    let mut second = Device::start("archive-second", &data_dir("archive-second"));
-    second.ok(Command::SignInWithPassword {
-        server: server(),
-        user: username.into(),
-        password: Secret::new(PASSWORD),
-    });
-    assert_eq!(second.signed_in().user_id, account.user_id);
-    second.online();
+    let (mut second, signed_in) = sign_in("archive-second", &username);
+    assert_eq!(signed_in.user_id, account.user_id);
     second.wait("archive on second device", |s| {
         let r = s.room(&room)?;
         (r.archived && r.chat_pinned && r.favourite && r.notify == NotifyMode::Muted).then_some(())
@@ -106,15 +100,8 @@ fn saved_messages_sync_privately_and_respect_edits_and_redactions() {
     let expected = [second.clone(), first.clone()];
     main.wait("most recently saved first", |s| (s.room(&room)?.bookmarks.as_ref() == expected).then_some(()));
     assert!(main.state.room(&room).unwrap().pinned.is_empty());
-    assert!(friend.state.room(&room).unwrap().bookmarks.is_empty());
-    let mut laptop = Device::start("saves-laptop", &data_dir("saves-laptop"));
-    laptop.ok(Command::SignInWithPassword {
-        server: server(),
-        user: username.into(),
-        password: Secret::new(PASSWORD),
-    });
-    assert_eq!(laptop.signed_in().user_id, account.user_id);
-    laptop.online();
+    let (mut laptop, signed_in) = sign_in("saves-laptop", &username);
+    assert_eq!(signed_in.user_id, account.user_id);
     laptop.wait("saved on second device", |s| (s.room(&room)?.bookmarks.as_ref() == expected).then_some(()));
     friend.ok(Command::EditMessage {
         room: room.clone(),
@@ -138,11 +125,11 @@ fn saved_messages_sync_privately_and_respect_edits_and_redactions() {
     main.wait("removed on second device", |s| {
         (s.room(&room)?.bookmarks.as_ref() == std::slice::from_ref(&second)).then_some(())
     });
-    assert!(friend.state.room(&room).unwrap().bookmarks.is_empty());
-    assert!(friend.state.room(&room).unwrap().pinned.is_empty());
     for device in [&mut main, &mut laptop, &mut friend] {
         device.assert_one_reply_each();
     }
+    assert!(friend.state.room(&room).unwrap().bookmarks.is_empty());
+    assert!(friend.state.room(&room).unwrap().pinned.is_empty());
 }
 
 #[test]
@@ -151,8 +138,8 @@ fn adding_a_third_person_never_silently_reuses_a_direct_chat() {
     let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
     let username = format!("dm{tag}");
     let (mut main, _) = register("dm-host", &username);
-    let (mut friend, other) = register("dm-friend", &format!("amigo{tag}"));
-    let (mut visitor, third) = register("dm-visitor", &format!("outra{tag}"));
+    let (mut friend, other) = register("dm-friend", &format!("friend{tag}"));
+    let (mut visitor, third) = register("dm-visitor", &format!("outsider{tag}"));
     let room = main.room(Command::StartDirect(other.user_id.clone()));
     friend.wait("invitation", |s| s.room(&room).map(|_| ()));
     friend.ok(Command::Join(room.clone()));
@@ -214,12 +201,7 @@ fn local_drafts_survive_restarts_without_syncing_and_replies_use_event_ids() {
     let (mut main, account) = support::register_at("composer-main", &username, &dir);
     let (mut friend, other) = register("composer-peer", &format!("peer{tag}"));
     let room = main.room(Command::StartDirect(other.user_id));
-    friend.wait("invitation", |s| s.room(&room).map(|_| ()));
-    friend.ok(Command::Join(room.clone()));
-    for device in [&mut main, &mut friend] {
-        device.wait("both joined", |s| (s.room(&room)?.member_count == 2).then_some(()));
-        device.ok(Command::OpenTimeline(room.clone()));
-    }
+    join_and_open(&mut main, &mut friend, &room);
     say(&mut friend, &room, "Meet at the beach?");
     let event = see(&mut main, &room, "Meet at the beach?").event.unwrap();
     let draft = TextDraft {
@@ -233,16 +215,11 @@ fn local_drafts_survive_restarts_without_syncing_and_replies_use_event_ids() {
     main.ok(Command::SaveTextDraft(draft.clone()));
     assert_eq!(main.ok(Command::LoadTextDrafts), saved);
     assert_eq!(friend.ok(Command::LoadTextDrafts), none);
-    let mut second = Device::start("composer-second", &data_dir("composer-second"));
-    second.ok(Command::SignInWithPassword {
-        server: server(),
-        user: username.into(),
-        password: Secret::new(PASSWORD),
-    });
-    assert_eq!(second.signed_in().user_id, account.user_id);
-    second.online();
+    let (mut second, signed_in) = sign_in("composer-second", &username);
+    assert_eq!(signed_in.user_id, account.user_id);
     second.wait("second device sees room", |s| s.room(&room).map(|_| ()));
     assert_eq!(second.ok(Command::LoadTextDrafts), none);
+    friend.wait("events", |_| Some(()));
     assert!(friend.state.text(&room, &draft.text).is_none());
     main.assert_one_reply_each();
     drop(main);
@@ -297,14 +274,8 @@ fn personal_notes_reuse_one_encrypted_room_and_lock_if_someone_is_invited() {
     let second = main.send(open.clone());
     let Outcome::Room(room) = main.result(first).unwrap() else { panic!("Expected a room") };
     assert_eq!(main.result(second).unwrap(), Outcome::Room(room.clone()));
-    let mut laptop = Device::start("notes-laptop", &data_dir("notes-laptop"));
-    laptop.ok(Command::SignInWithPassword {
-        server: server(),
-        user: username.clone().into(),
-        password: Secret::new(PASSWORD),
-    });
-    assert_eq!(laptop.signed_in().user_id, account.user_id);
-    laptop.online();
+    let (mut laptop, signed_in) = sign_in("notes-laptop", &username);
+    assert_eq!(signed_in.user_id, account.user_id);
     for device in [&mut main, &mut laptop] {
         device.wait("personal notes", |s| {
             let r = s.room(&room)?;
@@ -379,8 +350,11 @@ fn chat_lists_cross_devices_without_affecting_other_tags_or_members() {
     let (mut main, account) = register("lists-main", &username);
     let (mut friend, other) = register("lists-friend", &format!("other{tag}"));
     let dm = main.room(Command::StartDirect(other.user_id.clone()));
-    let group =
-        main.room(Command::CreateGroup { name: "Quintal".into(), avatar: None, invite: vec![other.user_id] });
+    let group = main.room(Command::CreateGroup {
+        name: "Backyard".into(),
+        avatar: None,
+        invite: vec![other.user_id],
+    });
     for id in [&dm, &group] {
         friend.wait("invitation", |s| s.room(id).map(|_| ()));
         friend.ok(Command::Join(id.clone()));
@@ -398,14 +372,8 @@ fn chat_lists_cross_devices_without_affecting_other_tags_or_members() {
         let r = s.room(&dm)?;
         (r.lists.contains(&family) && r.lists.contains(&weekend) && r.favourite).then_some(())
     });
-    let mut second = Device::start("lists-second", &data_dir("lists-second"));
-    second.ok(Command::SignInWithPassword {
-        server: server(),
-        user: username.into(),
-        password: Secret::new(PASSWORD),
-    });
-    assert_eq!(second.signed_in().user_id, account.user_id);
-    second.online();
+    let (mut second, signed_in) = sign_in("lists-second", &username);
+    assert_eq!(signed_in.user_id, account.user_id);
     second.wait("lists on second device", |s| {
         (s.room(&dm)?.lists.len() == 2 && s.room(&group)?.lists.contains(&family)).then_some(())
     });
@@ -417,11 +385,11 @@ fn chat_lists_cross_devices_without_affecting_other_tags_or_members() {
             && s.room(&group)?.lists.is_empty())
         .then_some(())
     });
-    for id in [&dm, &group] {
-        assert!(friend.state.room(id).unwrap().lists.is_empty());
-    }
     for device in [&mut main, &mut second, &mut friend] {
         device.assert_one_reply_each();
+    }
+    for id in [&dm, &group] {
+        assert!(friend.state.room(id).unwrap().lists.is_empty());
     }
 }
 

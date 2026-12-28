@@ -2,7 +2,6 @@
 //! its join rule, encryption, history visibility, members or power levels.
 use crate::{
     error::{self, Result},
-    rooms,
     session::Session,
     spaces::{self, Child},
 };
@@ -75,7 +74,8 @@ impl Session {
         let room = self.room(id)?;
         if room.state() != RoomState::Joined
             || !room.is_space()
-            || !rooms::power_levels(&room)
+            || !room
+                .power_levels_or_default()
                 .await
                 .user_can_send_state(self.own_user()?, StateEventType::SpaceChild)
         {
@@ -110,7 +110,8 @@ impl Session {
                 let item = self.room(&channel)?;
                 if item.state() != RoomState::Joined
                     || item.is_space()
-                    || !rooms::power_levels(&item)
+                    || !item
+                        .power_levels_or_default()
                         .await
                         .user_can_send_state(self.own_user()?, StateEventType::SpaceParent)
                 {

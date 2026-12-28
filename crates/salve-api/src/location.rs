@@ -67,7 +67,7 @@ impl GeoPoint {
         if let Some((lat, lon)) = value.split_once(';') {
             return Self::new(number(&lat.trim().replace(',', "."))?, number(&lon.trim().replace(',', "."))?);
         }
-        let (lat, lon) = value.split_once([',', ' '])?;
+        let (lat, lon) = value.split_once(',').or_else(|| value.split_once(' '))?;
         Self::new(number(lat.trim())?, number(lon.trim())?)
     }
 
@@ -119,6 +119,7 @@ mod tests {
         for input in [
             "-22,91; -43,17",
             "-22.91, -43.17",
+            "-22.91 , -43.17",
             "-22.91 -43.17",
             "geo:-22.91,-43.17",
             "GEO:-22.91,-43.17,2;crs=wgs84;u=10",

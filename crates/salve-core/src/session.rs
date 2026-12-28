@@ -255,6 +255,10 @@ pub(crate) fn remove_orphan_stores(ctx: &Ctx, keep: Option<&StoreRef>) {
     }
     #[cfg(target_family = "wasm")]
     {
+        // IndexedDB databases cannot be renamed. Keep them all while an unreadable account is backed up.
+        if !matches!(ctx.config.secrets.get(&crate::secrets::backup_key(RECORD_KEY)), Ok(None)) {
+            return;
+        }
         let prefix = ctx.config.data_dir.display();
         let keep = keep.map(|store| format!("{prefix}-{}", store.name));
         crate::runtime::browser::delete_databases(&format!("{prefix}-account-"), keep.as_deref());
@@ -267,7 +271,7 @@ pub(crate) fn read_record(ctx: &Ctx) -> Result<Option<Record>> {
     serde_json::from_str(&json).map(Some).map_err(error::storage)
 }
 
-/// Before replacing an unreadable account, move the backed-up secret and databases out of the scope of
+/// Before replacing an unreadable account, back up the secret and keep its databases out of the scope of
 /// [`remove_orphan_stores`].
 pub(crate) fn preserve_unreadable(ctx: &Ctx) {
     if !ctx.unreadable_record.replace(false) {
@@ -280,7 +284,7 @@ pub(crate) fn preserve_unreadable(ctx: &Ctx) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str().filter(|name| name.starts_with("account-")) else { continue };
-            let kept = ctx.config.data_dir.join(format!("preservado-{name}"));
+            let kept = ctx.config.data_dir.join(format!("preserved-{name}"));
             if let Err(error) = std::fs::rename(entry.path(), kept) {
                 log::warn!(error:? = error; "Could not retain database");
             }
