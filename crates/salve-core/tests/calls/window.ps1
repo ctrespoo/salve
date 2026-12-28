@@ -1,6 +1,6 @@
 # A 720p synthetic source. A nearly transparent, click-through window keeps drawing
 # without taking focus. Windows may suspend capture for windows entirely off screen.
-param([string]$Title = 'salve-rtc-window')
+param([string]$Title = 'salve-rtc-window', [int]$OwnerId = 0)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
@@ -48,4 +48,20 @@ public sealed class TestSource : Form
     }
 }
 '@
-[System.Windows.Forms.Application]::Run([TestSource]::new($Title))
+# An abrupt exit of the test runner must not leave a transparent window behind.
+$form = [TestSource]::new($Title)
+try {
+    if ($OwnerId) {
+        try { $owner = [Diagnostics.Process]::GetProcessById($OwnerId) }
+        catch [ArgumentException] { return }
+        $watch = [System.Windows.Forms.Timer]::new()
+        $watch.Interval = 1000
+        $watch.add_Tick({ if ($owner.HasExited) { $form.Close() } })
+        $watch.Start()
+    }
+    [System.Windows.Forms.Application]::Run($form)
+} finally {
+    if ($watch) { $watch.Dispose() }
+    if ($owner) { $owner.Dispose() }
+    $form.Dispose()
+}

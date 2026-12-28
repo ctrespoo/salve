@@ -90,6 +90,10 @@ try {
     $previous = Join-Path $stage 'releases.win.json'
     if ($Draft) {
         if ($SkipTests) { throw 'Draft uploads require tests' }
+        $publishedKey = (Get-Content -Raw -LiteralPath 'docs/update.pub').Trim()
+        if ($publishedKey -cne (Get-Content -Raw -LiteralPath $public).Trim()) {
+            throw 'The release key does not match docs/update.pub. Check the signing identity before publishing.'
+        }
         $changes = git status --porcelain
         if ($LASTEXITCODE -or $changes) { throw 'Commit the release changes before uploading' }
         $commit = git rev-parse HEAD

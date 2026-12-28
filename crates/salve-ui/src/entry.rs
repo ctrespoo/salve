@@ -126,6 +126,10 @@ impl Salve {
         let wide = self.width >= 940.;
         let pad = if self.small() { 16. } else { 48. };
         let short = self.height < 812.;
+        // Browser sign-in leaves room for a piece of the rooftop scene on phones.
+        // Keep the form compact when a password or an on-screen keyboard needs the space.
+        let mobile_art = !wide && self.platform.external_login_only() && self.height >= 600.;
+        let footer_signup = short && !mobile_art;
         let artwork_width = if wide { (self.width * 0.46).min(self.height * 0.79) } else { 0. };
         let header_width = self.width - artwork_width - pad * 2.;
         let header = row()
@@ -189,6 +193,16 @@ impl Salve {
             .gap(px(if short { if self.small() { 11. } else { 14. } } else { 20. }))
             .when(!short, |d| d.py_4())
             .flex_none()
+            .when(mobile_art, |d| {
+                d.child(
+                    img("art/lajes.png")
+                        .w_full()
+                        .h(px((self.height * 0.29).min(240.)))
+                        .mb_3()
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(px(22.)),
+                )
+            })
             .child(
                 col()
                     .gap_2()
@@ -279,7 +293,7 @@ impl Salve {
                             t.provider_old
                         }))
                     }
-                    if !short {
+                    if !footer_signup {
                         form = form.child(signup())
                     }
                 } else if self.requests.discovering() {
@@ -312,7 +326,9 @@ impl Salve {
                     .child(col().flex_none().items_center().min_h_full().justify_center().child(form)),
             )
             .when(
-                short && self.provider.is_some() && matches!(self.session, SessionState::SignedOut { .. }),
+                footer_signup
+                    && self.provider.is_some()
+                    && matches!(self.session, SessionState::SignedOut { .. }),
                 |d| d.child(signup().mt_1()),
             )
             .child(footer);

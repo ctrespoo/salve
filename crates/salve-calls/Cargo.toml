@@ -22,7 +22,7 @@ nokhwa = { version = "0.10.11", default-features = false, features = ["input-nat
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 wasapi = "0.28"
 windows-capture = "2.0.1"
-windows = { workspace = true, features = ["Graphics_Capture", "Security_Authorization_AppCapabilityAccess", "Win32_System_WinRT"] }
+windows = { workspace = true, features = ["Graphics_Capture", "Security_Authorization_AppCapabilityAccess"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",

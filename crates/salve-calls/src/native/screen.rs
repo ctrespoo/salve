@@ -21,7 +21,6 @@ use std::{
 use windows::{
     Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind},
     Security::Authorization::AppCapabilityAccess::{AppCapability, AppCapabilityAccessStatus as Access},
-    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::HSTRING,
 };
 use windows_capture::{
@@ -566,25 +565,9 @@ fn border_for(permission: Option<Access>) -> DrawBorderSettings {
 /// Only the worker started by an explicit share action may request access. Windows can
 /// require a border even when this application does not (for example, another capturer).
 fn capture_border(stop: &AtomicBool) -> DrawBorderSettings {
-    // windows-capture initializes its own thread later. The permission query runs
-    // here on a different, short-lived worker and needs its own apartment.
-    struct Apartment;
-    impl Drop for Apartment {
-        fn drop(&mut self) {
-            // SAFETY: This guard exists only after a successful RoInitialize, stays on this
-            // thread and is dropped after the permission query and its WinRT objects.
-            unsafe { RoUninitialize() };
-        }
-    }
-    if stop.load(Ordering::Relaxed) {
-        return DrawBorderSettings::Default;
-    }
-    // SAFETY: The worker owns this thread. The local guard balances every success, including S_FALSE.
-    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
-        return DrawBorderSettings::Default;
-    }
-    let _apartment = Apartment;
-    if !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+    // Leave WinRT activation to windows-rs, which retains the MTA backing its cached
+    // factories. A short-lived apartment here can tear it down before capture starts.
+    if stop.load(Ordering::Relaxed) || !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
         return DrawBorderSettings::Default;
     }
     if cfg!(test) || cfg!(debug_assertions) && std::env::var_os("SALVE_TEST_CAPTURE").is_some() {
@@ -695,7 +678,17 @@ mod tests {
         let title = format!("salve-preview-test-{}", std::process::id());
         let window = TestWindow(
             Command::new("powershell.exe")
-                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Title", &title])
+                .args([
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    script,
+                    "-Title",
+                    &title,
+                    "-OwnerId",
+                    &std::process::id().to_string(),
+                ])
                 .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
                 .spawn()
                 .unwrap(),

@@ -275,7 +275,7 @@ function sfuPipe() {
 // Match only our synthetic moving source, never an unrelated desktop window.
 const windowTitle = 'salve-rtc-presence-' + process.pid;
 function shareWindow() {
-  const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('window.ps1'), '-Title', windowTitle], { stdio: 'ignore', windowsHide: true });
+  const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('window.ps1'), '-Title', windowTitle, '-OwnerId', String(process.pid)], { stdio: 'ignore', windowsHide: true });
   children.push(child);
   return child;
 }

@@ -2,6 +2,22 @@
 
 The website and the Web client are static files. The Windows app gets signed updates from GitHub Releases. Neither path runs a Salve messaging service. For local development use the [build guide](development.md).
 
+## Verify a published release
+
+Download the installer from [Salve releases](https://github.com/ctrespoo/salve/releases/latest). Compare its SHA-256 with the value in the release notes before running it. You can compute it on Windows with `Get-FileHash .\Salve-win-Setup.exe -Algorithm SHA256`. The installer does not currently carry a Windows publisher certificate.
+
+To verify the update independently, use a trusted copy of the [public update key](update.pub). Download `releases.win.json`, `releases.win.json.minisig` and the corresponding full package into one directory. From the source checkout, set `$download` to that directory and run the commands below.
+
+```powershell
+cargo run --locked -p xtask -- verify --feed "$download/releases.win.json" --pubkey docs/update.pub --app Salve
+if ($LASTEXITCODE) { throw "Invalid update signature" }
+$asset = (Get-Content -Raw -LiteralPath "$download/releases.win.json" | ConvertFrom-Json).Assets[0]
+$package = Get-Item -LiteralPath (Join-Path $download $asset.FileName)
+if ($package.Length -ne $asset.Size -or (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash -ne $asset.SHA256) {
+    throw "Package does not match the signed update"
+}
+```
+
 ## Verify a local package
 
 On Windows x64 with the desktop prerequisites and the .NET SDK, run the following from the repository root.
@@ -41,7 +57,7 @@ cargo build --locked -p xtask
 ./target/debug/xtask.exe keygen --dir $keys
 ```
 
-The command creates `update.key` and `update.pub` and refuses to replace either. For existing keys, `./target/debug/xtask.exe check-key --key "$keys/update.key" --pubkey "$keys/update.pub"` verifies the pair without signing a file. The release script runs this check automatically. The release script accepts `-KeyDirectory $keys`. Its compatibility default is the ignored `deploy/keys` directory. No environment file, container registry or Docker service is required.
+The command creates `update.key` and `update.pub` and refuses to replace either. For existing keys, `./target/debug/xtask.exe check-key --key "$keys/update.key" --pubkey "$keys/update.pub"` verifies the pair without signing a file. The release script runs this check automatically. For a fork with a new signing identity, replace `docs/update.pub` with your own public verification key before uploading a draft. Keep the private key outside version control. The release script accepts `-KeyDirectory $keys`. Its compatibility default is the ignored `deploy/keys` directory. No environment file, container registry or Docker service is required.
 
 ## Prepare and review a version
 

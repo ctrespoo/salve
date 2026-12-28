@@ -201,7 +201,7 @@ const sfu = process.env.SALVE_SFU && {
 let browser;
 const windowTitle = 'salve-rtc-window-' + process.pid;
 const openWindow = () => {
-  const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('window.ps1'), '-Title', windowTitle], { windowsHide: true });
+  const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', here('window.ps1'), '-Title', windowTitle, '-OwnerId', String(process.pid)], { windowsHide: true });
   children.push(child);
   return child;
 };
@@ -578,7 +578,7 @@ try {
     await alice.run(`call ${room} off off off`);
     const failed = await alice.wait((e) => e.e === 'failed', 60000, mark);
     const seconds = (Date.now() - asked) / 1000;
-    check('gives up after approximately 30 seconds', !!failed && seconds < 40, { seconds, failed });
+    check('an unavailable initial connection fails in under 40 seconds', !!failed && seconds < 40, { seconds, failed });
     const phases = alice.events.slice(mark).filter((e) => e.e === 'call').map((e) => e.phase ?? null);
     check('stays in Connecting, then ends without joining', phases.includes('Connecting') && !phases.includes('Reconnecting') && alice.call.room === null, phases);
     check('membership is removed', await alice.until(() => sharing()?.call.length === 0), sharing());
