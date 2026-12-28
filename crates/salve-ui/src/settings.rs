@@ -361,6 +361,10 @@ impl Salve {
                         .flex_wrap()
                         .gap_2()
                         .child(self.btn("info", t.quick_guide, Self::open_guide))
+                        .child(self.btn("external-link", t.report_problem, |s, _, _| {
+                            s.platform
+                                .open_url("https://github.com/ctrespoo/salve/issues/new?template=bug.yml")
+                        }))
                         .child(self.btn("external-link", t.source_code, |s, _, _| {
                             s.platform.open_url("https://github.com/ctrespoo/salve")
                         }))
