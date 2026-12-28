@@ -56,7 +56,7 @@ cargo test --locked -p salve-ui --example demo --features driver
 cargo clippy --locked -p salve-web --target wasm32-unknown-unknown --features pages -- -D warnings
 ```
 
-After building the Pages bundle, check the landing page and WebAssembly startup using Edge and Node.js.
+After building the Pages bundle, check the landing page and WebAssembly startup using Edge and Node.js. The site checks include 1.25× desktop scaling, 2× and 3× phones, and rotation in both directions.
 
 ```powershell
 npm ci --prefix crates/salve-calls/tests/interop
@@ -64,7 +64,7 @@ node scripts/test-site.mjs
 node scripts/test-voice.mjs
 ```
 
-Run `node scripts/test-offline.mjs` on either Web build to exercise offline startup, cache isolation and staged updates under a project subpath. With the [local lab](../infra/dev/README.md) and a development build, `node scripts/test-client.mjs --devices-only` creates and revokes a disposable session. Use `--filters-only` to check the microphone preferences and a voice note after a reload, `--talk-only` to test push to talk, `--offline-only` to exercise an authenticated page across a simulated network loss, or `--all` to run the full browser suite.
+Run `node scripts/test-offline.mjs` on either Web build to exercise offline startup, cache isolation and staged updates under a project subpath. With the [local lab](../infra/dev/README.md) and a development build, `node scripts/test-client.mjs --devices-only` creates and revokes a disposable session. Use `--touch-only` to check sign-in, long presses, scrolling, swipe replies and draft restoration at 2× density. Use `--filters-only` to check the microphone preferences and a voice note after a reload, `--talk-only` to test push to talk, `--offline-only` to exercise an authenticated page across a simulated network loss, or `--all` to run the full browser suite.
 
 The [isolated Windows test](../infra/dev/README.md#isolated-windows-ui) runs the native binary twice and checks sign-in, read receipts, messages and a restored draft against the same lab.
 

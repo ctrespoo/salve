@@ -8,4 +8,6 @@ The browser renderer normally relies on embedded fonts. Salve extends the Canvas
 
 In scripts with contextual shaping or reordering, including Arabic and Devanagari, the fallback renders an entire word as one unit. Cursor movement and wrapping can therefore operate on a whole word. Test text entry, selection and line breaking on the Web before adding a locale.
 
-When upgrading GPUI, check whether upstream supports equivalent fallback and shaping. If so, remove the patch and the copy together. Otherwise reapply the documented changes to a clean upstream version and preserve the license and upstream notices.
+Salve also keeps the browser layout in CSS pixels in [window.rs](gpui_platform_web/src/window.rs). The renderer applies the screen density to the drawing buffer only. A browser can report inconsistent device-pixel boxes when emulating a high-density screen. When a GPU texture limit is reached, both axes use the same reduced scale. The full layout and touch targets stay in view. The site test covers phone densities and rotation.
+
+When upgrading GPUI, check whether upstream supports equivalent fallback, shaping and viewport sizing. If so, remove the patch and the copy together. Otherwise reapply the documented changes to a clean upstream version and preserve the license and upstream notices.

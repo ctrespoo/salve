@@ -2,6 +2,44 @@
 import { strict as assert } from 'node:assert';
 import { base, chromium, server } from './test-server.mjs';
 
+// Layout and tap coordinates are in CSS pixels. The drawing buffer must
+// follow devicePixelRatio even if devicePixelContentBoxSize reports CSS pixels.
+async function checkDensity(browser, width, height, density) {
+  const phone = width < 700;
+  const page = await browser.newPage({
+    viewport:{width,height}, hasTouch:phone, isMobile:phone, deviceScaleFactor:density,
+    locale:'pt-BR', reducedMotion:'reduce',
+  });
+  try {
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', route => route.request().url().startsWith(base) ? route.continue() : route.abort());
+    await page.goto(base+'web/');
+    await page.locator('#boot').waitFor({state:'detached',timeout:60000});
+    const check = async (w,h) => {
+      await page.waitForFunction(([w,h,density]) => {
+        const canvas = document.querySelector('canvas');
+        return canvas?.clientWidth === w && canvas.clientHeight === h
+          && canvas.width === Math.round(w*density) && canvas.height === Math.round(h*density);
+      }, [w,h,density], {timeout:10000});
+    };
+    await check(width,height);
+    if (process.env.SALVE_SCREENSHOTS) {
+      await page.screenshot({path:'target/web-density-'+density+'.png',scale:'css'});
+    }
+    if (phone) {
+      await page.setViewportSize({width:height,height:width});
+      await check(height,width);
+      await page.setViewportSize({width,height});
+      await check(width,height);
+    }
+    assert.deepEqual(errors,[]);
+    console.log('Verified '+width+'x'+height+' at '+density+'x'+(phone ? ' and rotation.' : '.'));
+  } finally {
+    await page.close();
+  }
+}
+
 let browser;
 try {
   browser = await chromium.launch({
@@ -152,6 +190,10 @@ try {
   assert.equal(await page.locator('html').getAttribute('lang'), 'pt-BR');
   assert.equal(await page.evaluate(() => localStorage.getItem('salve.setting.language')), 'fr-CA');
   assert.deepEqual(errors,[]);
+  await page.close();
+  await checkDensity(browser, 360, 800, 3);
+  await checkDensity(browser, 390, 780, 2);
+  await checkDensity(browser, 1024, 720, 1.25);
   console.log('Both locales, 5 widths, phone and desktop tours, download, WebAssembly startup, OAuth and E2EE paths passed.');
 } finally {
   await browser?.close();

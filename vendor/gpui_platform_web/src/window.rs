@@ -57,7 +57,6 @@ pub(crate) struct WebWindowInner {
     pub(crate) canvas: web_sys::HtmlCanvasElement,
     pub(crate) ime_mirror: ImeMirror,
     pub(crate) viewport: RefCell<WebViewport>,
-    pub(crate) has_device_pixel_support: bool,
     pub(crate) is_mac: bool,
     pub(crate) touch_input: bool,
     pub(crate) state: RefCell<WebWindowMutableState>,
@@ -65,8 +64,6 @@ pub(crate) struct WebWindowInner {
     pub(crate) click_state: RefCell<ClickState>,
     pub(crate) touch_ids: RefCell<TouchIds>,
     pub(crate) pressed_button: Cell<Option<MouseButton>>,
-    pub(crate) last_physical_size: Cell<(u32, u32)>,
-    pub(crate) notify_scale: Cell<bool>,
     pub(crate) is_composing: Cell<bool>,
     /// Set while the hidden input is refocused to show or hide the keyboard.
     /// That is a keyboard-visibility hint, not a real activity change;
@@ -160,7 +157,6 @@ impl WebWindow {
             .ok_or_else(|| anyhow::anyhow!("No `body` found on document"))?;
         let dpr = browser_window.device_pixel_ratio() as f32;
         let max_texture_dimension = context.device.limits().max_texture_dimension_2d;
-        let has_device_pixel_support = check_device_pixel_support();
         let renderer_config = WgpuSurfaceConfig {
             size: Size {
                 width: DevicePixels(0),
@@ -211,7 +207,6 @@ impl WebWindow {
             canvas,
             ime_mirror,
             viewport: RefCell::new(viewport),
-            has_device_pixel_support,
             is_mac,
             touch_input,
             state: RefCell::new(mutable_state),
@@ -219,8 +214,6 @@ impl WebWindow {
             click_state: RefCell::new(ClickState::default()),
             touch_ids: RefCell::new(TouchIds::default()),
             pressed_button: Cell::new(None),
-            last_physical_size: Cell::new((0, 0)),
-            notify_scale: Cell::new(false),
             is_composing: Cell::new(false),
             suppress_focus_status_events: Cell::new(false),
             gesture_start_visual_viewport_height: Cell::new(0.0),
@@ -288,96 +281,47 @@ impl WebWindow {
                 None => return,
             };
 
-            let dpr = inner.browser_window.device_pixel_ratio();
-            let dpr_f32 = dpr as f32;
-
-            let (physical_width, physical_height, logical_width, logical_height) =
-                if inner.has_device_pixel_support {
-                    let size: web_sys::ResizeObserverSize = entry
-                        .device_pixel_content_box_size()
-                        .get(0)
-                        .unchecked_into();
-                    let pw = size.inline_size() as u32;
-                    let ph = size.block_size() as u32;
-                    let lw = pw as f64 / dpr;
-                    let lh = ph as f64 / dpr;
-                    (pw, ph, lw as f32, lh as f32)
-                } else {
-                    // Safari fallback: use contentRect (always CSS px).
-                    let rect = entry.content_rect();
-                    let lw = rect.width() as f32;
-                    let lh = rect.height() as f32;
-                    let pw = (lw as f64 * dpr).round() as u32;
-                    let ph = (lh as f64 * dpr).round() as u32;
-                    (pw, ph, lw, lh)
-                };
-
-            let scale_changed = inner.notify_scale.replace(false);
-            let prev = inner.last_physical_size.get();
-            let size_changed = prev != (physical_width, physical_height);
-
-            if !scale_changed && !size_changed {
-                return;
-            }
-            inner
-                .last_physical_size
-                .set((physical_width, physical_height));
-
-            // Skip rendering to a zero-size canvas (e.g. display:none).
-            if physical_width == 0 || physical_height == 0 {
-                {
-                    let mut s = inner.state.borrow_mut();
-                    s.bounds.size = Size::default();
-                    s.scale_factor = dpr_f32;
+            // Salve: layout and pointer positions use CSS pixels. Device-pixel
+            // boxes can report a different density from window.devicePixelRatio
+            // in a scaled browser. Only scale the drawing buffer, exactly once.
+            let rect = entry.content_rect();
+            let width = rect.width();
+            let height = rect.height();
+            let requested = inner.browser_window.device_pixel_ratio();
+            let limit = f64::from(inner.state.borrow().max_texture_dimension);
+            // Keep the entire layout and its aspect ratio on a limited GPU.
+            let scale = requested.min(limit / width.max(height).max(1.0));
+            let physical_width = (width * scale).round() as u32;
+            let physical_height = (height * scale).round() as u32;
+            let visible = physical_width > 0 && physical_height > 0;
+            let logical = if visible {
+                Size {
+                    width: px(width as f32),
+                    height: px(height as f32),
                 }
-                // Still fire the callback so GPUI knows the window is gone.
-                inner.with_callback(
-                    |callbacks| &mut callbacks.resize,
-                    |callback| callback(Size::default(), dpr_f32),
-                );
-                return;
+            } else {
+                Size::default()
+            };
+            let scale = scale as f32;
+            {
+                let mut state = inner.state.borrow_mut();
+                if state.bounds.size == logical && state.scale_factor == scale {
+                    return;
+                }
+                state.bounds.size = logical;
+                state.scale_factor = scale;
             }
-
-            let max_texture_dimension = inner.state.borrow().max_texture_dimension;
-            let clamped_width = physical_width.min(max_texture_dimension);
-            let clamped_height = physical_height.min(max_texture_dimension);
-
-            // Recompute the logical size from the clamped physical size so
-            // that scale_factor still maps GPUI's logical bounds exactly onto
-            // the surface; otherwise clamping would silently distort the
-            // effective scale.
-            let (logical_width, logical_height) =
-                if (clamped_width, clamped_height) != (physical_width, physical_height) {
-                    (
-                        (clamped_width as f64 / dpr) as f32,
-                        (clamped_height as f64 / dpr) as f32,
-                    )
-                } else {
-                    (logical_width, logical_height)
-                };
 
             inner
                 .pending_physical_size
-                .set(Some((clamped_width, clamped_height)));
-
-            {
-                let mut s = inner.state.borrow_mut();
-                s.bounds.size = Size {
-                    width: px(logical_width),
-                    height: px(logical_height),
-                };
-                s.scale_factor = dpr_f32;
-            }
-
-            let new_size = Size {
-                width: px(logical_width),
-                height: px(logical_height),
-            };
-
+                .set(visible.then_some((physical_width, physical_height)));
             inner.with_callback(
                 |callbacks| &mut callbacks.resize,
-                |callback| callback(new_size, dpr_f32),
+                |callback| callback(logical, scale),
             );
+            if !visible {
+                return;
+            }
 
             // ResizeObserver runs after layout but before the browser paints.
             // Render synchronously here so the newly resized CSS canvas is
@@ -489,13 +433,7 @@ impl WebWindowInner {
 
     fn observe_canvas(&self, observer: &web_sys::ResizeObserver) {
         observer.unobserve(&self.canvas);
-        if self.has_device_pixel_support {
-            let options = web_sys::ResizeObserverOptions::new();
-            options.set_box(web_sys::ResizeObserverBoxOptions::DevicePixelContentBox);
-            observer.observe_with_options(&self.canvas, &options);
-        } else {
-            observer.observe(&self.canvas);
-        }
+        observer.observe(&self.canvas);
     }
 
     fn watch_dpr_changes(self: &Rc<Self>, observer: &web_sys::ResizeObserver) {
@@ -510,7 +448,6 @@ impl WebWindowInner {
         let observer = observer.clone();
 
         let closure = Closure::<dyn FnMut(JsValue)>::new(move |_event: JsValue| {
-            this.notify_scale.set(true);
             this.observe_canvas(&observer);
             this.watch_dpr_changes(&observer);
         });
@@ -683,22 +620,6 @@ impl Drop for MqlHandle {
             .remove_event_listener_with_callback("change", self._closure.as_ref().unchecked_ref())
             .ok();
     }
-}
-
-// Safari does not support `devicePixelContentBoxSize`, so detect whether it's available.
-fn check_device_pixel_support() -> bool {
-    let global: JsValue = js_sys::global().into();
-    let Ok(constructor) = js_sys::Reflect::get(&global, &"ResizeObserverEntry".into()) else {
-        return false;
-    };
-    let Ok(prototype) = js_sys::Reflect::get(&constructor, &"prototype".into()) else {
-        return false;
-    };
-    let descriptor = js_sys::Object::get_own_property_descriptor(
-        &prototype.unchecked_into::<js_sys::Object>(),
-        &"devicePixelContentBoxSize".into(),
-    );
-    !descriptor.is_undefined()
 }
 
 impl raw_window_handle::HasWindowHandle for WebWindow {

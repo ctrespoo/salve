@@ -76,7 +76,7 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
   const page = await browser.newPage({
     locale: 'en-US', colorScheme: 'dark', reducedMotion: 'reduce',
     viewport: mobile ? { width: 390, height: 780 } : { width: 1280, height: 800 },
-    hasTouch: mobile, isMobile: mobile, deviceScaleFactor: 1,
+    hasTouch: mobile, isMobile: mobile, deviceScaleFactor: mobile ? 2 : 1,
   });
   const delay = ms => page.waitForTimeout(ms);
   const click = async (x, y) => {
@@ -89,7 +89,7 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
   const type = async value => { await page.keyboard.type(value, { delay: 35 }); await delay(280); };
   const capture = async name => {
     if (process.env.SALVE_SCREENSHOTS) {
-      await page.screenshot({ path: 'target/client-' + (mobile ? 'touch-' : group ? 'group-' : 'direct-') + name + '.png' });
+      await page.screenshot({ scale: 'css', path: 'target/client-' + (mobile ? 'touch-' : group ? 'group-' : 'direct-') + name + '.png' });
     }
   };
   // Keep badges and the system share sheet inside the disposable browser context.

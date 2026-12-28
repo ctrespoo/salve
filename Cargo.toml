@@ -68,7 +68,7 @@ needless_collect = "warn"
 redundant_clone = "warn"
 undocumented_unsafe_blocks = "deny"
 
-# Web text fallback patch for gpui_platform_web 0.3.0. See vendor/README.md.
+# Web font fallback and viewport fixes for gpui_platform_web 0.3.0. See vendor/README.md.
 [patch.crates-io]
 gpui_platform_web = { path = "vendor/gpui_platform_web" }
 
