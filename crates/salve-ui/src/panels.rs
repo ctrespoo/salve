@@ -355,32 +355,46 @@ impl Salve {
             panel = panel.child(div().px_3().py_2().child(self.field(Field::MemberQuery, "search", "")));
             let Some(all) = self.members.clone() else { return panel.child(self.members_wait()) };
             let q = self.value(Field::MemberQuery, cx).to_lowercase();
-            let mut rows = Vec::new();
-            for (i, name) in [t.admin, t.mod_role, t.online, t.absent, t.pending_members, t.requests_title]
-                .into_iter()
-                .enumerate()
-            {
-                let start = rows.len();
-                for (j, m) in all.iter().enumerate() {
-                    let group = match m.state {
-                        MemberState::Requesting if m.can_moderate => 5,
-                        MemberState::Invited => 4,
-                        MemberState::Joined => match m.role {
-                            Role::Admin => 0,
-                            Role::Moderator => 1,
-                            _ if matches!(m.presence, Presence::Online | Presence::Away) => 2,
-                            _ => 3,
+            let mut groups = [
+                t.admin,
+                t.mod_role,
+                t.online,
+                t.away,
+                t.absent,
+                t.presence_unknown,
+                t.pending_members,
+                t.requests_title,
+            ]
+            .map(|name| (name, Vec::new()));
+            let [admins, mods, online, away, offline, unknown, invited, requests] = &mut groups;
+            for (j, m) in all.iter().enumerate() {
+                let group = match m.state {
+                    MemberState::Requesting if m.can_moderate => &mut requests.1,
+                    MemberState::Invited => &mut invited.1,
+                    MemberState::Joined => match m.role {
+                        Role::Admin => &mut admins.1,
+                        Role::Moderator => &mut mods.1,
+                        _ => match m.presence {
+                            Presence::Online => &mut online.1,
+                            Presence::Away => &mut away.1,
+                            Presence::Offline => &mut offline.1,
+                            Presence::Unknown => &mut unknown.1,
                         },
-                        MemberState::Requesting | MemberState::Banned => continue,
-                    };
-                    if i == group
-                        && (m.person.name.to_lowercase().contains(&q) || m.person.id.as_str().contains(&q))
-                    {
-                        rows.push((Some(j), String::new()))
-                    }
+                    },
+                    MemberState::Requesting | MemberState::Banned => continue,
+                };
+                if q.is_empty()
+                    || m.person.name.to_lowercase().contains(&q)
+                    || m.person.id.as_str().contains(&q)
+                {
+                    group.push(j);
                 }
-                if rows.len() > start {
-                    rows.insert(start, (None, format!("{name}  ·  {}", rows.len() - start)))
+            }
+            let mut rows = Vec::new();
+            for (name, members) in groups {
+                if !members.is_empty() {
+                    rows.push((None, format!("{name}  ·  {}", members.len())));
+                    rows.extend(members.into_iter().map(|j| (Some(j), String::new())));
                 }
             }
             if rows.is_empty() {
@@ -429,10 +443,20 @@ impl Salve {
                                                     }))
                                                     .truncate(),
                                             )
-                                            .when(
-                                                m.state == MemberState::Joined
-                                                    && m.presence == Presence::Online,
-                                                |d| d.child(div().size(px(8.)).rounded_full().bg(rgb(p.ok))),
+                                            .when_some(
+                                                s.presence_style(m.presence)
+                                                    .filter(|_| m.state == MemberState::Joined),
+                                                |d, (name, color)| {
+                                                    d.child(
+                                                        div()
+                                                            .id(("member-presence", j))
+                                                            .aria_label(name)
+                                                            .flex_none()
+                                                            .size(px(8.))
+                                                            .rounded_full()
+                                                            .bg(rgb(color)),
+                                                    )
+                                                },
                                             ),
                                     )
                                 } else {
