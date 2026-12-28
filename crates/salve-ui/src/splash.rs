@@ -1,7 +1,7 @@
 use super::*;
 use gpui_kit::{AnyWindowHandle, Global, relative};
 
-/// Estado da inicialização do aplicativo.
+/// Application startup state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplashState {
     Checking,
@@ -22,13 +22,20 @@ pub(super) fn initialize(cx: &mut App) {
     }
     cx.set_global(Ui::default());
     if let Err(err) = cx.text_system().add_fonts(vec![
-        Cow::Borrowed(include_bytes!("../../../design/fontes/Manrope.ttf").as_slice()),
+        Cow::Borrowed(include_bytes!("../../../design/fonts/Manrope.ttf").as_slice()),
         Cow::Borrowed(include_bytes!("../fonts/Text.ttf").as_slice()),
         Cow::Borrowed(include_bytes!("../fonts/Display.ttf").as_slice()),
     ]) {
         log::error!("Manrope: {err}");
     }
     gpui_kit::init(cx);
+    // GPUI's Web text editor binds these to multi-cursor actions before
+    // capture_key_down. Let the app handle them even with a focused draft.
+    #[cfg(target_arch = "wasm32")]
+    cx.bind_keys(
+        ["shift-alt-up", "shift-alt-down"]
+            .map(|key| gpui_kit::KeyBinding::new(key, gpui_kit::NoAction {}, Some("Input"))),
+    );
 }
 
 struct Splash {
@@ -42,8 +49,8 @@ struct Splash {
     step: u32,
 }
 
-/// Abre a janela de atualização. A consulta roda na thread da interface e deve ser breve.
-/// Ao concluir, chama `done` uma única vez. Fechar manualmente cancela as consultas.
+/// Open the update window. Keep polling brief because it runs on the UI thread. Call `done` exactly once on
+/// completion. Closing the window manually stops polling.
 pub fn open_splash(
     platform: Rc<dyn Platform>,
     mut poll: Box<dyn FnMut() -> SplashState>,
@@ -59,11 +66,7 @@ pub fn open_splash(
     let theme = platform.read_setting("theme");
     let light = theme.as_deref() == Some("light")
         || theme.as_deref() == Some("system") && platform.system_prefers_dark() == Some(false);
-    let language = if platform.read_setting("language").as_deref() == Some("en") {
-        Language::English
-    } else {
-        Language::Portuguese
-    };
+    let language = Language::from_setting(platform.read_setting("language").as_deref());
     let reduced = platform.read_setting("reduced").as_deref() == Some("1");
     let options = WindowOptions {
         is_resizable: false,
@@ -164,7 +167,7 @@ impl Render for Splash {
             .font_family("Salve Text")
             .bg(rgb(p.bg))
             .text_color(rgb(p.fg))
-            .when(self.windows, |d| d.child(surface::caption(p, t, None, None)))
+            .when(self.windows, |d| d.child(surface::caption(p, t, None, None, None)))
             .child(
                 fill()
                     .items_center()

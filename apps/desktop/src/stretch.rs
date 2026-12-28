@@ -1,5 +1,5 @@
-//! Muda a velocidade de uma fala sem mudar o tom: emenda trechos curtos da própria gravação, no
-//! ponto em que as ondas melhor se encaixam (WSOLA).
+//! Change speech playback speed without shifting pitch. WSOLA joins short segments of the recording where
+//! their waveforms match most closely.
 
 use rodio::{ChannelCount, SampleRate, Source};
 use std::{
@@ -10,9 +10,9 @@ use std::{
     time::Duration,
 };
 
-/// Velocidade escolhida, compartilhada por tudo que toca, e até onde esta fonte já foi.
+/// Shared playback speed and this source's progress.
 pub struct Pace {
-    /// Bits de um `f32`.
+    /// Bit representation of an `f32`.
     speed: Arc<AtomicU32>,
     consumed: AtomicU64,
 }
@@ -26,7 +26,7 @@ impl Pace {
         f32::from_bits(self.speed.load(Ordering::Relaxed))
     }
 
-    /// Quanto da gravação original já tocou.
+    /// Amount of the original recording already played.
     pub fn consumed_ms(&self) -> u64 {
         self.consumed.load(Ordering::Relaxed)
     }
@@ -37,13 +37,13 @@ pub struct Stretch<S> {
     pace: Arc<Pace>,
     channels: usize,
     rate: u32,
-    /// Trecho da entrada ainda em uso, intercalado, a partir do quadro `base`.
+    /// Interleaved input still in use, starting at frame `base`.
     input: Vec<f32>,
     base: usize,
     ended: bool,
-    /// Onde o próximo trecho deveria começar.
+    /// Expected start of the next segment.
     at: f64,
-    /// Continuação natural do trecho anterior.
+    /// Natural continuation of the previous segment.
     tail: usize,
     output: Vec<f32>,
     position: usize,
@@ -83,7 +83,7 @@ impl<S: Source> Stretch<S> {
         }
     }
 
-    /// Zero depois do fim.
+    /// Zero beyond the end.
     fn sample(&self, frame: usize, channel: usize) -> f32 {
         let index = (frame - self.base) * self.channels + channel;
         self.input.get(index).copied().unwrap_or(0.0)
@@ -93,7 +93,7 @@ impl<S: Source> Stretch<S> {
         (0..self.channels).map(|channel| self.sample(frame, channel)).sum()
     }
 
-    /// Começo, perto de `want`, cuja onda mais se parece com a continuação do trecho anterior.
+    /// Start near `want` where the waveform best matches the previous segment's continuation.
     fn best_start(&self, want: usize, search: usize, length: usize) -> usize {
         let score = |start: usize| {
             let (mut product, mut energy) = (0.0f32, f32::EPSILON);
@@ -117,7 +117,7 @@ impl<S: Source> Stretch<S> {
         self.pace.consumed.store(ms, Ordering::Relaxed);
     }
 
-    /// Produz os próximos 20 ms.
+    /// Produce the next 20 ms.
     fn render(&mut self) -> Option<()> {
         let step = self.rate as usize / 50;
         let search = self.rate as usize / 100;
@@ -128,7 +128,7 @@ impl<S: Source> Stretch<S> {
             return None;
         }
         let speed = self.pace.speed();
-        // Na velocidade original o som sai intacto.
+        // Preserve the original signal at normal speed.
         let start = if (speed - 1.0).abs() < f32::EPSILON && self.tail.abs_diff(want) <= search {
             self.tail
         } else if want == 0 {
@@ -194,7 +194,7 @@ mod tests {
     use rodio::buffer::SamplesBuffer;
     use std::num::NonZero;
 
-    /// Dois segundos de 440 Hz.
+    /// Two seconds at 440 Hz.
     fn tone() -> Vec<f32> {
         (0..96_000).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5).collect()
     }
@@ -220,7 +220,7 @@ mod tests {
             let seconds = out.len() as f32 / 48_000.0;
             assert!((seconds - 2.0 / speed).abs() < 0.05, "{speed}x: {seconds} s");
             assert_eq!(consumed, 2_000);
-            // Sem o fim, que já é silêncio.
+            // Exclude the silent tail.
             let body = &out[..out.len() - 4_800];
             let rising = body.windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count();
             let pitch = rising as f32 / (body.len() as f32 / 48_000.0);

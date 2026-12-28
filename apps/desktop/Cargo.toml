@@ -4,17 +4,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "salve"
 path = "src/main.rs"
 
 [features]
-# Automação da interface nos testes (GPUI_KIT_DRIVER). Nunca em versões distribuídas.
+# UI automation for tests (GPUI_KIT_DRIVER). Keep it out of distributable builds.
 driver = ["salve-ui/driver"]
 
 [dependencies]
 salve-api.workspace = true
+salve-i18n.workspace = true
 salve-calls.workspace = true
 salve-core.workspace = true
 salve-ui.workspace = true
@@ -40,8 +43,10 @@ windows = { workspace = true, features = [
     "Foundation",
     "UI_Notifications",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security",
     "Win32_System_Com",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",

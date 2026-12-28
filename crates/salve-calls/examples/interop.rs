@@ -1,5 +1,5 @@
-//! Lado Windows do teste de interoperabilidade (ver `tests/interop/run.mjs`). Usa o motor de
-//! verdade contra um livekit-server local; os pedidos chegam por linhas em stdin.
+//! Windows side of `tests/interop/run.mjs`. Use the production engine against a local LiveKit server and
+//! read commands one line at a time on stdin.
 
 #[cfg(not(windows))]
 fn main() {}
@@ -23,7 +23,7 @@ mod windows {
     };
     use wasapi::{AudioClient, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
 
-    /// Chave só de teste; a Web deriva os mesmos bytes.
+    /// Test key only. The Web fixture derives the same bytes.
     fn key(identity: &str, index: u8) -> [u8; 32] {
         let mut out = [index; 32];
         for (target, byte) in out.iter_mut().zip(identity.bytes().cycle()) {
@@ -39,7 +39,7 @@ mod windows {
             .to_jwt()?)
     }
 
-    /// Amplitude de uma frequência (Goertzel), com 1 sendo o volume máximo.
+    /// Goertzel amplitude at one frequency, with 1 representing full scale.
     fn tone(samples: &[f32], frequency: f32) -> f32 {
         let c = 2.0 * (std::f32::consts::TAU * frequency / 48_000.0).cos();
         let (mut a, mut b) = (0.0_f32, 0.0_f32);
@@ -49,7 +49,7 @@ mod windows {
         (a * a + b * b - c * a * b).max(0.0).sqrt() * 2.0 / samples.len().max(1) as f32
     }
 
-    /// O que este processo está tocando, medido pelo loopback do próprio Windows.
+    /// Measure this process's audio output using Windows loopback.
     fn listen(samples: mpsc::Sender<Vec<f32>>) -> Result<(), Box<dyn std::error::Error>> {
         let _ = wasapi::initialize_mta();
         let mut client = AudioClient::new_application_loopback_client(std::process::id(), true)?;
@@ -79,7 +79,7 @@ mod windows {
         }
     }
 
-    /// Toca um tom baixo na saída padrão, como um jogo faria.
+    /// Play a quiet tone on the default output to simulate a game.
     fn play(frequency: f32, seconds: u64) -> Result<(), Box<dyn std::error::Error>> {
         let _ = wasapi::initialize_mta();
         let device = DeviceEnumerator::new()?.get_default_device(Direction::Render)?;
@@ -110,7 +110,7 @@ mod windows {
     struct State {
         engine: Engine,
         video: Rc<dyn VideoOutput>,
-        /// Faixas de vídeo conhecidas, com o último número de quadro visto.
+        /// Known video tracks and the latest frame number seen for each.
         videos: BTreeMap<TrackId, (String, u64, u32)>,
         sources: Vec<(ShareSourceId, String)>,
         heard: Vec<f32>,
@@ -155,11 +155,11 @@ mod windows {
             println!("event {event:?}");
         }
 
-        /// Uma linha por segundo com o que chegou.
+        /// Report received data once per second.
         fn report(&mut self) {
             for (track, (label, seen, frames)) in &mut self.videos {
                 let Some(frame) = self.video.latest_frame(track) else { continue };
-                // Uma linha só quando há quadro novo, para o roteiro saber se o vídeo anda.
+                // Only report new frames so the test can detect a frozen video.
                 if frame.sequence == *seen {
                     continue;
                 }
@@ -219,7 +219,7 @@ mod windows {
                     };
                     match self.sources.iter().find(|(_, name)| name.contains(&title)) {
                         Some((id, _)) => engine.start_share(Some(id), audio),
-                        None => println!("no source titled {title}; have {:?}", self.sources.len()),
+                        None => println!("no screen named {title} among {:?}", self.sources.len()),
                     }
                 }
                 ("stopshare", _) => engine.stop_share(),

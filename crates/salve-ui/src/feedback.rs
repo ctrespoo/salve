@@ -1,7 +1,7 @@
 use super::*;
 
-// Pedidos com uma superfície própria (histórico, envios, mídia e voz) não
-// competem por espaço com a confirmação transitória dos demais comandos.
+// History, sends, media and calls have their own progress indicators. Reserve transient feedback for other
+// commands.
 const WAIT_MS: i64 = 240;
 fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
     use Command::*;
@@ -14,7 +14,10 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         Join(_) | JoinByAddress(_) => t.joining_room,
         Leave(_) => t.leaving_room,
         Invite { .. } => t.sending_invites,
-        FindPeople { .. } => t.searching_now,
+        FindPeople { .. } | BrowseDirectory { .. } => t.searching_now,
+        SetInviteRequest { .. } | RespondToRequest { .. } => t.submitting,
+        ManageDirectory { change: DirectoryChange::Inspect | DirectoryChange::CopyAlias(_), .. } => t.loading,
+        ManageDirectory { .. } | OrganizeSpace { .. } | SetStickerPackEnabled { .. } => t.saving_changes,
         ToggleReaction { .. } => t.sending_reaction,
         DeleteMessage { .. } => t.deleting_now,
         EditMessage { .. } => t.editing_now,
@@ -23,18 +26,29 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         EnableEncryption(_) => t.securing_now,
         SetAvatar(_) | SetRoomAvatar { .. } => t.photo_now,
         SetRole { .. } | Kick { .. } | Ban { .. } | Unban { .. } => t.moderation_now,
+        KeywordAlerts(KeywordChange::Inspect) => t.loading,
+        KeywordAlerts(KeywordChange::Add(_) | KeywordChange::Remove(_)) => t.saving_changes,
         SetDisplayName(_)
+        | SetProfileStyle(_)
+        | SetPresence { .. }
         | RenameDevice { .. }
         | UpdateRoom { .. }
         | SetHistoryAccess { .. }
+        | SetRoomNickname { .. }
         | SetNotifications { .. }
+        | SetArchived { .. }
+        | SetChatPinned { .. }
+        | EditChatList { .. }
+        | SetBookmarks { .. }
         | SetFavourite { .. }
         | SetUnread { .. }
+        | SetContact { .. }
         | SetIgnored { .. }
         | SelectCamera(_)
         | SelectSpeaker(_)
         | SelectMicrophone(_) => t.saving_changes,
-        RetrySend { .. } => t.sending,
+        RetrySend { .. } | CreatePoll { .. } | SendSticker { .. } | SendLocation { .. } => t.sending,
+        Vote { .. } | EndPoll { .. } => t.submitting,
         LeaveCall => t.leave_voice_now,
         MakeMessageLink { .. }
         | MakeInviteLink(_)
@@ -42,6 +56,8 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         | FocusLatest(_)
         | Watch(_)
         | StopWatching
+        | LoadActivity { .. }
+        | LoadProfileStyle
         | LoadProfile(_) => t.loading,
         Report { .. }
         | DiscardFailed { .. }
@@ -51,11 +67,14 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         | CancelVerification(_)
         | EnableRecovery
         | SignOut
+        | SignOutDevice { .. }
         | StartShare { .. }
         | StopShare
         | DeclineCall(_)
         | SetCamera(_)
+        | SetMicrophoneProcessing(_)
         | SetMicrophone(_)
+        | PushToTalk { .. }
         | SetDeafened(_) => t.submitting,
         SignInWithPassword { .. }
         | SignInWithBrowser { .. }
@@ -65,15 +84,32 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         | DiscoverProvider { .. }
         | WatchMembers(_)
         | UnwatchMembers(_)
+        | RefreshSecurity
+        | LoadStickerPacks(_)
+        | LoadTextDrafts
+        | SaveTextDraft(_)
         | OpenTimeline(_)
         | CloseTimeline(_)
+        | OpenThread(_)
+        | CloseThread(_)
+        | LoadThreadHistory(_)
+        | ReplyInThread { .. }
+        | ReadThread { .. }
         | LoadOlder(_)
         | LoadNewer(_)
+        | FindByDate { .. }
         | SearchMessages { .. }
+        | FindMessages(_)
+        | ListThreads { .. }
         | LoadPinned(_)
+        | LoadBookmarks { .. }
+        | BrowseShared { .. }
         | MarkRead(_)
+        | SetChatPrivacy(_)
+        | ReadThrough { .. }
         | SetTyping { .. }
         | SendText { .. }
+        | SendEmote { .. }
         | SendFile { .. }
         | SendVoice { .. }
         | LoadMedia(_)
@@ -103,13 +139,16 @@ impl Job {
 }
 impl Salve {
     pub(super) fn request(&self, cmd: Command, op: Pending) {
-        let track = activity(&cmd, self.t).is_some();
+        let track = matches!(op, Pending::SendContact(_)) || activity(&cmd, self.t).is_some();
         let local = matches!(
             cmd,
             Command::OpenTimeline(_)
                 | Command::LoadMedia(_)
                 | Command::SearchMessages { .. }
+                | Command::ListThreads { .. }
                 | Command::LoadPinned(_)
+                | Command::LoadBookmarks { .. }
+                | Command::BrowseShared { .. }
                 | Command::WatchMembers(_)
                 | Command::SetParticipantVolume { .. }
                 | Command::SetShareVolume { .. }
@@ -125,12 +164,18 @@ impl Salve {
         {
             return;
         }
-        let transferring = matches!(op, Pending::Save(_) | Pending::Play(..) | Pending::Seek(..));
+        let transferring = matches!(op, Pending::Save(_) | Pending::Listen | Pending::Video(_));
         let id = self.requests.start(op);
         if track || local || transferring {
             self.requests.jobs.borrow_mut().push(Job {
                 id,
-                cmd: cmd.clone(),
+                cmd: match &cmd {
+                    // Keep authentication data out of presentation state.
+                    Command::SignOutDevice { device, .. } => {
+                        Command::SignOutDevice { device: device.clone(), password: None }
+                    }
+                    _ => cmd.clone(),
+                },
                 since: self.platform.now_ms(),
                 slow: false,
                 visible: false,
@@ -164,12 +209,17 @@ impl Salve {
             self.dialog,
             Some(
                 Dialog::Group
+                    | Dialog::Availability
+                    | Dialog::NewPoll(_)
+                    | Dialog::Location(_)
                     | Dialog::Community
                     | Dialog::Category(_)
                     | Dialog::Channel(_)
                     | Dialog::Invite(_)
                     | Dialog::Rename(_)
+                    | Dialog::Revoke(..)
                     | Dialog::Report(..)
+                    | Dialog::ConfirmContact { .. }
                     | Dialog::Confirm { .. }
             )
         )
@@ -178,12 +228,12 @@ impl Salve {
         if !self.has_form_footer() {
             return None;
         }
-        self.requests
-            .jobs
-            .borrow()
-            .iter()
-            .find(|j| j.visible && self.form.pending.contains(&j.id))
-            .and_then(|j| activity(&j.cmd, self.t))
+        self.requests.jobs.borrow().iter().find(|j| j.visible && self.form.pending.contains(&j.id)).and_then(
+            |j| match j.cmd {
+                Command::SendText { .. } => Some(self.t.sending),
+                _ => activity(&j.cmd, self.t),
+            },
+        )
     }
     pub(super) fn saving(&self) -> bool {
         !self.form.pending.is_empty()
@@ -225,7 +275,7 @@ impl Salve {
             let job = jobs.remove(i);
             if ok
                 && !self.form.failed
-                && job.visible
+                && (job.visible || matches!(job.cmd, Command::SetBookmarks { .. }))
                 && activity(&job.cmd, self.t) == Some(self.t.saving_changes)
             {
                 self.desk.saved_until = self.platform.now_ms() + 1700
@@ -302,7 +352,7 @@ impl Salve {
                 && (!matches!(j.cmd, Command::LeaveCall) || self.desk.leaving.is_some())
                 && !matches!(
                     j.cmd,
-                    Command::FindPeople { .. }
+                    Command::FindPeople { .. } |Command::BrowseDirectory{..}
                         | Command::Join(_)
                         | Command::RetrySend { .. }
                         | Command::EditMessage { .. }
@@ -362,7 +412,7 @@ mod tests {
         assert!(!job.reveal(100 + WAIT_MS - 1));
         assert!(job.reveal(100 + WAIT_MS));
         assert!(!job.reveal(2000));
-        for lang in [Language::Portuguese, Language::English] {
+        for &lang in Language::ALL {
             let t = lang.texts();
             assert_eq!(activity(&job.cmd, t), Some(t.creating_group));
             assert_eq!(activity(&Command::OpenTimeline(RoomId::new("r")), t), None);

@@ -1,4 +1,4 @@
-//! Tipos de arquivo pela extensão.
+//! File types by extension.
 
 use std::path::Path;
 
@@ -42,10 +42,10 @@ pub fn from_path(path: &Path) -> &'static str {
         .map_or("application/octet-stream", |(_, mime)| mime)
 }
 
-/// Extensão com que um vídeo recebido pode ser aberto. `None` se o tipo não for de vídeo.
+/// Extension for opening a received video. Return `None` for non-video types.
 ///
-/// A extensão nunca vem do nome enviado pela outra pessoa: assim um arquivo recebido como
-/// vídeo não vira um programa ao ser aberto.
+/// Never derive this extension from a sender-supplied name. A file presented as video must not launch as a
+/// program.
 pub fn video_extension(mime: &str) -> Option<&'static str> {
     let mime = mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     TYPES
@@ -54,12 +54,12 @@ pub fn video_extension(mime: &str) -> Option<&'static str> {
         .map(|(extension, _)| *extension)
 }
 
-/// Controles de direção do texto: fariam `foto\u{202E}gpj.exe` parecer uma imagem.
+/// Direction controls could disguise `foto\u{202E}gpj.exe` as an image.
 const fn reorders_text(c: char) -> bool {
     matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
-/// Nome sugerido ao salvar, sem caminhos nem caracteres que o Windows recusa.
+/// Suggested save name without paths or characters rejected by Windows.
 pub fn safe_file_name(name: &str) -> String {
     const MAX: usize = 120;
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -75,7 +75,7 @@ pub fn safe_file_name(name: &str) -> String {
     if length <= MAX {
         return clean.to_owned();
     }
-    // Corta o meio e mantém o fim, para a extensão mostrada ser a verdadeira.
+    // Truncate in the middle to keep the actual extension visible.
     let tail = 20;
     clean.chars().take(MAX - tail).chain(clean.chars().skip(length - tail)).collect()
 }

@@ -1,4 +1,4 @@
-//! Cliente Web do teste de chamadas (`tests/calls/run.mjs`).
+//! Web client for the call tests in `tests/calls/run.mjs`.
 
 #[cfg(target_family = "wasm")]
 mod call_common;
@@ -7,7 +7,7 @@ mod call_common;
 mod web {
     use super::call_common::Client;
     use salve_api::{Rect, TrackId};
-    use salve_core::{BrowserSecrets, CallSetup, Config, DefaultChannels, OAuthRedirect};
+    use salve_core::{BrowserSecrets, CallSetup, Config, OAuthRedirect};
     use std::{rc::Rc, sync::Arc};
     use wasm_bindgen::prelude::*;
 
@@ -27,11 +27,11 @@ mod web {
             let connected = salve_core::start(Config {
                 app_name: "Salve (teste)".into(),
                 client_uri: page.clone(),
-                device_name: "Salve teste".into(),
+                device_name: "Salve test".into(),
                 data_dir: "salve-rtc-test".into(),
                 secrets: Arc::new(BrowserSecrets),
                 redirect: OAuthRedirect::Page(page),
-                default_channels: DefaultChannels::default(),
+                privacy: Default::default(),
                 calls: Some(CallSetup { engine: Box::new(engine), events }),
             });
             let video = connected.backend.video();
@@ -42,12 +42,13 @@ mod web {
             self.client.command(line);
         }
 
-        /// Eventos desde a última chamada, um JSON por linha.
+        /// Return events since the last call as newline-delimited JSON.
         pub fn poll(&mut self) -> String {
             self.client.poll().iter().map(|event| format!("{event}\n")).collect()
         }
 
-        /// Mostra o vídeo de uma faixa na posição pedida. `covers` são retângulos `[x, y, l, a, ...]`.
+        /// Position a video track. `covers` is a series of rectangles in `[x, y, width, height, ...]`
+        /// format.
         pub fn place(&self, track: &str, slot: u32, covers: &[f32]) {
             let area = Rect { x: 10.0 + 330.0 * slot as f32, y: 40.0, width: 320.0, height: 180.0 };
             let covers: Vec<Rect> = covers

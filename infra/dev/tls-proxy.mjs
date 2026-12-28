@@ -1,12 +1,11 @@
-// TLS local com autoridade própria na frente do ambiente de desenvolvimento, para provar chamadas
-// por https:// e wss://, e um provedor sem eventos adiados (MSC4140 responde 403).
+// Test HTTPS and WSS on loopback with a local CA and no delayed events. Return HTTP 403 for MSC4140.
 //
-//   http://localhost:18108   Synapse, sem eventos adiados, anunciando o serviço de chamadas em https
-//   https://localhost:18443  lk-jwt-service, devolvendo o SFU em wss
-//   wss://localhost:18444    LiveKit
+// http://localhost:18108 proxies Synapse and advertises HTTPS call authorization.
+// https://localhost:18443 proxies lk-jwt-service and returns a WSS SFU address.
+// wss://localhost:18444 proxies LiveKit.
 //
-// `node infra/dev/tls-proxy.mjs` deixa tudo no ar; aponte SSL_CERT_FILE para o ca.pem impresso.
-// Precisa do openssl no PATH (o do Git serve).
+// Run `node infra/dev/tls-proxy.mjs` with OpenSSL on PATH. Set SSL_CERT_FILE for the test process to the
+// printed ca.pem location.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer, request as forward } from 'node:http';
@@ -21,7 +20,7 @@ function certificates() {
   const file = (name) => `${data}/${name}`;
   if (!existsSync(file('server.pem'))) {
     mkdirSync(data, { recursive: true });
-    const openssl = (...args) => execFileSync('openssl', args, { stdio: 'ignore' });
+    const openssl = (...args) => execFileSync('openssl', args, { stdio: 'ignore', windowsHide: true });
     const key = ['-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes'];
     openssl('req', '-x509', ...key, '-keyout', file('ca.key'), '-out', file('ca.pem'), '-days', '365', '-subj', '/CN=Salve dev CA',
       '-addext', 'basicConstraints=critical,CA:TRUE', '-addext', 'keyUsage=critical,keyCertSign,cRLSign');
@@ -33,7 +32,7 @@ function certificates() {
   return { ca: file('ca.pem'), key: readFileSync(file('server.key')), cert: readFileSync(file('server.pem')) };
 }
 
-/// Repassa um pedido HTTP, trocando nas respostas JSON os endereços sem TLS.
+/// Forward one HTTP request and replace insecure addresses in JSON responses.
 function relay(port, rewrites) {
   return (incoming, outgoing) => {
     const headers = { ...incoming.headers };
@@ -48,7 +47,9 @@ function relay(port, rewrites) {
       response.on('end', () => {
         let body = Buffer.concat(chunks).toString();
         for (const [from, to] of rewrites) body = body.replaceAll(from, to);
-        outgoing.writeHead(response.statusCode, { ...response.headers, 'content-length': Buffer.byteLength(body) });
+        const headers = { ...response.headers, 'content-length': Buffer.byteLength(body) };
+        delete headers['transfer-encoding'];
+        outgoing.writeHead(response.statusCode, headers);
         outgoing.end(body);
       });
     });
@@ -69,11 +70,11 @@ export async function startProxy() {
   const state = { ca, delayedRefused: 0, tokens: 0, sfuConnections: 0, sfuUp: true };
 
   const plain = createServer((incoming, outgoing) => {
-    // O `OPTIONS` do navegador precisa passar para ele chegar a ver o 403.
+    // Allow browser preflight so the client can see the 403.
     if (incoming.method !== 'OPTIONS' && /org\.matrix\.msc4140|delayed_events/.test(incoming.url)) {
       state.delayedRefused += 1;
       outgoing.writeHead(403, { 'content-type': 'application/json', 'access-control-allow-origin': '*' });
-      return outgoing.end('{"errcode":"M_FORBIDDEN","error":"sem eventos adiados"}');
+      return outgoing.end('{"errcode":"M_FORBIDDEN","error":"delayed events disabled"}');
     }
     homeserver(incoming, outgoing);
   });
@@ -98,9 +99,9 @@ export async function startProxy() {
   });
   const servers = [plain, secure, media];
   for (const [server, port] of [[plain, 18108], [secure, 18443], [media, 18444]]) {
-    await new Promise((resolve, reject) => server.once('error', reject).listen(port, resolve));
+    await new Promise((resolve, reject) => server.once('error', reject).listen(port, '127.0.0.1', resolve));
   }
-  /// Derruba a sinalização do SFU, ou a devolve. A mídia já estabelecida segue pelo UDP.
+  /// Interrupt or restore SFU signaling. Established media continues over UDP.
   state.setSfu = (up) => {
     state.sfuUp = up;
     if (!up) for (const socket of open) socket.destroy();
@@ -117,5 +118,5 @@ export async function startProxy() {
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
   const proxy = await startProxy();
-  console.log(`provedor http://localhost:18108; SSL_CERT_FILE=${proxy.ca}`);
+  console.log(`provider http://localhost:18108. SSL_CERT_FILE=${proxy.ca}`);
 }

@@ -1,4 +1,4 @@
-//! Laço do núcleo: um único dono do estado, pedidos concorrentes na mesma thread.
+//! Core event loop. One owner manages the state while executing concurrent requests on the same thread.
 
 use crate::{
     Config, account, auth,
@@ -29,16 +29,17 @@ type Task = LocalBoxFuture<'static, ()>;
 pub(crate) struct Ctx {
     pub(crate) config: Config,
     pub(crate) calls: Calls,
+    pub(crate) privacy: Rc<Cell<salve_api::ChatPrivacy>>,
     events: UnboundedSender<Event>,
     spawner: UnboundedSender<Task>,
     session: RefCell<Option<Rc<Session>>>,
-    /// Entrada em andamento, para `CancelSignIn`.
+    /// Current sign-in operation for `CancelSignIn`.
     signing_in: RefCell<Option<AbortHandle>>,
-    /// A conta salva ainda está sendo reaberta.
+    /// The saved session is still being restored.
     restoring: Cell<bool>,
-    /// Banco de uma entrada que ainda não virou sessão: apagado se ela falhar ou for cancelada.
+    /// Temporary store for an incomplete sign-in. Remove it if sign-in fails or is cancelled.
     pub(crate) pending_store: RefCell<Option<StoreRef>>,
-    /// A conta salva existe mas não pôde ser lida: nada dela pode ser apagado.
+    /// A saved account exists but could not be read. Preserve all of its data.
     pub(crate) unreadable_record: Cell<bool>,
 }
 
@@ -48,11 +49,11 @@ impl Ctx {
     }
 
     pub(crate) fn emit(&self, event: Event) {
-        // A interface pode já ter fechado; o núcleo encerra em seguida.
+        // The interface may already have closed. The core will shut down next.
         let _ = self.events.unbounded_send(event);
     }
 
-    /// Roda em paralelo aos pedidos até terminar ou ser abortada.
+    /// Run alongside command processing until completion or cancellation.
     pub(crate) fn spawn(&self, task: impl Future<Output = ()> + 'static) -> AbortHandle {
         let (handle, registration) = AbortHandle::new_pair();
         let task = Abortable::new(task, registration);
@@ -67,7 +68,7 @@ impl Ctx {
         self.session
             .borrow()
             .clone()
-            .ok_or_else(|| Failure::new(FailureKind::SessionExpired, "nenhuma conta conectada"))
+            .ok_or_else(|| Failure::new(FailureKind::SessionExpired, "No account signed in"))
     }
 
     pub(crate) fn set_session(&self, session: Rc<Session>) {
@@ -81,19 +82,19 @@ impl Ctx {
         self.session.take()
     }
 
-    /// Executa uma entrada de conta que `CancelSignIn` pode interromper.
+    /// Run a sign-in operation that `CancelSignIn` can interrupt.
     async fn sign_in(self: &Rc<Self>, flow: impl Future<Output = Result<Login>>) -> Result<Outcome> {
         if self.restoring.get() || self.session.borrow().is_some() || self.signing_in.borrow().is_some() {
-            return Err(Failure::new(FailureKind::Unexpected, "já há uma conta ou entrada em uso"));
+            return Err(Failure::new(FailureKind::Unexpected, "An account or a sign-in is already active"));
         }
         let (handle, registration) = AbortHandle::new_pair();
         self.signing_in.replace(Some(handle));
         self.emit(Event::Session(SessionState::SigningIn));
         let login = match Abortable::new(flow, registration).await {
             Ok(login) => login,
-            Err(_) => Err(Failure::new(FailureKind::Cancelled, "entrada cancelada")),
+            Err(_) => Err(Failure::new(FailureKind::Cancelled, "Sign-in canceled")),
         };
-        // Com a sessão em mãos a ativação não é mais interrompida, para não ficar pela metade.
+        // Finish activating an established session to avoid leaving it partially initialized.
         let activated = login.is_ok();
         let result = match login {
             Ok(login) => session::activate(self, login.client, login.record, true).await,
@@ -101,7 +102,7 @@ impl Ctx {
         };
         let store = self.pending_store.take();
         if result.is_err() {
-            // Só a ativação grava o registro; uma entrada recusada não pode apagar o anterior.
+            // Only activation writes the record. A failed sign-in must leave the previous one intact.
             if activated {
                 session::forget_record(self);
             }
@@ -124,7 +125,7 @@ impl Ctx {
     }
 }
 
-/// Garante exatamente um `Finished` por pedido, mesmo se a tarefa for descartada.
+/// Send exactly one `Finished` per request even when its task is dropped.
 struct Reply {
     request: RequestId,
     events: UnboundedSender<Event>,
@@ -141,17 +142,17 @@ impl Reply {
 impl Drop for Reply {
     fn drop(&mut self) {
         if !self.sent {
-            let failure = Failure::new(FailureKind::Cancelled, "pedido interrompido");
+            let failure = Failure::new(FailureKind::Cancelled, "Request canceled");
             let _ =
                 self.events.unbounded_send(Event::Finished { request: self.request, result: Err(failure) });
         }
     }
 }
 
-/// Pedido de encerramento: recebe o aviso de que terminou.
+/// Shutdown request with a completion sender.
 pub(crate) type Quit = std::sync::mpsc::Sender<()>;
 
-/// Tempo dado aos pedidos já aceitos antes de parar, para um envio chegar à fila persistente.
+/// Give accepted commands time to reach the persistent send queue before shutdown.
 const SETTLE: Duration = Duration::from_millis(400);
 
 pub(crate) async fn run(
@@ -159,11 +160,12 @@ pub(crate) async fn run(
     mut commands: UnboundedReceiver<(RequestId, Command)>,
     events: UnboundedSender<Event>,
     mut quit: UnboundedReceiver<Quit>,
-) {
+) -> Option<Quit> {
     let (spawner, mut spawned) = mpsc::unbounded::<Task>();
     let secrets = std::sync::Arc::clone(&config.secrets);
     let (calls, call_loop) = Calls::new(config.calls.take(), events.clone(), secrets);
     let ctx = Rc::new(Ctx {
+        privacy: Rc::new(Cell::new(config.privacy)),
         config,
         calls,
         events: events.clone(),
@@ -189,7 +191,7 @@ pub(crate) async fn run(
     if locked_out {
         ctx.emit(Event::Session(SessionState::SignedOut { reason: Some(tab_locked()) }));
     } else if let Some(record) = auth::saved_account(&ctx) {
-        // Lido antes do primeiro pedido: uma entrada nova não pode disputar com a restauração.
+        // Read before processing requests to avoid racing a new sign-in with restoration.
         ctx.restoring.set(true);
         let ctx = Rc::clone(&ctx);
         tasks.push(Box::pin(async move {
@@ -215,7 +217,7 @@ pub(crate) async fn run(
                 tasks.push(request_task(&ctx, request, command));
             }
             done = quit.select_next_some() => {
-                // O que a interface pediu antes de fechar ainda é atendido.
+                // Drain commands the interface sent before closing.
                 while let Some(Some((request, command))) = commands.next().now_or_never() {
                     tasks.push(request_task(&ctx, request, command));
                 }
@@ -231,7 +233,7 @@ pub(crate) async fn run(
         }
     }
 
-    // A interface soltou o núcleo: sai da chamada e para a sincronização sem apagar a sessão.
+    // The interface dropped its connection. Leave the call and stop sync while preserving the session.
     let quitting = finished.is_some();
     let leaving = async {
         ctx.calls.detach().await;
@@ -255,10 +257,7 @@ pub(crate) async fn run(
     if let Some(session) = ctx.take_session() {
         session.shutdown().await;
     }
-    if let Some(done) = finished {
-        // Quem pediu pode ter desistido de esperar.
-        let _ = done.send(());
-    }
+    finished
 }
 
 fn tab_locked() -> Failure {
@@ -286,6 +285,13 @@ async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {
 
         C::SetDisplayName(name) => account::set_display_name(ctx, &name).await,
         C::SetAvatar(avatar) => account::set_avatar(ctx, avatar).await,
+        C::RefreshSecurity => {
+            let _ = ctx.session()?.security_dirty.unbounded_send(());
+            Ok(Outcome::Done)
+        }
+        C::SignOutDevice { device, password } => {
+            account::sign_out_device(ctx, &device, password.as_ref()).await
+        }
         C::RenameDevice { device, name } => account::rename_device(ctx, &device, &name).await,
 
         C::StartVerification { with } => security::start(&*ctx.session()?, with).await,
@@ -300,17 +306,22 @@ async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {
         C::CreateGroup { name, avatar, invite } => {
             people::create_group(&*ctx.session()?, &name, avatar, &invite).await
         }
-        C::CreateCommunity { name, avatar, with_default_channels } => {
-            let session = ctx.session()?;
-            let defaults = with_default_channels.then_some(&ctx.config.default_channels);
-            session.create_community(&name, avatar, defaults).await
+        C::CreateCommunity { name, avatar, default_channels } => {
+            ctx.session()?.create_community(&name, avatar, default_channels.as_ref()).await
         }
+        C::OrganizeSpace { community, change } => ctx.session()?.organize_space(&community, change).await,
         C::CreateCategory { community, name } => ctx.session()?.create_category(&community, &name).await,
         C::CreateChannel { community, category, name, kind, access } => {
             let session = ctx.session()?;
             session.create_channel(&community, category.as_ref(), &name, kind, access).await
         }
         C::Join(room) => ctx.session()?.join(&room).await,
+        C::ManageDirectory { room, change } => ctx.session()?.manage_directory(&room, change).await,
+        C::BrowseDirectory { query, from } => ctx.session()?.browse_directory(&query, from.as_deref()).await,
+        C::SetInviteRequest { room, requested } => ctx.session()?.set_invite_request(&room, requested).await,
+        C::RespondToRequest { room, user, accept } => {
+            ctx.session()?.respond_to_request(&room, &user, accept).await
+        }
         C::JoinByAddress(address) => ctx.session()?.join_address(&address).await,
         C::Leave(room) => ctx.session()?.leave(&room).await,
         C::MakeInviteLink(room) => ctx.session()?.invite_link(&room).await,
@@ -321,11 +332,24 @@ async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {
         C::SetRoomAvatar { room, image } => ctx.session()?.set_room_avatar(&room, image).await,
         C::EnableEncryption(room) => ctx.session()?.enable_encryption(&room).await,
         C::SetHistoryAccess { room, history } => ctx.session()?.set_history_access(&room, history).await,
+        C::SetRoomNickname { room, name } => ctx.session()?.set_nickname(&room, &name).await,
+        C::KeywordAlerts(change) => crate::keywords::apply(&*ctx.session()?, change).await,
         C::SetNotifications { room, mode } => ctx.session()?.set_notifications(&room, mode).await,
         C::SetFavourite { room, favourite } => ctx.session()?.set_favourite(&room, favourite).await,
+        C::SetArchived { room, archived } => {
+            ctx.session()?.set_chat_tag(&room, crate::rooms::ARCHIVED, archived).await
+        }
+        C::SetChatPinned { room, pinned } => {
+            ctx.session()?.set_chat_tag(&room, crate::rooms::PINNED_CHAT, pinned).await
+        }
+        C::EditChatList { list, add, remove } => ctx.session()?.edit_chat_list(&list, &add, &remove).await,
         C::SetUnread { room, unread } => ctx.session()?.set_unread(&room, unread).await,
         C::Report { room, event, reason } => ctx.session()?.report(&room, event.as_ref(), &reason).await,
+        C::SetContact { user, saved } => ctx.session()?.set_contact(&user, saved).await,
         C::SetIgnored { user, ignored } => people::set_ignored(&ctx.session()?, &user, ignored).await,
+        C::SetPresence { mode, status } => ctx.session()?.presence.set(mode, status).await,
+        C::LoadProfileStyle => crate::profile::load(&*ctx.session()?).await,
+        C::SetProfileStyle(style) => crate::profile::save(&*ctx.session()?, style).await,
         C::LoadProfile(user) => people::load_profile(&*ctx.session()?, &user).await,
         C::WatchMembers(room) => ctx.session()?.watch_members(ctx, &room),
         C::UnwatchMembers(room) => ctx.session()?.unwatch_members(&room),
@@ -334,27 +358,72 @@ async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {
         C::Ban { room, user, reason } => ctx.session()?.ban(&room, &user, reason.as_deref()).await,
         C::Unban { room, user } => ctx.session()?.unban(&room, &user).await,
 
+        C::LoadTextDrafts => ctx.session()?.load_text_drafts().await,
+        C::SaveTextDraft(draft) => ctx.session()?.save_text_draft(draft).await,
         C::OpenTimeline(room) => ctx.session()?.open_timeline(ctx, &room).await,
         C::CloseTimeline(room) => ctx.session()?.close_timeline(&room).await,
+        C::ListThreads { room, filter, from } => {
+            ctx.session()?.list_threads(&room, filter, from.as_deref()).await
+        }
+        C::OpenThread(id) => ctx.session()?.open_thread(ctx, &id).await,
+        C::LoadThreadHistory(id) => ctx.session()?.thread_history(&id).await,
+        C::CloseThread(id) => ctx.session()?.close_thread(&id),
+        C::ReplyInThread { thread, text } => ctx.session()?.reply_in_thread(&thread, &text).await,
+        C::ReadThread { thread, event } => ctx.session()?.read_thread(&thread, &event).await,
         C::LoadOlder(room) => ctx.session()?.load_older(&room).await,
         C::LoadNewer(room) => ctx.session()?.load_newer(ctx, &room).await,
         C::FocusMessage { room, event } => ctx.session()?.focus_message(ctx, &room, &event).await,
         C::FocusLatest(room) => ctx.session()?.focus_latest(ctx, &room).await,
+        C::FindMessages(request) => ctx.session()?.find_messages(request).await,
         C::SearchMessages { room, query, from } => {
-            ctx.session()?.search_messages(&room, &query, from.as_deref()).await
+            ctx.session()?.search_messages(&room, crate::search::Query::Text(&query), from.as_deref()).await
         }
+        C::BrowseShared { room, filter, from } => {
+            ctx.session()?.search_messages(&room, crate::search::Query::Shared(filter), from.as_deref()).await
+        }
+        C::LoadActivity { from } => ctx.session()?.activity(from).await,
+        C::LoadBookmarks { room, from } => ctx.session()?.load_bookmarks(&room, from.as_deref()).await,
+        C::SetBookmarks { room, events, saved } => ctx.session()?.set_bookmarks(&room, &events, saved).await,
+        C::FindByDate { room, timestamp_ms } => ctx.session()?.find_by_date(&room, timestamp_ms).await,
         C::LoadPinned(room) => ctx.session()?.load_pinned(&room).await,
         C::SetPinned { room, event, pinned } => ctx.session()?.set_pinned(&room, &event, pinned).await,
         C::MakeMessageLink { room, event } => ctx.session()?.message_link(&room, &event).await,
-        C::Forward { from, message, to } => ctx.session()?.forward(ctx, &from, &message, &to).await,
+        C::Forward { from, messages, to } => ctx.session()?.forward(ctx, &from, &messages, &to).await,
+        C::SetChatPrivacy(options) => {
+            ctx.privacy.set(options);
+            Ok(Outcome::Done)
+        }
+        C::CreatePoll { room, poll } => ctx.session()?.create_poll(ctx, &room, poll).await,
+        C::Vote { room, event, answers } => ctx.session()?.vote(&room, &event, &answers).await,
+        C::EndPoll { room, event, fallback } => ctx.session()?.end_poll(&room, &event, &fallback).await,
+        C::ReadThrough { room, event } => ctx.session()?.read_through(&room, &event).await,
         C::MarkRead(room) => ctx.session()?.mark_read(&room).await,
         C::SetTyping { room, typing } => ctx.session()?.set_typing(&room, typing).await,
         C::SendText { room, text, mentions, reply_to } => {
-            ctx.session()?.send_text(ctx, &room, &text, &mentions, reply_to.as_ref()).await
+            ctx.session()?
+                .send_line(ctx, &room, crate::messages::Line::Text(&text, &mentions), reply_to.as_ref())
+                .await
+        }
+        C::SendEmote { room, text, mentions, reply_to } => {
+            ctx.session()?
+                .send_line(ctx, &room, crate::messages::Line::Emote(&text, &mentions), reply_to.as_ref())
+                .await
+        }
+        C::SendLocation { room, place, reply_to } => {
+            ctx.session()?
+                .send_line(ctx, &room, crate::messages::Line::Location(&place), reply_to.as_ref())
+                .await
         }
         C::SendFile { room, file, caption, reply_to } => {
             let session = ctx.session()?;
             session.send_file(ctx, &room, file, caption.as_deref(), reply_to.as_ref()).await
+        }
+        C::LoadStickerPacks(room) => ctx.session()?.sticker_packs(&room).await,
+        C::SetStickerPackEnabled { room, pack, enabled } => {
+            ctx.session()?.enable_sticker_pack(&room, &pack, enabled).await
+        }
+        C::SendSticker { room, source, reply_to } => {
+            ctx.session()?.send_sticker(ctx, &room, source, reply_to.as_ref()).await
         }
         C::SendVoice { room, recording, reply_to } => {
             ctx.session()?.send_voice(ctx, &room, recording, reply_to.as_ref()).await
@@ -376,6 +445,8 @@ async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {
         | C::LeaveCall
         | C::DeclineCall(_)
         | C::SetMicrophone(_)
+        | C::SetMicrophoneProcessing(_)
+        | C::PushToTalk { .. }
         | C::SetCamera(_)
         | C::SetDeafened(_)
         | C::RefreshShareSources

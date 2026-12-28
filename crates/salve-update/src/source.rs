@@ -13,12 +13,12 @@ use std::{
 use url::Url;
 use velopack::{Error, VelopackAsset, VelopackAssetFeed, bundle::Manifest, sources::UpdateSource};
 
-/// Fonte do Velopack que só aceita um feed assinado com a chave embutida no aplicativo.
+/// Velopack source that accepts only a feed signed with the key embedded in the app.
 #[derive(Clone)]
 pub(crate) struct SignedHttpSource {
     base: Url,
     public_key: &'static str,
-    /// O progresso do Velopack fica mudo enquanto um delta baixa; a abertura olha os bytes.
+    /// Velopack does not report progress on delta downloads. Startup also checks received bytes.
     received: Arc<AtomicU64>,
 }
 
@@ -82,10 +82,10 @@ impl UpdateSource for SignedHttpSource {
         progress: Option<Sender<i16>>,
     ) -> Result<(), Error> {
         if !feed::is_package_file_name(&asset.FileName) || asset.Size > MAX_PACKAGE_BYTES {
-            return Err(refused(format!("pacote recusado: '{}'", asset.FileName)));
+            return Err(refused(format!("rejected package: '{}'", asset.FileName)));
         }
         let response = self.get(&asset.FileName, Duration::from_secs(60 * 60))?;
-        // Um byte além do anunciado basta para o Velopack recusar pelo tamanho.
+        // Reading one extra byte is enough for Velopack to reject an oversized package.
         let mut body = response.into_body().into_reader().take(asset.Size + 1);
         let mut out = File::create(local_file)?;
         let mut buffer = vec![0u8; 64 * 1024];
@@ -103,7 +103,7 @@ impl UpdateSource for SignedHttpSource {
             let percent = (done * 100 / asset.Size.max(1)).min(100) as i16;
             if percent != last {
                 last = percent;
-                // Ninguém ouvindo o progresso não interrompe o download.
+                // Continue downloading even if no one is listening for progress.
                 if let Some(progress) = &progress {
                     let _ = progress.send(percent);
                 }

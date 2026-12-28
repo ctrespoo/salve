@@ -1,4 +1,4 @@
-//! Arranque por plataforma: thread própria no Windows, `spawn_local` na Web.
+//! Platform startup uses a dedicated thread on Windows and `spawn_local` on the Web.
 
 use crate::{Config, actor};
 use futures_channel::mpsc::{self, UnboundedSender};
@@ -6,10 +6,10 @@ use salve_api::{Backend, Command, Connected, Event, Frame, Rect, RequestId, Trac
 use salve_api::{Failure, FailureKind, VideoOutput};
 use std::rc::Rc;
 
-/// Canal `BroadcastChannel` em que a página de retorno OAuth publica `location.href`.
+/// Prefix for the per-request OAuth channel. The callback page appends a dot and the returned state.
 pub const OAUTH_CHANNEL: &str = "salve-oauth";
 
-/// `detail` da falha [`FailureKind::Storage`] quando outra aba já está usando a conta.
+/// Storage failure `detail` when another tab already holds the account lock.
 pub const TAB_LOCKED: &str = "another-tab";
 
 struct Handle {
@@ -21,8 +21,8 @@ struct Handle {
 impl Backend for Handle {
     fn send(&self, request: RequestId, command: Command) {
         if self.commands.unbounded_send((request, command)).is_err() {
-            let failure = Failure::new(FailureKind::Unexpected, "o núcleo encerrou");
-            // Sem leitor de eventos não há quem avisar.
+            let failure = Failure::new(FailureKind::Unexpected, "The core stopped");
+            // No event receiver is still listening.
             let _ = self.events.unbounded_send(Event::Finished { request, result: Err(failure) });
         }
     }
@@ -58,21 +58,21 @@ impl VideoOutput for NoVideo {
     }
 }
 
-/// Inicia os serviços. Chame na thread da interface.
+/// Start services on the UI thread.
 ///
-/// A sessão salva neste aparelho é reaberta sozinha; acompanhe [`Event::Session`].
+/// The saved session is restored automatically. Watch [`Event::Session`] for progress.
 pub fn start(config: Config) -> Connected {
     launch_core(config).0
 }
 
-/// Como [`start`], mais o encerramento ordenado que a casca usa ao fechar o aplicativo.
+/// Like [`start`], with a handle for graceful shutdown when the app closes.
 #[cfg(not(target_family = "wasm"))]
 pub fn start_with_shutdown(config: Config) -> (Connected, Shutdown) {
     let (connected, quit) = launch_core(config);
     (connected, Shutdown { quit })
 }
 
-/// Pedido de encerramento do núcleo.
+/// Request shutdown of the core.
 #[cfg(not(target_family = "wasm"))]
 pub struct Shutdown {
     quit: UnboundedSender<actor::Quit>,
@@ -80,8 +80,8 @@ pub struct Shutdown {
 
 #[cfg(not(target_family = "wasm"))]
 impl Shutdown {
-    /// Sai da chamada, entrega os envios à fila persistente e para a sincronização, mantendo a
-    /// conta. Bloqueia até terminar ou até `limit`; devolve `false` se o tempo acabou.
+    /// Leave the call, hand pending sends to the persistent queue and stop sync without signing out. Block
+    /// until completion or `limit` and return `false` on timeout.
     pub fn wait(self, limit: std::time::Duration) -> bool {
         let (done, finished) = std::sync::mpsc::channel();
         if self.quit.unbounded_send(done).is_err() {
@@ -110,7 +110,7 @@ fn launch(
     events: UnboundedSender<Event>,
     quit: mpsc::UnboundedReceiver<actor::Quit>,
 ) {
-    // Os futuros do SDK são grandes: a pilha padrão de 1 MiB do Windows estoura.
+    // Large SDK futures can exceed the default 1 MiB Windows stack.
     const STACK: usize = 8 << 20;
     let report = events.clone();
     let thread = std::thread::Builder::new().name("salve-core".into()).stack_size(STACK);
@@ -118,7 +118,15 @@ fn launch(
         let runtime =
             tokio::runtime::Builder::new_multi_thread().enable_all().thread_stack_size(STACK).build();
         match runtime {
-            Ok(runtime) => runtime.block_on(actor::run(config, commands, events, quit)),
+            Ok(runtime) => {
+                let finished = runtime.block_on(actor::run(config, commands, events, quit));
+                // Release pending SDK tasks and database handles before the caller
+                // reopens the profile, applies an update or removes a test profile.
+                drop(runtime);
+                if let Some(done) = finished {
+                    let _ = done.send(());
+                }
+            }
             Err(error) => report_fatal(&events, error.to_string()),
         }
     });
@@ -140,7 +148,9 @@ fn launch(
     events: UnboundedSender<Event>,
     quit: mpsc::UnboundedReceiver<actor::Quit>,
 ) {
-    wasm_bindgen_futures::spawn_local(actor::run(config, commands, events, quit));
+    wasm_bindgen_futures::spawn_local(async move {
+        let _ = actor::run(config, commands, events, quit).await;
+    });
 }
 
 #[cfg(target_family = "wasm")]
@@ -153,7 +163,7 @@ pub(crate) mod browser {
             return new Promise((resolve) => {
                 navigator.locks.request(name, { ifAvailable: true }, (lock) => {
                     resolve(lock !== null);
-                    // A trava dura enquanto a aba existir.
+                    // Hold the lock for the lifetime of the tab.
                     return lock ? new Promise(() => {}) : undefined;
                 });
             });
@@ -166,24 +176,55 @@ pub(crate) mod browser {
                 }
             }).catch(() => {});
         }
-        export function salveOAuthCallback(name) {
-            const channel = new BroadcastChannel(name);
-            return new Promise((resolve) => {
-                channel.onmessage = (event) => { channel.close(); resolve(String(event.data)); };
-            });
-        }
     ")]
     extern "C" {
         #[wasm_bindgen(js_name = salveAcquireTabLock, catch)]
         pub(crate) fn acquire_tab_lock(name: &str) -> Result<js_sys::Promise, JsValue>;
 
-        /// Começa a escutar já na chamada, antes de a página de autorização abrir.
-        #[wasm_bindgen(js_name = salveOAuthCallback, catch)]
-        pub(crate) fn oauth_callback(name: &str) -> Result<js_sys::Promise, JsValue>;
-
-        /// Apaga os bancos cujo nome começa com `prefix`, menos os que começam com `keep`.
+        /// Delete databases whose names start with `prefix`, except those starting with `keep`.
         #[wasm_bindgen(js_name = salveDeleteDatabases)]
         pub(crate) fn delete_databases(prefix: &str, keep: Option<&str>);
+    }
+
+    use crate::error::{self, Result as CoreResult};
+    use futures_channel::oneshot;
+    use url::Url;
+    use web_sys::{BroadcastChannel, MessageEvent};
+
+    /// Scope the listener to one attempt. Dropping a cancelled login must
+    /// release the browser channel even when the callback tab never opens.
+    pub(crate) struct OAuthCallback {
+        channel: BroadcastChannel,
+        _handler: Closure<dyn FnMut(MessageEvent)>,
+    }
+
+    impl Drop for OAuthCallback {
+        fn drop(&mut self) {
+            self.channel.set_onmessage(None);
+            self.channel.close();
+        }
+    }
+
+    impl OAuthCallback {
+        pub(crate) fn listen(redirect: &Url, state: &str) -> CoreResult<(Self, oneshot::Receiver<Url>)> {
+            let channel = BroadcastChannel::new(&format!("{}.{state}", super::OAUTH_CHANNEL))
+                .map_err(|_| error::unexpected("Cannot open the authorization channel"))?;
+            let (sender, receiver) = oneshot::channel();
+            let mut pending = Some(sender);
+            let expected = redirect.clone();
+            let handler = Closure::new(move |event: MessageEvent| {
+                let Some(url) = event.data().as_string().and_then(|s| Url::parse(&s).ok()) else { return };
+                // The SDK still validates the authorization state and response.
+                if url.origin() == expected.origin()
+                    && url.path() == expected.path()
+                    && let Some(sender) = pending.take()
+                {
+                    let _ = sender.send(url);
+                }
+            });
+            channel.set_onmessage(Some(handler.as_ref().unchecked_ref()));
+            Ok((Self { channel, _handler: handler }, receiver))
+        }
     }
 
     pub(crate) async fn resolve(promise: Result<js_sys::Promise, JsValue>) -> Option<JsValue> {

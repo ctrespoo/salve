@@ -1,5 +1,7 @@
-// Devolve o retorno do provedor para a aba do Salve, que continua aberta esperando.
-// O nome do canal é `salve_core::OAUTH_CHANNEL`.
+// Each authorization request has its own channel. A late reply from a
+// cancelled sign-in cannot complete or interrupt a subsequent attempt.
+const response = new URL(location.href);
+history.replaceState(null, '', response.pathname);
 
 const setting = (key) => {
   try {
@@ -8,21 +10,37 @@ const setting = (key) => {
     return null;
   }
 };
-const english = setting('language') === 'en';
+const english = !/^pt(?:-|$)/i.test(setting('language') || navigator.language || 'pt-BR');
 document.documentElement.lang = english ? 'en' : 'pt-BR';
 document.documentElement.dataset.theme = setting('theme') === 'light' ? 'light' : 'dark';
 
-const channel = new BroadcastChannel('salve-oauth');
-channel.postMessage(location.href);
-channel.close();
-// O código de autorização não fica no histórico.
-history.replaceState(null, '', location.pathname);
-
-document.getElementById('boot-message').textContent = english
-  ? 'All set. You can close this tab and go back to Salve.'
-  : 'Pronto. Pode fechar esta aba e voltar para o Salve.';
+const state = response.searchParams.get('state');
+let sent = false;
+if (state && (response.searchParams.has('code') || response.searchParams.has('error'))) {
+  try {
+    const channel = new BroadcastChannel('salve-oauth.' + state);
+    channel.postMessage(response.href);
+    channel.close();
+    sent = true;
+  } catch {
+    // Without a channel the user needs to return to the original tab manually.
+  }
+}
+const message = document.getElementById('boot-message');
+if (sent) {
+  message.textContent = english
+    ? 'You can close this tab and go back to Salve.'
+    : 'Pode fechar esta aba e voltar para o Salve.';
+} else {
+  message.textContent = english
+    ? 'Couldn’t return to Salve. Go back to the original tab and try signing in again.'
+    : 'Não foi possível voltar ao Salve. Volte à aba inicial e tente entrar de novo.';
+}
 const close = document.getElementById('boot-retry');
 close.textContent = english ? 'Close' : 'Fechar';
-close.hidden = false;
+close.hidden = !sent;
+const home = document.getElementById('return-to-salve');
+home.textContent = english ? 'Open Salve' : 'Abrir o Salve';
+home.hidden = sent;
 close.addEventListener('click', () => window.close());
-window.close();
+if (sent) window.close();

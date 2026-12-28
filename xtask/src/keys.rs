@@ -17,53 +17,74 @@ pub(crate) fn keygen(mut args: Args) -> Result<()> {
 }
 
 fn generate(dir: &Path, password: Option<String>) -> Result<()> {
-    fs::create_dir_all(dir).with_context(|| format!("criar {}", dir.display()))?;
+    fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let secret_path = dir.join("update.key");
     let public_path = dir.join("update.pub");
+    if public_path.try_exists()? || secret_path.try_exists()? {
+        bail!("key files already exist in {}", dir.display());
+    }
     let encrypted = password.is_some();
     let pair = match password {
         Some(password) => KeyPair::generate_encrypted_keypair(KeyAlgorithm::Ed25519, Some(password)),
         None => KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519),
     }?;
     let secret = pair.sk.to_box(None)?.to_string();
-    // `create_new`: perder a chave antiga deixaria os aplicativos instalados sem atualização.
+    // Installed clients only trust the original key. Never replace it.
     fs::File::create_new(&secret_path)
         .and_then(|mut file| file.write_all(secret.as_bytes()))
-        .with_context(|| format!("criar {} (não sobrescreve)", secret_path.display()))?;
-    fs::write(&public_path, pair.pk.to_base64())
-        .with_context(|| format!("gravar {}", public_path.display()))?;
-    println!("chave privada: {}", secret_path.display());
-    println!("chave pública: {} ({})", public_path.display(), pair.pk.to_base64());
+        .with_context(|| format!("create {} (will not overwrite)", secret_path.display()))?;
+    fs::File::create_new(&public_path)
+        .and_then(|mut file| file.write_all(pair.pk.to_base64().as_bytes()))
+        .with_context(|| format!("write {}", public_path.display()))?;
+    println!("private key file: {}", secret_path.display());
+    println!("public key file: {} ({})", public_path.display(), pair.pk.to_base64());
     if !encrypted {
-        println!("aviso: chave privada sem senha; guarde-a fora do repositório e faça cópia");
+        println!("Warning: the key has no password. Store it outside the repository and back it up.");
     }
     Ok(())
 }
 
 fn load_secret(path: &str, password: Option<String>) -> Result<SecretKey> {
-    let text = fs::read_to_string(path).with_context(|| format!("ler {path}"))?;
+    let text = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
     if let Ok(secret) = SecretKeyBox::from(text.clone()).into_unencrypted_secret_key() {
         return Ok(secret);
     }
-    let password =
-        password.with_context(|| format!("{path} não abriu; se tem senha, defina {PASSWORD_VARIABLE}"))?;
+    let password = password
+        .with_context(|| format!("cannot open {path}. For an encrypted key set {PASSWORD_VARIABLE}"))?;
     SecretKeyBox::from(text)
         .into_secret_key(Some(password))
-        .with_context(|| format!("não foi possível abrir {path} com a senha informada"))
+        .with_context(|| format!("could not open {path} with this password"))
 }
 
-/// Aceita a linha base64 ou o caminho do arquivo que a contém.
+/// Accept the base64 string directly or read the last nonempty line from a file.
 fn public_key(value: &str) -> Result<String> {
     let text = if Path::new(value).is_file() {
-        fs::read_to_string(value).with_context(|| format!("ler {value}"))?
+        fs::read_to_string(value).with_context(|| format!("read {value}"))?
     } else {
         value.to_owned()
     };
-    text.lines()
-        .map(str::trim)
-        .rfind(|line| !line.is_empty())
-        .map(str::to_owned)
-        .context("chave pública vazia")
+    text.lines().map(str::trim).rfind(|line| !line.is_empty()).map(str::to_owned).context("empty public key")
+}
+
+fn matching_public_key(secret: &SecretKey, expected: Option<&str>) -> Result<String> {
+    let public = PublicKey::from_secret_key(secret)?.to_base64();
+    if let Some(expected) = expected
+        && public_key(expected)? != public
+    {
+        bail!("the signing key does not match the public key bundled in the app");
+    }
+    Ok(public)
+}
+
+/// Verify credentials before starting the release build, without signing anything.
+pub(crate) fn check_key(mut args: Args) -> Result<()> {
+    let key = args.required("key")?;
+    let expected = args.required("pubkey")?;
+    args.finish()?;
+    let secret = load_secret(&key, password())?;
+    matching_public_key(&secret, Some(&expected))?;
+    println!("signing keys match");
+    Ok(())
 }
 
 pub(crate) fn sign(mut args: Args) -> Result<()> {
@@ -75,19 +96,14 @@ pub(crate) fn sign(mut args: Args) -> Result<()> {
     args.finish()?;
 
     let secret = load_secret(&key, password())?;
-    let public = PublicKey::from_secret_key(&secret)?.to_base64();
-    if let Some(expected) = expected
-        && public_key(&expected)? != public
-    {
-        bail!("a chave privada não corresponde à chave pública embutida no aplicativo");
-    }
-    let bytes = fs::read(&feed_path).with_context(|| format!("ler {feed_path}"))?;
+    let public = matching_public_key(&secret, expected.as_deref())?;
+    let bytes = fs::read(&feed_path).with_context(|| format!("read {feed_path}"))?;
     let signature = signature_for(&secret, &bytes, &app, &channel)?;
     feed::verify_feed(&bytes, &signature, &public, &app, &channel)
-        .with_context(|| format!("o aplicativo recusaria {feed_path}"))?;
+        .with_context(|| format!("the application would reject {feed_path}"))?;
     let signature_path = format!("{feed_path}.minisig");
-    fs::write(&signature_path, signature).with_context(|| format!("gravar {signature_path}"))?;
-    println!("assinado: {signature_path}");
+    fs::write(&signature_path, signature).with_context(|| format!("write {signature_path}"))?;
+    println!("signed: {signature_path}");
     Ok(())
 }
 
@@ -103,11 +119,11 @@ pub(crate) fn verify(mut args: Args) -> Result<()> {
     let channel = args.optional("channel").unwrap_or_else(|| "win".to_owned());
     args.finish()?;
 
-    let bytes = fs::read(&feed_path).with_context(|| format!("ler {feed_path}"))?;
+    let bytes = fs::read(&feed_path).with_context(|| format!("read {feed_path}"))?;
     let signature_path = format!("{feed_path}.minisig");
-    let signature = fs::read_to_string(&signature_path).with_context(|| format!("ler {signature_path}"))?;
+    let signature = fs::read_to_string(&signature_path).with_context(|| format!("read {signature_path}"))?;
     feed::verify_feed(&bytes, &signature, &public, &app, &channel)?;
-    println!("assinatura válida: {feed_path}");
+    println!("verified: {feed_path}");
     Ok(())
 }
 
@@ -119,14 +135,16 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("salve-keys-{}-{}", std::process::id(), password.is_some()));
         generate(&dir, password.clone())?;
-        assert!(generate(&dir, None).is_err(), "não pode sobrescrever a chave");
+        assert!(generate(&dir, None).is_err(), "existing keys must be preserved");
         let key = dir.join("update.key");
         if password.is_some() {
-            assert!(load_secret(&key.to_string_lossy(), None).is_err(), "abriu sem a senha");
-            assert!(load_secret(&key.to_string_lossy(), Some("outra".to_owned())).is_err());
+            assert!(load_secret(&key.to_string_lossy(), None).is_err(), "opened without a password");
+            assert!(load_secret(&key.to_string_lossy(), Some("incorrect".to_owned())).is_err());
         }
         let secret = load_secret(&key.to_string_lossy(), password)?;
         let public = public_key(&dir.join("update.pub").to_string_lossy())?;
+        assert_eq!(matching_public_key(&secret, Some(&public))?, public);
+        assert!(matching_public_key(&secret, Some("invalid")).is_err());
         let bytes = br#"{"Assets":[]}"#;
         let signature = signature_for(&secret, bytes, "SalveE2E", "win")?;
         assert!(feed::verify_feed(bytes, &signature, &public, "SalveE2E", "win").is_ok());
@@ -142,6 +160,6 @@ mod tests {
 
     #[test]
     fn password_protects_the_key() -> Result<()> {
-        round_trip(Some("senha de teste".to_owned()))
+        round_trip(Some("test password".to_owned()))
     }
 }

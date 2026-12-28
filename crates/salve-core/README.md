@@ -1,73 +1,39 @@
 # salve-core
 
-Núcleo Matrix do Salve: implementa `salve_api::Command`/`Event` sobre matrix-sdk 0.21, no Windows e
-no navegador. As cascas só chamam `salve_core::start(Config)` e recebem um `salve_api::Connected`.
+The Matrix client behind [salve-api](../salve-api/src). Start it with `salve_core::start(Config)`. It returns a `Connected` containing a backend and an event stream. The Windows and Web front ends share this code. See [architecture](../../docs/architecture.md).
 
-## Para quem monta a casca
+## Embedding the client
 
-- `Config`: nome do app, `client_uri` (registro OAuth), nome do aparelho, `data_dir` (na Web, prefixo
-  do IndexedDB), `secrets` (`DpapiSecrets` no Windows, `BrowserSecrets` na Web), `redirect`
-  (`Loopback` no Windows, `Page(url de oauth.html)` na Web), nomes dos canais padrão e o motor de
-  chamadas (`calls`, opcional).
-- Em `SessionState::WaitingBrowser { url }` a interface abre a URL. Na Web, a página de retorno publica
-  `location.href` no `BroadcastChannel` `OAUTH_CHANNEL`.
-- Na Web só uma aba usa a conta: as demais recebem `SignedOut` com `detail == TAB_LOCKED`.
-- Todo comando recebe exatamente um `Finished`.
-- `Command::CancelVerification` também fecha a tela de uma verificação já encerrada.
+- Supply the app and device names, public OAuth client URL, data directory, secret store, redirect strategy, device privacy settings and optional media engine. The Web data directory is a prefix for IndexedDB.
+- Windows uses `DpapiSecrets` and a loopback redirect. Web uses `BrowserSecrets` and a page redirect to `oauth.html`. When `SessionState::WaitingBrowser` arrives, open the provided URL. The callback page passes its URL through the named broadcast channel. A second Web tab cannot own the same session. It receives a signed-out state with the detail `TAB_LOCKED`.
+- Match each request ID with one `Event::Finished`. Events may arrive ahead of the completion. A request accepted into a local send queue can still fail at the homeserver.
+- Closing a verification dialog also uses `CancelVerification` after completion. Closing a call or shutting down should wait for the leave operation before terminating the process.
 
-## Modelo de comunidade no Matrix
+## How rooms are represented
 
-- Comunidade é um Space; categoria é um Space dentro dele; canal é uma sala. A ordem vem do campo
-  `order` do `m.space.child`.
-- Canal de voz é uma sala do tipo `org.matrix.msc3417.call`
-  ([MSC3417](https://github.com/matrix-org/matrix-spec-proposals/pull/3417), o mesmo do Element); os
-  tipos de sala de chamada do Element também são lidos como voz.
-- Canal de avisos: `events_default` 50 (só a moderação escreve; reações continuam livres).
-- Canal aberto usa entrada `restricted` ao Space da comunidade, sem criptografia. Canal só com
-  convite, conversa direta e grupo privado são cifrados.
-- Cargo, remoção e banimento na comunidade propagam para categorias e canais.
-- `UpdateRoom` muda só a regra de entrada: não liga nem desliga a criptografia da sala.
+A community is a Space. A category is a child Space. Ordering uses `m.space.child.order`. A voice channel uses the [MSC3417 call room type](https://github.com/matrix-org/matrix-spec-proposals/pull/3417). The client also recognizes compatible Element call room types. Text channels use ordinary Matrix rooms.
 
-## Pedidos que dependem do provedor
+Announcement channels default to a send power level of 50 while allowing reactions. Community-wide moderation operations attempt to apply each change to categories and channels. Inspect partial results. A moderator in one room may lack authority in another. A new channel only appears in the room list once it is attached to the community. The UI supplies translated default channel names at creation.
 
-- Editar, apagar, reagir e encaminhar passam pela fila de envio e respondem quando o provedor aceita.
-  Recusados, saem da fila e o pedido falha. Sem rede ou com erro 5xx, esperam.
-- Só mensagem fica na fila depois de recusada, para tentar de novo ou descartar. As que vêm atrás
-  aparecem como falhas, e novos pedidos na conversa são recusados até ela sair.
-- Canal em criação só entra em `Event::Rooms` quando já consta na comunidade.
+Community-accessible channels use restricted membership through the parent Space. Private invite-only channels, private groups and new direct chats use encryption. Changing the join rule does not change encryption. Inspect each room's actual state before showing a lock.
 
-## Limites
+## Message lifecycle
 
-- O provedor precisa de sliding sync (MSC4186); sem ele a entrada falha com `ProviderUnsupported`.
-- Não há login por SSO legado. Quando o cadastro só existe numa página externa, o núcleo informa apenas
-  o endereço do provedor.
-- Presença só das conversas privadas e dos membros de salas observadas (até 50 por sala), consultada a
-  cada 25 s; fica desconhecida quando o provedor a desliga.
-- A busca percorre o histórico no aparelho: até 800 eventos por pedido, continuando por `from`.
-- A linha do tempo em foco não recebe mensagens novas; ao alcançar o presente ou ao enviar, o núcleo
-  volta para a ao vivo. Os `MessageId` mudam nessa troca: ancore por `EventId`.
-- Chamadas sem `Config::calls` respondem `CallsUnavailable`.
-- MatrixRTC só no modo compatível com o Element Call (estado `org.matrix.msc3401.call.member`,
-  `/sfu/get`, identidade `@pessoa:servidor:APARELHO`). Não há eventos `sticky` (MSC4354) nem SFU que
-  ofereça apenas o token pelo provedor (MSC4195).
+Queued messages can be retried or discarded after refusal. A refused item can block later sends in the same room. Edits, redactions, reactions and forwards wait for provider acceptance. Temporary failures can keep them pending. Incoming message notifications honor provider push actions independently of delivery acknowledgements.
 
-## Chamadas
+Search and the shared content panel scan available decoded history on the device in bounded pages. Bookmarks reference message IDs in room account data. Resolving pins and bookmarks uses four concurrent lookups at most. Public directory queries are sent to the account provider on explicit submission. Use `from` to continue. A focused historical timeline is separate from the live view. Anchor selections and read receipts to `EventId` because `MessageId` can change across views. See [privacy and interoperability](../../docs/privacy.md) for delivery, reads, typing, public profiles and ballots.
 
-- A casca passa o motor de `salve-calls` em `Config::calls`. Na Web, sirva o trabalhador de E2EE.
-- Salas cifradas têm mídia cifrada ponta a ponta; salas abertas não.
-- Uma reconexão restaura o microfone. Câmera e transmissão só voltam se a pessoa pedir.
-- Fechar o núcleo ou sair da conta envia a saída. Para o processo não morrer antes, a casca Windows
-  deve enviar `LeaveCall` e esperar o `Finished`; sem isso, a saída adiada tira o aparelho em 16 s.
-- Teste de ponta a ponta (três clientes Windows e um Web): `tests/calls/run.mjs`.
+## Provider requirements
 
-## Testes
+- The homeserver must support sliding sync. A provider without it results in `ProviderUnsupported`. OAuth and password login depend on the provider and platform. Legacy SSO is unsupported.
+- Presence is sampled for direct chats and watched members. A provider may disable it. Treat an unknown value as unknown.
+- Without `Config::calls`, call commands return `CallsUnavailable`. The supported MatrixRTC flow uses `org.matrix.msc3401.call.member` and `/sfu/get` with a compatible provider. A service offering only sticky events or only provider-issued RTC tokens needs additional support.
+- The host supplies [salve-calls](../salve-calls). The Web client serves the bundled encryption worker. Call protection follows the room's encryption state. After reconnection the camera and screen share need an explicit user action.
 
-`cargo test -p salve-core --lib --test provider` roda sem infraestrutura. Os demais (`scenario`,
-`chat`, `extras`, `offline`, `regressions`, `refusals`, `listing`, `browser_login`; ignorados por padrão) usam o ambiente local de
-[`infra/dev`](../../infra/dev/README.md). Navegador:
+## Tests
 
-```sh
-cargo build -p salve-core --example web_smoke --target wasm32-unknown-unknown
-wasm-bindgen --target web --out-dir <pasta>/pkg <target>/wasm32-unknown-unknown/debug/examples/web_smoke.wasm
-SALVE_PUPPETEER=<...>/node_modules/puppeteer-core node crates/salve-core/tests/web/smoke.mjs <pasta> --oauth
+```powershell
+cargo test --locked -p salve-core --lib --test provider
 ```
+
+The [local test lab](../../infra/dev/README.md) covers registration, browser redirects, encrypted messages, device restoration, search, attachments, receipts, polls, bookmarks, discovery, knocks, membership, moderation, queued and refused sends, reconnection and cross-platform calls. Use disposable accounts. Browser tests use Playwright with an installed Edge or compatible Chromium browser.

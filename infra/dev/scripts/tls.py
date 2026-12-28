@@ -1,4 +1,4 @@
-"""Certificado autoassinado para a federação do Synapse de desenvolvimento."""
+"""Generate a self-signed certificate for local Synapse federation."""
 
 import datetime
 

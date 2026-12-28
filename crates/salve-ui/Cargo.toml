@@ -4,14 +4,20 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+chrono = { version = "0.4.46", default-features = false }
 salve-api.workspace = true
 salve-i18n.workspace = true
 futures-util.workspace = true
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 log.workspace = true
+qrcodegen = "1.8"
+ruma-common = "0.21"
+unicode-segmentation = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 web-sys = { workspace = true, features = ["Window", "Document", "ClipboardEvent", "DragEvent", "DataTransfer", "FileList", "File", "Blob", "EventTarget"] }

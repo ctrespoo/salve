@@ -1,5 +1,5 @@
-//! Fila de envio sem rede: corta o caminho até o Synapse de `infra/dev`, envia, religa e confere a
-//! entrega. Rode com `SALVE_E2E=localhost:18008`.
+//! Exercise the offline send queue by cutting the connection to Synapse, sending a message and confirming
+//! delivery after reconnection. Set `SALVE_E2E=localhost:18008`.
 #![cfg(windows)]
 #![allow(dead_code)]
 
@@ -16,8 +16,7 @@ use std::{
 };
 use support::{Device, data_dir};
 
-/// Repassador entre o núcleo e o provedor. Cortar aqui simula a falta de rede sem parar o servidor,
-/// que pode estar em uso por outros testes.
+/// Disconnect the client at a local proxy so that other tests can keep using Synapse.
 struct Proxy {
     address: String,
     up: Arc<AtomicBool>,
@@ -26,8 +25,8 @@ struct Proxy {
 
 impl Proxy {
     fn start(target: String) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("porta livre");
-        let address = format!("localhost:{}", listener.local_addr().expect("endereço").port());
+        let listener = TcpListener::bind("127.0.0.1:0").expect("available port");
+        let address = format!("localhost:{}", listener.local_addr().expect("address").port());
         let up = Arc::new(AtomicBool::new(true));
         let open = Arc::new(Mutex::new(Vec::new()));
         let (accepting, streams) = (Arc::clone(&up), Arc::clone(&open));
@@ -55,7 +54,7 @@ impl Proxy {
 
     fn cut(&self) {
         self.up.store(false, Ordering::SeqCst);
-        for stream in self.open.lock().expect("trava").drain(..) {
+        for stream in self.open.lock().expect("lock").drain(..) {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
@@ -65,19 +64,19 @@ impl Proxy {
     }
 }
 
-/// `(public, proxy)`: endereços de mesmo tamanho a trocar nas respostas; vazio nos pedidos.
+/// `(public, proxy)` holds equal-length addresses to swap in responses. Empty for requests.
 fn forward(mut from: TcpStream, mut to: TcpStream, (public, proxy): (String, String)) {
     let requests = public.is_empty();
     let mut buffer = [0; 16 * 1024];
     while let Ok(read @ 1..) = from.read(&mut buffer) {
-        // O `.well-known` do provedor apontaria para o endereço real, contornando o repassador.
+        // The provider’s `.well-known` would point clients to the real address and bypass the proxy.
         if requests && buffer[..read].starts_with(b"GET /.well-known/") {
             let _ =
                 from.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             break;
         }
         if !requests {
-            // O login anuncia o endereço público do servidor; a porta tem o mesmo tamanho.
+            // Login returns the public address. Both port strings have the same length.
             while let Some(at) = buffer[..read].windows(public.len()).position(|w| w == public.as_bytes()) {
                 buffer[at..at + proxy.len()].copy_from_slice(proxy.as_bytes());
             }
@@ -91,11 +90,11 @@ fn forward(mut from: TcpStream, mut to: TcpStream, (public, proxy): (String, Str
 }
 
 #[test]
-#[ignore = "precisa do ambiente de infra/dev"]
+#[ignore = "requires infra/dev"]
 fn messages_written_offline_are_sent_later() {
-    let proxy = Proxy::start(std::env::var("SALVE_E2E").expect("defina SALVE_E2E=localhost:18008"));
+    let proxy = Proxy::start(std::env::var("SALVE_E2E").expect("set SALVE_E2E=localhost:18008"));
     let server: Arc<str> = proxy.address.as_str().into();
-    let user = format!("offline{}", std::time::UNIX_EPOCH.elapsed().expect("relógio").as_secs());
+    let user = format!("offline{}", std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs());
     let dir = data_dir("offline");
     let mut device = Device::start("offline", &dir);
     device.ok(Command::Register {
@@ -106,8 +105,9 @@ fn messages_written_offline_are_sent_later() {
     });
     device.signed_in();
     device.online();
+    device.ok(Command::SetDisplayName("Lia Alves".into()));
     let room = device.room(Command::CreateGroup { name: "Fila".into(), avatar: None, invite: Vec::new() });
-    device.wait("grupo", |state| state.room(&room).map(|_| ()));
+    device.wait("group", |state| state.room(&room).map(|_| ()));
     device.ok(Command::OpenTimeline(room.clone()));
     device.ok(Command::SendText {
         room: room.clone(),
@@ -115,36 +115,34 @@ fn messages_written_offline_are_sent_later() {
         mentions: Default::default(),
         reply_to: None,
     });
-    device.wait("enviada", |state| {
-        matches!(state.text(&room, "antes")?.delivery, Delivery::Sent).then_some(())
-    });
+    device.wait("sent", |state| matches!(state.text(&room, "antes")?.delivery, Delivery::Sent).then_some(()));
 
     proxy.cut();
-    device.wait("sem conexão", |state| (state.connection == Some(Connection::Offline)).then_some(()));
+    device.wait("disconnected", |state| (state.connection == Some(Connection::Offline)).then_some(()));
     device.ok(Command::SendText {
         room: room.clone(),
-        text: "no escuro".into(),
+        text: "in the dark".into(),
         mentions: Default::default(),
         reply_to: None,
     });
     let queued = device
-        .wait("na fila", |state| state.text(&room, "no escuro").filter(|m| m.delivery == Delivery::Queued));
+        .wait("queued", |state| state.text(&room, "in the dark").filter(|m| m.delivery == Delivery::Queued));
 
-    // Fecha e reabre sem rede: a conta e a mensagem pendente continuam no aparelho.
+    // Reopen offline and verify the device retained the account and pending message.
     device.assert_one_reply_each();
     drop(device);
     std::thread::sleep(std::time::Duration::from_secs(2));
     let mut device = Device::start("offline (reaberto)", &dir);
-    device.signed_in();
-    device.wait("sala sem rede", |state| state.room(&room).map(|_| ()));
+    assert_eq!(device.signed_in().display_name.as_ref(), "Lia Alves");
+    device.wait("room offline", |state| state.room(&room).map(|_| ()));
     device.ok(Command::OpenTimeline(room.clone()));
-    device.wait("pendente após reabrir", |state| state.text(&room, "no escuro").map(|_| ()));
+    device.wait("pending after reopening", |state| state.text(&room, "in the dark").map(|_| ()));
     assert_eq!(queued.delivery, Delivery::Queued);
 
     proxy.restore();
     device.online();
-    device.wait("entregue", |state| {
-        matches!(state.text(&room, "no escuro")?.delivery, Delivery::Sent).then_some(())
+    device.wait("delivered", |state| {
+        matches!(state.text(&room, "in the dark")?.delivery, Delivery::Sent).then_some(())
     });
     device.assert_one_reply_each();
 }

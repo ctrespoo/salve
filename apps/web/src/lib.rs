@@ -1,4 +1,4 @@
-//! Casca web do Salve. Os arquivos da página ficam em `static/` e a ponte em `js/`.
+//! Salve's browser entry point. See `static/` for the page and `js/` for the platform bridge.
 
 #[cfg_attr(not(target_family = "wasm"), allow(dead_code))]
 mod webm;

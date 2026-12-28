@@ -1,51 +1,64 @@
-//! Seletores de arquivo do Windows.
+//! Windows file pickers.
 
 use crate::{media, mime, window::Window};
 use futures_channel::oneshot;
-use salve_api::{Failure, FailureKind, FileFilter, LocalFuture, Upload};
+use salve_api::{AttachmentBudget, Failure, FailureKind, FileFilter, LocalFuture, PlatformKind, Upload};
 use std::{
     fs,
+    io::Read as _,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
 };
 
-/// O arquivo inteiro vai para a memória, então há um teto muito acima do que os provedores aceitam.
-const MAX_BYTES: u64 = 512 * 1024 * 1024;
-
-/// Disco fora da thread da interface.
+/// Run disk I/O off the UI thread.
 fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
 ) -> LocalFuture<Result<T, Failure>> {
     let (done, result) = oneshot::channel();
-    let spawned = thread::Builder::new().name("salve-arquivo".into()).spawn(move || {
-        // Quem pediu pode ter fechado a tela.
+    let spawned = thread::Builder::new().name("salve-file".into()).spawn(move || {
+        // The calling view may already have closed.
         let _ = done.send(work());
     });
     Box::pin(async move {
         spawned.map_err(|error| Failure::new(FailureKind::Unexpected, error.to_string()))?;
-        result.await.map_err(|_| Failure::new(FailureKind::Unexpected, "a leitura do arquivo parou"))?
+        result.await.map_err(|_| Failure::new(FailureKind::Unexpected, "File reader stopped"))?
     })
 }
 
-fn read(path: &Path) -> Result<Upload, Failure> {
+fn read<'a>(paths: impl ExactSizeIterator<Item = &'a Path>) -> Result<Vec<Upload>, Failure> {
     let storage = |error: std::io::Error| Failure::new(FailureKind::Storage, error.to_string());
-    if fs::metadata(path).map_err(storage)?.len() > MAX_BYTES {
-        return Err(Failure::new(
-            FailureKind::FileTooLarge { limit_bytes: Some(MAX_BYTES) },
-            "arquivo grande demais para carregar",
-        ));
+    let over_limit = |kind| Failure::new(kind, "Files exceed the draft limit");
+    let mut budget = AttachmentBudget::new(PlatformKind::Windows);
+    if paths.len() > AttachmentBudget::MAX_FILES {
+        return Err(over_limit(budget.exceeded()));
     }
-    Ok(Upload {
-        file_name: path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default().into(),
-        mime: mime::from_path(path).into(),
-        bytes: Arc::from(fs::read(path).map_err(storage)?),
-    })
+    let mut uploads = Vec::with_capacity(paths.len());
+    for path in paths {
+        let file = fs::File::open(path).map_err(storage)?;
+        let metadata = file.metadata().map_err(storage)?;
+        if !metadata.is_file() {
+            return Err(Failure::new(FailureKind::Storage, "Select a regular file"));
+        }
+        if metadata.len() > budget.remaining() {
+            return Err(over_limit(budget.exceeded()));
+        }
+        // The file can grow between the metadata query and the last read.
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(budget.remaining() + 1).read_to_end(&mut bytes).map_err(storage)?;
+        budget.include(bytes.len() as u64).map_err(over_limit)?;
+        uploads.push(Upload {
+            file_name: path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default().into(),
+            mime: mime::from_path(path).into(),
+            bytes: Arc::from(bytes),
+        });
+    }
+    Ok(uploads)
 }
 
-/// Arquivos cujo caminho já se conhece, como os arrastados para a janela.
+/// Files with known paths, including files dropped on the window.
 pub fn read_all(paths: Vec<PathBuf>) -> LocalFuture<Result<Vec<Upload>, Failure>> {
-    blocking(move || paths.iter().map(|path| read(path)).collect())
+    blocking(move || read(paths.iter().map(PathBuf::as_path)))
 }
 
 pub fn pick(
@@ -57,16 +70,16 @@ pub fn pick(
     if let Some(window) = &window {
         dialog = dialog.set_parent(window);
     }
-    // O nome do filtro aparece na lista do sistema; as extensões já dizem do que se trata.
+    // The system shows this label in the filter list. Extensions already describe the format.
     dialog = match filter {
         FileFilter::Any => dialog,
-        FileFilter::Images => dialog.add_filter("PNG, JPG, GIF, WebP", mime::IMAGES),
+        FileFilter::Images | FileFilter::Camera => dialog.add_filter("PNG, JPG, GIF, WebP", mime::IMAGES),
         FileFilter::ImagesAndVideos => {
             let extensions: Vec<&str> = mime::IMAGES.iter().chain(mime::VIDEOS).copied().collect();
             dialog.add_filter("PNG, JPG, MP4, WebM", &extensions)
         }
     };
-    // O diálogo abre já nesta chamada, dentro do gesto da pessoa.
+    // Open the dialog synchronously while the user gesture is still active.
     let chosen: LocalFuture<Vec<rfd::FileHandle>> = if multiple {
         let picking = dialog.pick_files();
         Box::pin(async move { picking.await.unwrap_or_default() })
@@ -76,7 +89,7 @@ pub fn pick(
     };
     Box::pin(async move {
         let chosen = chosen.await;
-        blocking(move || chosen.iter().map(|file| read(file.path())).collect()).await
+        blocking(move || read(chosen.iter().map(|file| file.path()))).await
     })
 }
 
@@ -87,7 +100,7 @@ pub fn save(window: Option<Window>, file: Upload) -> LocalFuture<Result<(), Fail
     }
     let picking = dialog.save_file();
     Box::pin(async move {
-        // Cancelar não é uma falha.
+        // Cancellation is a normal outcome.
         let Some(target) = picking.await else { return Ok(()) };
         blocking(move || {
             fs::write(target.path(), &file.bytes)

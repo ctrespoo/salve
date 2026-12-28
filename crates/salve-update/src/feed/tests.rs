@@ -31,7 +31,7 @@ fn accepts_only_the_signed_feed_of_this_app_and_channel() {
     assert!(matches!(signed.verify(FEED, "SalveE2E", "beta"), Err(FeedError::Audience { .. })));
     let other_key = Signed { key: Signed::new(FEED).key, ..Signed::new(FEED) };
     assert!(matches!(other_key.verify(FEED, "SalveE2E", "win"), Err(FeedError::Signature(_))));
-    let garbage = Signed { signature: "lixo".to_owned(), ..signed };
+    let garbage = Signed { signature: "invalid".to_owned(), ..signed };
     assert!(matches!(garbage.verify(FEED, "SalveE2E", "win"), Err(FeedError::Signature(_))));
 }
 
@@ -39,8 +39,9 @@ fn accepts_only_the_signed_feed_of_this_app_and_channel() {
 fn a_signed_feed_still_cannot_leave_the_packages_folder() {
     for feed in [
         FEED.replace("SalveE2E-1.0.0", "..\\\\mal-1.0.0"),
-        FEED.replace("\"PackageId\":\"SalveE2E\"", "\"PackageId\":\"Outro\""),
+        FEED.replace("\"PackageId\":\"SalveE2E\"", "\"PackageId\":\"Other\""),
         FEED.replace("ab01ab01", ""),
+        FEED.replace("\"Size\":10", "\"Size\":0"),
     ] {
         let result = Signed::new(&feed).verify(&feed, "SalveE2E", "win");
         assert!(matches!(result, Err(FeedError::Entry(_))), "{feed}");

@@ -1,475 +1,150 @@
-﻿<#
+#Requires -Version 5.1
+<#
 .SYNOPSIS
-    Publica uma versão do Salve com um comando.
-
-.DESCRIPTION
-    Confere o ambiente, testa, compila a Web e o Windows, gera o instalador com o feed de
-    atualização assinado, monta a imagem do site, experimenta a imagem e a envia ao registry.
-    Os detalhes estão em docs/publicacao.md.
-
-.PARAMETER NoPush
-    Faz tudo, menos enviar ao registry.
-
-.PARAMETER SkipTests
-    Pula rustfmt, clippy e testes.
-
-.PARAMETER AllowDirty
-    Publica com alterações fora de um commit; a tag da imagem ganha o sufixo -dirty.
-
-.EXAMPLE
-    powershell -ExecutionPolicy Bypass -File scripts\release.ps1 -NoPush
+Build the Windows installer and signed GitHub Releases assets locally.
+With -Draft, upload a draft on GitHub for manual review.
+With -TestPackage, use disposable keys in target and never upload or stage a release.
 #>
 [CmdletBinding()]
 param(
-    [switch]$NoPush,
-    [switch]$SkipTests,
-    [switch]$AllowDirty
+    [ValidatePattern('^[\w.-]+/[\w.-]+$')][string]$Repository = 'ctrespoo/salve',
+    [string]$PublicUrl = 'https://ctrespoo.github.io/salve/',
+    [string]$KeyDirectory,
+    [switch]$Draft,
+    [switch]$TestPackage,
+    [switch]$SkipTests
 )
-
 $ErrorActionPreference = 'Stop'
-Set-StrictMode -Version 2.0
-
-$appId = 'Salve'
-$channel = 'win'
-$utf8 = New-Object Text.UTF8Encoding $false
-[Console]::OutputEncoding = $utf8
-$OutputEncoding = $utf8
-
 $root = Split-Path -Parent $PSScriptRoot
-$dist = Join-Path $root 'dist'
-$releases = Join-Path $dist 'releases'
-$webOut = Join-Path $dist 'web'
-$appOut = Join-Path $dist 'app'
-$context = Join-Path $dist 'context'
-$tools = Join-Path $root '.tools'
-$keys = Join-Path $root 'deploy\keys'
-$keyFile = Join-Path $keys 'update.key'
-$publicKeyFile = Join-Path $keys 'update.pub'
-$releasesKeyFile = Join-Path $releases 'update.pub'
-$target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
+if ($TestPackage -and ($Draft -or $KeyDirectory)) { throw "Test packages cannot be uploaded or use release keys." }
+if (!$KeyDirectory) { $KeyDirectory = Join-Path $root 'deploy/keys' }
 
-function Write-Step([string]$Text) { Write-Host "`n==> $Text" -ForegroundColor Cyan }
-
-function Write-Alert([string]$Text) { Write-Host "AVISO: $Text" -ForegroundColor Yellow }
-
-# Programas nativos escrevem progresso em stderr; quem decide se houve falha é o código de saída.
-function Invoke-Native([string]$What, [scriptblock]$Command) {
-    $ErrorActionPreference = 'Continue'
+function Invoke-Checked([scriptblock]$Command) {
     & $Command
-    if ($LASTEXITCODE -ne 0) { throw "$What falhou (código $LASTEXITCODE)." }
+    if ($LASTEXITCODE -ne 0) { throw "Command failed ($LASTEXITCODE): $Command" }
 }
 
-# Saída e código de um comando cuja falha é esperada.
-function Get-NativeResult([scriptblock]$Command) {
-    $ErrorActionPreference = 'Continue'
-    $lines = & $Command 2>&1 | ForEach-Object { "$_" }
-    [pscustomobject]@{ Code = $LASTEXITCODE; Text = ($lines -join "`n").Trim() }
-}
-
-function Invoke-Xtask {
-    $arguments = $args
-    Invoke-Native "xtask $($arguments[0])" { cargo run --quiet --package xtask -- @arguments }
-}
-
-function Read-Utf8([string]$Path) { [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) }
-
-function Reset-Directory([string]$Path) {
-    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $Path | Out-Null
-}
-
-function Read-ReleaseSettings {
-    $file = Join-Path $root 'deploy\release.env'
-    if (-not (Test-Path -LiteralPath $file)) {
-        throw 'Falta deploy\release.env. Copie deploy\release.env.example e preencha.'
-    }
-    $text = Read-Utf8 $file
-    $settings = @{}
-    foreach ($line in $text -split '\r?\n') {
-        if ($line -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$') {
-            $settings[$Matches[1]] = $Matches[2].Trim('"')
-        }
-    }
-    foreach ($name in 'SALVE_IMAGE', 'SALVE_PUBLIC_URL') {
-        if (-not $settings[$name]) { throw "Preencha $name em deploy\release.env." }
-    }
-    if ($settings.SALVE_IMAGE -notmatch '^[^/\s]+[.:][^/\s]*/[^:\s]+$') {
-        throw "SALVE_IMAGE deve ser registry/nome, sem tag: $($settings.SALVE_IMAGE)"
-    }
-    $settings.SALVE_PUBLIC_URL = $settings.SALVE_PUBLIC_URL.TrimEnd('/')
-    if ($settings.SALVE_PUBLIC_URL -notmatch '^(https://[^/\s]+|http://(localhost|127\.0\.0\.1)(:\d+)?)(/[^\s?#]*)?$') {
-        throw "SALVE_PUBLIC_URL precisa usar https: $($settings.SALVE_PUBLIC_URL)"
-    }
-    if ($text -match 'A CONFIRMAR') {
-        Write-Alert "o endereço $($settings.SALVE_PUBLIC_URL) ainda está marcado como A CONFIRMAR em deploy\release.env."
-        Write-Alert 'Ele fica gravado no aplicativo do Windows: não distribua o instalador antes de confirmar.'
-    }
-    $settings
-}
-
-function Get-LockedVersion([string]$Crate) {
-    $lock = Read-Utf8 (Join-Path $root 'Cargo.lock')
-    if ($lock -notmatch "name = `"$([regex]::Escape($Crate))`"\r?\nversion = `"([^`"]+)`"") {
-        throw "A dependência $Crate não está no Cargo.lock."
-    }
-    $Matches[1]
-}
-
-function Assert-Environment($Settings) {
-    foreach ($name in 'cargo', 'rustup', 'git', 'wslc', 'dotnet', 'curl.exe') {
-        if (-not (Get-Command $name -ErrorAction SilentlyContinue)) { throw "Programa não encontrado: $name" }
-    }
-    $targets = Get-NativeResult { rustup target list --installed }
-    if ($targets.Text -notmatch 'wasm32-unknown-unknown') {
-        Invoke-Native 'rustup target add' { rustup target add wasm32-unknown-unknown }
-    }
-    $images = Get-NativeResult { wslc images }
-    if ($images.Code -ne 0) { throw "O wslc não respondeu: $($images.Text)" }
-
-    if (-not $NoPush) {
-        # Baixar uma tag inexistente mostra se o login vale sem transferir nada.
-        $probe = Get-NativeResult { wslc pull "$($Settings.SALVE_IMAGE):preflight-inexistente" }
-        if ($probe.Text -match '(?i)unauthorized|denied|authentication required') {
-            $registry = $Settings.SALVE_IMAGE.Split('/')[0]
-            throw "Sem acesso ao registry. Execute: wslc login $registry"
-        }
-    }
-}
-
-function Get-SourceState {
-    $head = Get-NativeResult { git -C $root rev-parse --short HEAD }
-    if ($head.Code -ne 0) {
-        Write-Alert 'o repositório ainda não tem commit; a imagem será marcada como "semcommit".'
-        return 'semcommit'
-    }
-    $status = Get-NativeResult { git -C $root status --porcelain }
-    if ($status.Code -ne 0) { throw "git status falhou: $($status.Text)" }
-    if (-not $status.Text) { return $head.Text }
-    if (-not $AllowDirty) { throw 'Há alterações fora de um commit. Faça o commit ou use -AllowDirty.' }
-    "$($head.Text)-dirty"
-}
-
-# Quem instala é o setup.ps1; aqui só se apontam os executáveis, pelas mesmas versões do Cargo.lock.
-function Install-Tools {
-    $setup = Join-Path $PSScriptRoot 'setup.ps1'
-    Invoke-Native 'setup.ps1' { powershell -NoProfile -ExecutionPolicy Bypass -File $setup }
-    $script:bindgenExe = Join-Path $tools "wasm-bindgen-$(Get-LockedVersion 'wasm-bindgen')\bin\wasm-bindgen.exe"
-    $script:vpkExe = Join-Path $tools "vpk-$(Get-LockedVersion 'velopack')\vpk.exe"
-}
-
-function Invoke-Tests {
-    Invoke-Native 'cargo fmt' { cargo fmt --all --check }
-    Invoke-Native 'cargo clippy' { cargo clippy --workspace --all-targets -- -D warnings }
-    Invoke-Native 'cargo clippy (Web)' {
-        cargo clippy --package salve-web --target wasm32-unknown-unknown -- -D warnings
-    }
-    Invoke-Native 'cargo test' { cargo test --workspace }
-}
-
-# A versão vai para o Cargo.toml só durante a compilação; os dois arquivos voltam ao original.
-function Set-WorkspaceVersion([string]$Version) {
-    foreach ($name in 'Cargo.toml', 'Cargo.lock') {
-        $path = Join-Path $root $name
-        $script:originals[$path] = [IO.File]::ReadAllBytes($path)
-    }
-    $manifest = Join-Path $root 'Cargo.toml'
-    $pattern = New-Object regex '(\[workspace\.package\][^\[]*?\bversion\s*=\s*")[^"]*(")'
-    $text = Read-Utf8 $manifest
-    if (-not $pattern.IsMatch($text)) { throw 'Não achei a versão em [workspace.package] do Cargo.toml.' }
-    [IO.File]::WriteAllText($manifest, $pattern.Replace($text, "`${1}$Version`${2}", 1), $utf8)
-}
-
-# Traz o último pacote publicado, para o vpk gerar o delta, conferindo assinatura e SHA-256.
-function Restore-PublishedRelease([string]$PublicUrl) {
-    $feedName = "releases.$channel.json"
-    if (Test-Path -LiteralPath (Join-Path $releases $feedName)) { return }
-
-    $download = Join-Path $dist 'download'
-    Reset-Directory $download
-    $feed = Join-Path $download $feedName
-    $result = Get-NativeResult {
-        curl.exe --silent --show-error --location --max-time 60 --output $feed --write-out '%{http_code}' "$PublicUrl/releases/$feedName"
-    }
-    if ($result.Code -ne 0 -or $result.Text -match '404$') {
-        Write-Alert "nenhuma publicação encontrada em $PublicUrl/releases; esta versão sai sem delta."
-        return
-    }
-    if ($result.Text -notmatch '200$') { throw "O feed publicado respondeu: $($result.Text)" }
-    if (-not (Test-Path -LiteralPath $publicKeyFile)) {
-        throw "Já existe uma publicação em $PublicUrl, mas falta a chave em deploy\keys. Restaure a cópia: uma chave nova deixaria as instalações sem atualização."
-    }
-    Invoke-Native 'download da assinatura' {
-        curl.exe --silent --show-error --fail --location --max-time 60 --output "$feed.minisig" "$PublicUrl/releases/$feedName.minisig"
-    }
-    Invoke-Xtask verify --feed $feed --pubkey $publicKeyFile --app $appId --channel $channel
-
-    $published = (Read-Utf8 $feed).TrimStart([char]0xFEFF) | ConvertFrom-Json
-    $latest = $published.Assets | Where-Object { $_.Type -eq 'Full' } |
-        Sort-Object { [version]$_.Version } | Select-Object -Last 1
-    New-Item -ItemType Directory -Force -Path $releases | Out-Null
-    if ($latest) {
-        $package = Join-Path $download $latest.FileName
-        Invoke-Native 'download do último pacote' {
-            curl.exe --silent --show-error --fail --location --max-time 900 --output $package "$PublicUrl/releases/$($latest.FileName)"
-        }
-        if ((Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash -ne $latest.SHA256) {
-            throw "O pacote baixado não confere com o feed: $($latest.FileName)"
-        }
-        Move-Item -LiteralPath $package -Destination $releases -Force
-    }
-    Copy-Item -LiteralPath $feed, "$feed.minisig" -Destination $releases
-}
-
-function Write-KeyWarning {
-    Write-Host ''
-    Write-Host '!!! FAÇA UMA CÓPIA DE deploy\keys AGORA, FORA DESTE COMPUTADOR !!!' -ForegroundColor Red
-    Write-Host 'Sem essa chave, os aplicativos já instalados nunca mais recebem atualização.' -ForegroundColor Red
-}
-
-# Uma chave nova só serve antes da primeira publicação. O endereço público fora do ar (ou um proxy
-# respondendo 404) não prova isso; o registry prova.
-function Assert-FirstPublication([string]$Repository) {
-    $probe = Get-NativeResult { wslc pull "$($Repository):latest" }
-    if ($probe.Code -eq 0) {
-        throw "O registry já tem $($Repository):latest, mas falta a chave em deploy\keys. Restaure a cópia: uma chave nova deixaria as instalações sem atualização."
-    }
-    if ($probe.Text -notmatch '(?i)manifest unknown|name unknown|WSLC_E_IMAGE_NOT_FOUND') {
-        throw "Não deu para confirmar no registry que esta é a primeira publicação; a chave não foi criada.`n$($probe.Text)"
-    }
-}
-
-function Initialize-SigningKey([string]$Repository) {
-    if ((Test-Path -LiteralPath $keyFile) -and (Test-Path -LiteralPath $publicKeyFile)) {
-        if ((Test-Path -LiteralPath $releasesKeyFile) -and
-            (Read-Utf8 $releasesKeyFile).Trim() -ne (Read-Utf8 $publicKeyFile).Trim()) {
-            throw 'A chave em deploy\keys não é a que assinou dist\releases. Restaure a chave certa.'
-        }
-        return
-    }
-    if (Test-Path -LiteralPath (Join-Path $releases "releases.$channel.json.minisig")) {
-        throw 'Há publicações assinadas em dist\releases, mas falta a chave em deploy\keys. Restaure a cópia.'
-    }
-    Assert-FirstPublication $Repository
-    Invoke-Xtask keygen --dir $keys
-    $script:newKey = $true
-    Write-KeyWarning
-}
-
-function Copy-Licenses([string]$Destination) {
-    $folder = Join-Path $Destination 'licencas'
-    New-Item -ItemType Directory -Force -Path $folder | Out-Null
-    Copy-Item -LiteralPath (Join-Path $root 'design\fontes\OFL.txt') -Destination (Join-Path $folder 'Manrope-OFL.txt')
-    Copy-Item -LiteralPath (Join-Path $root 'design\icones\LICENSE') -Destination (Join-Path $folder 'Lucide-LICENSE.txt')
-}
-
-function Build-Web([string]$Version) {
-    $static = Join-Path $root 'apps\web\static'
-    if (-not (Test-Path -LiteralPath (Join-Path $static 'index.html'))) {
-        throw 'Falta apps\web\static\index.html.'
-    }
-    $env:CARGO_PROFILE_RELEASE_STRIP = 'false'   # o wasm-bindgen precisa da seção target_features
+function Test-PackageContents([string]$Path, [string]$Application) {
+    # A successful pack can still exclude a notice or use a stale executable.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Path).Path)
     try {
-        Invoke-Native 'compilação Web' {
-            cargo build --release --package salve-web --target wasm32-unknown-unknown
+        $base = (Resolve-Path -LiteralPath $Application).Path
+        foreach ($file in Get-ChildItem -LiteralPath $base -File -Recurse) {
+            $name = $file.FullName.Substring($base.Length + 1).Replace('\', '/')
+            $entry = $archive.GetEntry("lib/app/$name")
+            if (!$entry) { throw "Missing package file: $name" }
+            $stream = $entry.Open()
+            try {
+                $expected = (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash
+                $actual = (Get-FileHash -Algorithm SHA256 -InputStream $stream).Hash
+                if ($expected -ne $actual) { throw "Mismatched package file: $name" }
+            }
+            finally { $stream.Dispose() }
         }
     }
-    finally { Remove-Item Env:CARGO_PROFILE_RELEASE_STRIP }
-
-    Reset-Directory $webOut
-    $assets = Join-Path $webOut "assets\$Version"
-    $wasm = Join-Path $target 'wasm32-unknown-unknown\release\salve_web.wasm'
-    Invoke-Native 'wasm-bindgen' {
-        & $script:bindgenExe --target web --no-typescript --remove-name-section --remove-producers-section --out-dir $assets $wasm
-    }
-    Copy-Item -Path (Join-Path $static '*') -Destination $webOut -Recurse -Force
-    # Sobra de uma compilação de desenvolvimento não vai para a imagem.
-    $leftover = Join-Path $webOut 'pkg'
-    if (Test-Path -LiteralPath $leftover) { Remove-Item -LiteralPath $leftover -Recurse -Force }
-    # A página aponta para /pkg no desenvolvimento; publicada, aponta para a pasta imutável da versão.
-    $index = Join-Path $webOut 'index.html'
-    $page = Read-Utf8 $index
-    $development = '/pkg/salve_web.js'
-    if (-not $page.Contains($development)) { throw "apps\web\static\index.html não cita $development." }
-    [IO.File]::WriteAllText($index, $page.Replace($development, "/assets/$Version/salve_web.js"), $utf8)
-    # O worker de criptografia das chamadas é carregado pelo endereço fixo salve_calls::E2EE_WORKER_URL.
-    $worker = Join-Path $root 'crates\salve-calls\js\dist\e2ee-worker.mjs'
-    Copy-Item -LiteralPath $worker -Destination (Join-Path $webOut 'salve-e2ee-worker.mjs')
-    Copy-Licenses $webOut
+    finally { $archive.Dispose() }
 }
 
-function Build-Windows([string]$PublicUrl) {
-    $env:SALVE_PUBLIC_URL = $PublicUrl   # página informada no registro OAuth
-    $env:SALVE_UPDATE_URL = "$PublicUrl/releases"
-    $env:SALVE_UPDATE_PUBKEY = (Read-Utf8 $publicKeyFile).Trim()
-    try {
-        Invoke-Native 'compilação Windows' { cargo build --release --package salve-desktop }
-    }
-    finally { Remove-Item Env:SALVE_PUBLIC_URL, Env:SALVE_UPDATE_URL, Env:SALVE_UPDATE_PUBKEY }
-    Reset-Directory $appOut
-    Copy-Item -LiteralPath (Join-Path $target 'release\salve.exe') -Destination $appOut
-    Copy-Licenses $appOut
-}
-
-function New-Installer([string]$Version) {
-    New-Item -ItemType Directory -Force -Path $releases | Out-Null
-    $feed = Join-Path $releases "releases.$channel.json"
-    Invoke-Xtask check-version --version $Version --feed $feed
-    Invoke-Native 'vpk pack' {
-        & $script:vpkExe pack --packId $appId --packVersion $Version --packDir $appOut --mainExe salve.exe --packTitle Salve --packAuthors Salve --icon (Join-Path $root 'design\marca\salve.ico') --channel $channel --runtime win-x64 --outputDir $releases
-    }
-    Invoke-Xtask sign --key $keyFile --feed $feed --app $appId --channel $channel --pubkey $publicKeyFile
-    # Registra quem assinou, para uma chave trocada não passar despercebida. O prune não publica este arquivo.
-    Copy-Item -LiteralPath $publicKeyFile -Destination $releasesKeyFile
-}
-
-function New-ImageContext {
-    Reset-Directory $context
-    # A imagem compila só o servidor: o workspace dela tem um único membro.
-    $manifest = Read-Utf8 (Join-Path $root 'Cargo.toml')
-    $members = New-Object regex '(?m)^members\s*=\s*\[[^\]]*\]'
-    if (-not $members.IsMatch($manifest)) { throw 'Não achei members no Cargo.toml.' }
-    $manifest = $members.Replace($manifest, 'members = ["services/site"]', 1)
-    $manifest = [regex]::Replace($manifest, '(?ms)^\[patch\.[^\]]*\].*?(?=^\[|\z)', '')
-    [IO.File]::WriteAllText((Join-Path $context 'Cargo.toml'), $manifest, $utf8)
-    Copy-Item -LiteralPath (Join-Path $root 'Cargo.lock') -Destination $context
-    $site = Join-Path $context 'services\site'
-    New-Item -ItemType Directory -Force -Path $site | Out-Null
-    Copy-Item -LiteralPath (Join-Path $root 'services\site\Cargo.toml') -Destination $site
-    Copy-Item -LiteralPath (Join-Path $root 'services\site\src') -Destination $site -Recurse
-    Copy-Item -LiteralPath $webOut -Destination (Join-Path $context 'web') -Recurse
-    Invoke-Xtask compress (Join-Path $context 'web')
-    Invoke-Xtask prune $releases --out (Join-Path $context 'releases') --channel $channel
-}
-
-function Get-FreePort {
-    $listener = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Loopback), 0
-    $listener.Start()
-    $port = $listener.LocalEndpoint.Port
-    $listener.Stop()
-    $port
-}
-
-function Get-Response([string]$Url, [string[]]$Options = @()) {
-    $result = Get-NativeResult { curl.exe --silent --show-error --max-time 30 --include @Options $Url }
-    if ($result.Code -ne 0) { throw "Sem resposta de $($Url): $($result.Text)" }
-    $result.Text
-}
-
-function Assert-Match([string]$Text, [string]$Pattern, [string]$What) {
-    if ($Text -notmatch $Pattern) {
-        throw "Teste da imagem falhou: $What.`n$($Text.Substring(0, [Math]::Min(600, $Text.Length)))"
-    }
-}
-
-function Test-Image([string]$Image, [string]$Version) {
-    $name = "salve-dev-site-smoke-$PID"
-    $port = Get-FreePort
-    try {
-        Invoke-Native 'wslc run' { wslc run -d --name $name -p "127.0.0.1:$($port):8080" $Image | Out-Null }
-        $base = "http://127.0.0.1:$port"
-        $deadline = (Get-Date).AddSeconds(40)
-        do {
-            Start-Sleep -Milliseconds 500
-            $health = Get-NativeResult { curl.exe --silent --max-time 2 "$base/healthz" }
-        } while ($health.Text -ne 'ok' -and (Get-Date) -lt $deadline)
-        if ($health.Text -ne 'ok') {
-            $log = (Get-NativeResult { wslc logs $name }).Text
-            throw "A imagem não respondeu em /healthz.`n$log"
-        }
-
-        $index = Get-Response "$base/"
-        Assert-Match $index '(?i)cache-control: no-store' 'o index.html não sai com no-store'
-        Assert-Match $index '(?i)content-security-policy:' 'falta a CSP'
-        Assert-Match (Get-Response "$base/sala/!a:matrix.org") '^HTTP/1\.1 200' 'rota do aplicativo com ponto'
-        $wasm = Get-Response "$base/assets/$Version/salve_web_bg.wasm" '--head'
-        Assert-Match $wasm '(?i)content-type: application/wasm' 'tipo do wasm'
-        $worker = Get-Response "$base/salve-e2ee-worker.mjs" '--head'
-        Assert-Match $worker '(?i)content-type: (text|application)/javascript' 'worker de criptografia das chamadas'
-        $feed = Get-Response "$base/releases/releases.$channel.json"
-        Assert-Match $feed ([regex]::Escape($Version)) 'o feed não contém a versão nova'
-        Assert-Match (Get-Response "$base/releases/releases.$channel.json.minisig" '--head') '^HTTP/1\.1 200' 'assinatura do feed'
-        $download = Get-Response "$base/download/windows" '--head'
-        Assert-Match $download "(?i)location: /releases/$appId-$channel-Setup\.exe" 'redirecionamento do instalador'
-        $range = Get-Response "$base/releases/$appId-$channel-Setup.exe" '--range', '0-1', '--output', 'NUL', '--dump-header', '-'
-        Assert-Match $range '^HTTP/1\.1 206' 'download parcial do instalador'
-        Write-Host 'Imagem aprovada.' -ForegroundColor Green
-    }
-    finally {
-        $removed = Get-NativeResult { wslc rm -f $name }
-        if ($removed.Code -ne 0) { Write-Alert "não removi o contêiner $($name): $($removed.Text)" }
-    }
-}
-
-$originals = @{}
-$newKey = $false
-$code = 1
-$started = Get-Date
 Push-Location $root
+$oldUrl = $env:SALVE_PUBLIC_URL
+$oldFeed = $env:SALVE_UPDATE_URL
+$oldKey = $env:SALVE_UPDATE_PUBKEY
+$signingPassword = $env:SALVE_UPDATE_KEY_PASSWORD
 try {
-    Write-Step 'Conferindo o ambiente'
-    $settings = Read-ReleaseSettings
-    Assert-Environment $settings
-    $commit = Get-SourceState
-
-    Write-Step 'Preparando ferramentas'
-    Install-Tools
-
-    if ($SkipTests) { Write-Alert 'testes pulados (-SkipTests).' }
-    else {
-        Write-Step 'Testando'
-        Invoke-Tests
+    # Build scripts, packagers and the GitHub CLI do not need the password.
+    $env:SALVE_UPDATE_KEY_PASSWORD = $null
+    if ($PublicUrl -notmatch '^https://[a-zA-Z0-9.-]+(/[\w./-]*)?$') { throw 'Expected an HTTPS landing page URL' }
+    $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+    $stage = Join-Path $target "pack-$([guid]::NewGuid().ToString('N').Substring(0,8))"
+    Invoke-Checked { cargo build --locked -p xtask }
+    $xtask = Join-Path $target 'debug/xtask.exe'
+    if ($TestPackage) {
+        $KeyDirectory = Join-Path $stage 'test-keys'
+        Invoke-Checked { & $xtask keygen --dir $KeyDirectory }
     }
-
-    $now = [DateTime]::UtcNow
-    # SemVer sem zeros à esquerda, sempre crescente: ano.(mês*100+dia).(hora*100+minuto), em UTC.
-    $version = '{0}.{1}.{2}' -f $now.Year, ($now.Month * 100 + $now.Day), ($now.Hour * 100 + $now.Minute)
-    $tag = '{0}-{1}' -f $now.ToString('yyyy.MM.dd-HHmm', [Globalization.CultureInfo]::InvariantCulture), $commit
-    $image = "$($settings.SALVE_IMAGE):$tag"
-    $latest = "$($settings.SALVE_IMAGE):latest"
-    Write-Host "Versão $version, imagem $image"
-    Set-WorkspaceVersion $version
-
-    Write-Step 'Buscando a última publicação'
-    Restore-PublishedRelease $settings.SALVE_PUBLIC_URL
-    Initialize-SigningKey $settings.SALVE_IMAGE
-
-    Write-Step 'Compilando a versão Web'
-    Build-Web $version
-
-    Write-Step 'Compilando a versão Windows'
-    Build-Windows $settings.SALVE_PUBLIC_URL
-
-    Write-Step 'Gerando o instalador e o feed assinado'
-    New-Installer $version
-
-    Write-Step 'Montando a imagem'
-    New-ImageContext
-    Invoke-Native 'wslc build' {
-        wslc build -f (Join-Path $root 'deploy\Dockerfile') -t $image -t $latest $context
+    $key = Join-Path $KeyDirectory 'update.key'
+    $public = Join-Path $KeyDirectory 'update.pub'
+    foreach ($file in $key, $public) {
+        if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing $file. See docs/releases.md before generating keys." }
     }
-
-    Write-Step 'Testando a imagem'
-    Test-Image $image $version
-
-    if ($NoPush) {
-        Write-Step "Pronto, sem envio (-NoPush): $image"
+    try {
+        if (!$TestPackage) { $env:SALVE_UPDATE_KEY_PASSWORD = $signingPassword }
+        Invoke-Checked { & $xtask check-key --key $key --pubkey $public }
     }
-    else {
-        Write-Step 'Enviando ao registry'
-        Invoke-Native "push de $image" { wslc push $image }
-        Invoke-Native "push de $latest" { wslc push $latest }
-        Write-Step "Publicado: $image"
+    finally { $env:SALVE_UPDATE_KEY_PASSWORD = $null }
+    & "$PSScriptRoot/setup.ps1" -Package
+    $lock = Get-Content -LiteralPath 'Cargo.lock' -Raw
+    if ($lock -notmatch 'name = "velopack"\r?\nversion = "([^"]+)"') { throw 'Missing Velopack dependency' }
+    $vpk = Join-Path $root ".tools/vpk-$($Matches[1])/vpk.exe"
+    $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw 'Cargo metadata failed' }
+    $version = ($metadata.packages | Where-Object { $_.name -eq 'salve-desktop' }).version
+    if (!$version) { throw 'Missing desktop version' }
+    $tag = "v$version"
+    $feedUrl = "https://github.com/$Repository/releases/latest/download"
+    $app = Join-Path $stage 'app'
+    $out = Join-Path $stage 'releases'
+    New-Item -ItemType Directory -Path $app,$out,"$app/licenses" | Out-Null
+    $feed = Join-Path $out 'releases.win.json'
+    $previous = Join-Path $stage 'releases.win.json'
+    if ($Draft) {
+        if ($SkipTests) { throw 'Draft uploads require tests' }
+        $changes = git status --porcelain
+        if ($LASTEXITCODE -or $changes) { throw 'Commit the release changes before uploading' }
+        $commit = git rev-parse HEAD
+        if ($LASTEXITCODE) { throw 'Missing release commit' }
+        $latest = gh release list --repo $Repository --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty'
+        if ($LASTEXITCODE) { throw 'Cannot check the previous release' }
+        if ($latest) {
+            Invoke-Checked { gh release download $latest --repo $Repository --pattern 'releases.win.json*' --dir $stage }
+            Invoke-Checked { & $xtask verify --feed $previous --pubkey $public --app Salve }
+        }
     }
-    Write-Host ('Instalador: {0}' -f (Join-Path $releases "$appId-$channel-Setup.exe"))
-    Write-Host ('Tempo total: {0:hh\:mm\:ss}' -f ((Get-Date) - $started))
-    if ($newKey) { Write-KeyWarning }
-    $code = 0
-}
-catch {
-    Write-Host "`nERRO: $($_.Exception.Message)" -ForegroundColor Red
+    Invoke-Checked { & $xtask check-version --version $version --feed $previous }
+    if (!$SkipTests) {
+        Invoke-Checked { cargo fmt --all --check }
+        Invoke-Checked { cargo clippy --locked --workspace --all-targets -- -D warnings }
+        Invoke-Checked { cargo test --workspace --locked }
+        Invoke-Checked { cargo test --locked -p salve-ui --example demo --features driver }
+    }
+    $env:SALVE_PUBLIC_URL = $PublicUrl
+    $env:SALVE_UPDATE_URL = "$feedUrl/"
+    $env:SALVE_UPDATE_PUBKEY = (Get-Content -Raw -LiteralPath $public).Trim()
+    Invoke-Checked { cargo build --locked --release -p salve-desktop }
+    Copy-Item -LiteralPath "$target/release/salve.exe" -Destination $app
+    Copy-Item -LiteralPath 'LICENSE','THIRD_PARTY.md','licenses/Rust.txt','design/fonts/OFL.txt','crates/salve-ui/EMOJIBASE-LICENSE','.tools/webrtc/LICENSE.md' -Destination "$app/licenses"
+    Copy-Item -LiteralPath 'design/icons/LICENSE' -Destination "$app/licenses/Lucide.txt"
+    Invoke-Checked { & $vpk pack --packId Salve --packVersion $version --packDir $app --mainExe salve.exe --packTitle Salve --packAuthors Salve --icon 'design/brand/salve.ico' --channel win --runtime win-x64 --outputDir $out }
+    try {
+        if (!$TestPackage) { $env:SALVE_UPDATE_KEY_PASSWORD = $signingPassword }
+        Invoke-Checked { & $xtask sign --key $key --feed $feed --app Salve --pubkey $public }
+    }
+    finally { $env:SALVE_UPDATE_KEY_PASSWORD = $null }
+    Invoke-Checked { & $xtask verify --feed $feed --app Salve --pubkey $public }
+    $assets = (Get-Content -LiteralPath $feed -Raw | ConvertFrom-Json).Assets
+    if ($assets.Count -ne 1 -or $assets[0].Version -ne $version -or $assets[0].Type -ne 'Full') { throw 'Unexpected package feed' }
+    $package = Join-Path $out $assets[0].FileName
+    if ((Get-Item -LiteralPath $package).Length -ne $assets[0].Size) { throw 'Invalid package size' }
+    if ((Get-FileHash -Algorithm SHA256 -LiteralPath $package).Hash -ne $assets[0].SHA256) { throw 'Invalid package hash' }
+    Test-PackageContents $package $app
+    if ($TestPackage) {
+        Write-Host "Verified test package in $out. Do not distribute it."
+        return
+    }
+    $destination = Join-Path $root "dist/github/$tag"
+    New-Item -ItemType Directory -Force -Path $destination | Out-Null
+    $files = @("$out/Salve-win-Setup.exe", $package, $feed, "$feed.minisig")
+    Copy-Item -LiteralPath $files -Destination $destination -Force
+    Write-Host "Verified release files in $destination"
+    if ($Draft) {
+        Invoke-Checked { gh release create $tag @files --draft --generate-notes --title "Salve $version" --repo $Repository --target $commit }
+    }
 }
 finally {
-    foreach ($path in @($originals.Keys)) { [IO.File]::WriteAllBytes($path, $originals[$path]) }
+    $env:SALVE_PUBLIC_URL = $oldUrl
+    $env:SALVE_UPDATE_URL = $oldFeed
+    $env:SALVE_UPDATE_PUBKEY = $oldKey
+    $env:SALVE_UPDATE_KEY_PASSWORD = $signingPassword
     Pop-Location
 }
-exit $code

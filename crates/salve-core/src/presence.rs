@@ -1,7 +1,14 @@
-//! Presença das conversas privadas e dos membros visíveis, consultada com moderação, e a própria.
+//! Announce this device's availability and track recent peers and visible members.
 
-use crate::{actor::Ctx, session::Session};
-use futures_channel::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use crate::{
+    actor::Ctx,
+    error::{self, Result},
+    session::Session,
+};
+use futures_channel::{
+    mpsc::{self, UnboundedReceiver, UnboundedSender},
+    oneshot,
+};
 use futures_util::{FutureExt, StreamExt, select, stream};
 use matrix_sdk::{
     Client,
@@ -9,53 +16,123 @@ use matrix_sdk::{
     sleep::sleep,
     timeout::timeout,
 };
-use salve_api::Presence;
+use salve_api::{
+    Availability, Event, Failure, FailureKind, Membership, Outcome, OwnPresence, Presence, Room, RoomKind,
+};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::broadcast;
 
-/// Também mantém a própria presença: sem sinal o servidor passa a conta para ausente.
 const INTERVAL: Duration = Duration::from_secs(25);
-/// Membros consultados por sala aberta na tela.
 pub(crate) const MAX_MEMBERS: usize = 50;
+const RECENT_CHATS: usize = 50;
 const PARALLEL: usize = 4;
+type Snapshot = (Presence, Option<Arc<str>>);
+
+struct Change {
+    mode: Availability,
+    status: Option<Arc<str>>,
+    reply: oneshot::Sender<Result<Outcome>>,
+}
+
+pub(crate) struct Receivers {
+    changes: UnboundedReceiver<Change>,
+    pokes: UnboundedReceiver<()>,
+}
 
 pub(crate) struct Presences {
-    known: RefCell<HashMap<OwnedUserId, Presence>>,
-    /// Pessoas das conversas privadas.
+    known: RefCell<HashMap<OwnedUserId, Snapshot>>,
+    own: RefCell<OwnPresence>,
+    supported: Cell<bool>,
     direct: RefCell<HashSet<OwnedUserId>>,
     members: RefCell<HashMap<OwnedRoomId, Vec<OwnedUserId>>>,
     poke: UnboundedSender<()>,
+    change: UnboundedSender<Change>,
     pub(crate) changed: broadcast::Sender<()>,
 }
 
 impl Presences {
-    pub(crate) fn new() -> (Self, UnboundedReceiver<()>) {
+    pub(crate) fn new(mode: Availability) -> (Self, Receivers) {
         let (poke, pokes) = mpsc::unbounded();
+        let (change, changes) = mpsc::unbounded();
         let presences = Self {
             known: RefCell::default(),
+            own: RefCell::new(OwnPresence { mode, observed: Presence::Unknown, status: None }),
+            supported: Cell::new(false),
             direct: RefCell::default(),
             members: RefCell::default(),
             poke,
+            change,
             changed: broadcast::channel(1).0,
         };
-        (presences, pokes)
+        (presences, Receivers { pokes, changes })
+    }
+
+    pub(crate) async fn set(&self, mode: Availability, status: Option<Arc<str>>) -> Result<Outcome> {
+        if !mode.valid_status(status.as_deref().unwrap_or_default()) {
+            return Err(Failure::new(FailureKind::PermissionDenied, "Invalid presence message"));
+        }
+        let status = status.filter(|v| !v.trim().is_empty());
+        let (reply, response) = oneshot::channel();
+        let cancelled = || Failure::new(FailureKind::Cancelled, "Presence session closed");
+        self.change.unbounded_send(Change { mode, status, reply }).map_err(|_| cancelled())?;
+        response.await.map_err(|_| cancelled())?
+    }
+
+    fn can_track(&self) -> bool {
+        let own = self.own.borrow();
+        // An invisible device cannot confirm support by going online itself.
+        self.supported.get() || (own.mode == Availability::Invisible && own.observed == Presence::Offline)
+    }
+
+    fn observe(&self, presence: Presence) {
+        if matches!(presence, Presence::Online | Presence::Away) {
+            self.supported.set(true);
+        }
+    }
+
+    pub(crate) async fn profile(&self, client: &Client, user: &UserId) -> Snapshot {
+        if self.can_track()
+            && let Ok(value) = read(client, user).await
+        {
+            self.observe(value.0);
+            if self.supported.get() {
+                return value;
+            }
+        }
+        (Presence::Unknown, None)
     }
 
     pub(crate) fn get(&self, user: &UserId) -> Presence {
-        self.known.borrow().get(user).copied().unwrap_or(Presence::Unknown)
+        self.known.borrow().get(user).map_or(Presence::Unknown, |value| value.0)
     }
 
-    /// Presença da outra pessoa de uma conversa, que passa a ser acompanhada.
-    pub(crate) fn direct(&self, user: &UserId) -> Presence {
-        if self.direct.borrow_mut().insert(user.to_owned()) {
+    pub(crate) fn snapshot(&self, user: &UserId) -> Snapshot {
+        self.known.borrow().get(user).cloned().unwrap_or((Presence::Unknown, None))
+    }
+
+    /// A room snapshot is ordered by recent activity. Drop old partners when
+    /// they leave the list and skip invitations from unknown accounts.
+    pub(crate) fn track_chats(&self, rooms: &[Arc<Room>]) {
+        let direct = rooms
+            .iter()
+            .filter_map(|room| match &room.kind {
+                RoomKind::Direct { with, .. } if room.membership == Membership::Joined => {
+                    UserId::parse(with.id.as_str()).ok()
+                }
+                _ => None,
+            })
+            .take(RECENT_CHATS)
+            .collect::<HashSet<_>>();
+        if *self.direct.borrow() != direct {
+            self.direct.replace(direct);
             let _ = self.poke.unbounded_send(());
         }
-        self.get(user)
     }
 
     pub(crate) fn watch(&self, room: OwnedRoomId, users: Vec<OwnedUserId>) {
@@ -66,7 +143,9 @@ impl Presences {
     }
 
     pub(crate) fn unwatch(&self, room: &matrix_sdk::ruma::RoomId) {
-        self.members.borrow_mut().remove(room);
+        if self.members.borrow_mut().remove(room).is_some() {
+            let _ = self.poke.unbounded_send(());
+        }
     }
 
     fn targets(&self) -> HashSet<OwnedUserId> {
@@ -76,38 +155,144 @@ impl Presences {
     }
 }
 
-pub(crate) async fn fetch(client: &Client, user: &UserId) -> Presence {
-    match client.fetch_presence(user).await {
-        Ok(response) => match response.presence {
-            PresenceState::Online => Presence::Online,
-            PresenceState::Unavailable => Presence::Away,
-            PresenceState::Offline => Presence::Offline,
-            _ => Presence::Unknown,
-        },
-        Err(_) => Presence::Unknown,
+fn state(mode: Availability) -> PresenceState {
+    match mode {
+        Availability::Online => PresenceState::Online,
+        Availability::Away => PresenceState::Unavailable,
+        Availability::Invisible => PresenceState::Offline,
     }
 }
 
-/// Anuncia esta conta e diz se o provedor de fato guarda presença.
-async fn announce(client: &Client, me: &UserId) -> bool {
-    if let Err(error) = client.set_presence(PresenceState::Online, None, true).await {
-        log::debug!("presença não anunciada: {error}");
-        return false;
-    }
-    // Com a presença desligada o servidor aceita o anúncio e continua respondendo "offline".
-    matches!(fetch(client, me).await, Presence::Online | Presence::Away)
+pub(crate) async fn prepare(client: &Client, mode: Availability) -> Result<()> {
+    // Set the SDK's default before its first sync, including on session restore.
+    client.set_presence(state(mode), None, false).await.map_err(error::sdk)
 }
 
-/// Ao sair ou fechar.
+async fn read(client: &Client, user: &UserId) -> Result<Snapshot> {
+    let response = client.fetch_presence(user).await.map_err(error::sdk)?;
+    let presence = match response.presence {
+        PresenceState::Online => Presence::Online,
+        PresenceState::Unavailable => Presence::Away,
+        PresenceState::Offline => Presence::Offline,
+        _ => Presence::Unknown,
+    };
+    let message = response
+        .status_msg
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Availability::Online.valid_status(s))
+        .map(Into::into);
+    Ok((presence, message))
+}
+
+fn report(session: &Session, mode: Availability, reported: Snapshot) {
+    let (observed, status) = reported;
+    let next = OwnPresence { mode, observed, status };
+    let p = &session.presence;
+    if *p.own.borrow() != next {
+        p.own.replace(next.clone());
+        session.emit(Event::OwnPresence(next));
+        let _ = p.poke.unbounded_send(());
+    }
+}
+
+/// Only the announcing task writes presence. Changes do not wait for the
+/// potentially much longer roster refresh, and a heartbeat cannot race a save.
+async fn publish(session: &Session, mode: Availability, status: Option<&str>) -> Result<()> {
+    let client = &session.client;
+    let me = session.own_user()?;
+    let send = || client.set_presence(state(mode), status.map(str::to_owned), true);
+    if let Err(error) = send().await {
+        // A manual save may follow the login heartbeat by just a few seconds.
+        // Repeating this idempotent PUT once is safe. Respect long retry hints
+        // by returning them to the UI instead of blocking subsequent changes.
+        let FailureKind::RateLimited { retry_after_secs: Some(seconds @ 1..=8) } = error::kind(&error) else {
+            return Err(error::sdk(error));
+        };
+        sleep(Duration::from_secs(u64::from(seconds))).await;
+        if session.closed.get() {
+            return Err(Failure::new(FailureKind::Cancelled, "Presence session closed"));
+        }
+        send().await.map_err(error::sdk)?;
+    }
+    let actual = read(client, me).await?;
+    // Some providers accept every update but always report offline.
+    session.presence.observe(actual.0);
+    let confirmed = actual.0 == mode.requested() && status == actual.1.as_deref();
+    report(session, mode, actual);
+    if !confirmed {
+        return Err(Failure::new(
+            FailureKind::PresenceUnconfirmed,
+            "The provider reported a different presence",
+        ));
+    }
+    Ok(())
+}
+
+async fn change(ctx: &Ctx, session: &Session, mode: Availability, status: Option<&str>) -> Result<Outcome> {
+    if session.closed.get() {
+        return Err(Failure::new(FailureKind::Cancelled, "Presence session closed"));
+    }
+    if !session.online.get() && status.is_some() {
+        return Err(Failure::new(FailureKind::Offline, "A connection is required for a status message"));
+    }
+    session.save_availability(ctx, mode)?;
+    prepare(&session.client, mode).await?;
+    report(session, mode, (Presence::Unknown, None));
+    if session.online.get() {
+        publish(session, mode, status).await?;
+    }
+    Ok(Outcome::Done)
+}
+
+async fn announce(ctx: Rc<Ctx>, session: Rc<Session>, mut changes: UnboundedReceiver<Change>) {
+    loop {
+        let mode = session.presence.own.borrow().mode;
+        if session.online.get()
+            && let Ok(me) = session.own_user()
+        {
+            // Preserve an update made by another Matrix client. Do not copy
+            // a status message into the saved session or an invisible update.
+            let status = if mode == Availability::Invisible {
+                Ok(None)
+            } else {
+                read(&session.client, me).await.map(|(_, status)| status)
+            };
+            match status {
+                Ok(status) => {
+                    if publish(&session, mode, status.as_deref()).await.is_err() {
+                        log::debug!("Provider did not confirm presence");
+                    }
+                }
+                Err(_) => log::debug!("Presence refresh deferred to preserve the current status"),
+            }
+        }
+        loop {
+            let wait = if session.online.get() { INTERVAL } else { Duration::from_secs(1) };
+            let mut timer = Box::pin(sleep(wait)).fuse();
+            select! {
+                () = timer => break,
+                next = changes.next() => {
+                    let Some(request) = next else { return };
+                    let result = change(&ctx, &session, request.mode, request.status.as_deref()).await;
+                    let _ = request.reply.send(result);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) async fn leave(client: &Client) {
     let offline = client.set_presence(PresenceState::Offline, None, true);
     if !matches!(timeout(offline, Duration::from_secs(1)).await, Ok(Ok(()))) {
-        log::debug!("presença de saída não enviada");
+        log::debug!("Could not clear presence on exit");
     }
 }
 
-pub(crate) fn watch(ctx: &Ctx, session: &Rc<Session>, pokes: UnboundedReceiver<()>) {
-    session.spawn(ctx, run(Rc::clone(session), pokes));
+pub(crate) fn watch(ctx: &Rc<Ctx>, session: &Rc<Session>, receivers: Receivers) {
+    session.emit(Event::OwnPresence(session.presence.own.borrow().clone()));
+    session.spawn(ctx, announce(Rc::clone(ctx), Rc::clone(session), receivers.changes));
+    session.spawn(ctx, run(Rc::clone(session), receivers.pokes));
 }
 
 async fn run(session: Rc<Session>, mut pokes: UnboundedReceiver<()>) {
@@ -115,24 +300,37 @@ async fn run(session: Rc<Session>, mut pokes: UnboundedReceiver<()>) {
         if session.online.get()
             && let Ok(me) = session.own_user()
         {
-            let supported = announce(&session.client, me).await;
             let client = &session.client;
-            let mut found: HashMap<OwnedUserId, Presence> = stream::iter(session.presence.targets())
-                .map(|user| async move {
-                    let presence = if supported { fetch(client, &user).await } else { Presence::Unknown };
-                    (user, presence)
-                })
-                .buffer_unordered(PARALLEL)
-                .collect()
-                .await;
-            found.insert(me.to_owned(), if supported { Presence::Online } else { Presence::Unknown });
+            let mut found = HashMap::new();
+            if session.presence.can_track() {
+                let targets = session
+                    .presence
+                    .targets()
+                    .into_iter()
+                    .filter(|user| *user != me && !session.is_ignored(user));
+                found = stream::iter(targets)
+                    .map(|user| async move { read(client, &user).await.ok().map(|value| (user, value)) })
+                    .buffer_unordered(PARALLEL)
+                    .filter_map(std::future::ready)
+                    .collect()
+                    .await;
+                for (presence, _) in found.values() {
+                    session.presence.observe(*presence);
+                }
+                // Until there is evidence of support, offline responses are
+                // indistinguishable from a provider with presence disabled.
+                if !session.presence.supported.get() {
+                    found.clear();
+                }
+            }
+            let own = session.presence.own.borrow();
+            found.insert(me.to_owned(), (own.observed, own.status.clone()));
             if *session.presence.known.borrow() != found {
                 session.presence.known.replace(found);
                 let _ = session.presence.changed.send(());
                 let _ = session.rooms_dirty.unbounded_send(None);
             }
         }
-        // Sem conexão tenta de novo logo; pedidos seguidos viram uma consulta só.
         let wait = if session.online.get() { INTERVAL } else { Duration::from_secs(1) };
         let mut timer = Box::pin(sleep(wait)).fuse();
         select! {

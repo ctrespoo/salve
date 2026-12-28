@@ -10,7 +10,30 @@ fn preserve_choice(source: &mut Option<ShareSourceId>, audio: &mut ShareAudio, i
         *audio = ShareAudio::None
     }
 }
+/// Only our own capture matters. Keep the shield up during reconnection,
+/// transport teardown and the interval before the actor publishes a call.
+pub(super) fn local_capture(share: &ShareState) -> bool {
+    match share {
+        ShareState::Off => false,
+        ShareState::Starting | ShareState::On { .. } | ShareState::Interrupted => true,
+    }
+}
+
 impl Salve {
+    pub(super) fn sharing_privately(&self) -> bool {
+        self.stream_privacy
+            && ([self.call.as_deref(), self.desk.leaving.as_deref(), self.desk.previous_voice.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|call| local_capture(&call.share))
+                || self.call.is_some()
+                    && self.pending(|cmd| matches!(cmd, Command::StartShare { .. } | Command::StopShare)))
+    }
+
+    pub(super) fn alerts_paused(&self) -> bool {
+        self.quiet_now() || self.sharing_privately()
+    }
+
     pub(super) fn refresh_picker(&mut self, picker: SharePicker, cx: &mut Cx) {
         let mut previous = std::mem::take(&mut self.thumbs);
         let mut initial = true;
@@ -67,7 +90,7 @@ impl Salve {
                     }),
                 ))
             })
-            .when(c.phase != CallPhase::Connected, |d| d.child(self.hint(t.voice_silent)))
+            .when(!call::ready(c), |d| d.child(self.hint(self.voice_phase(c, false))))
             .child(self.menu("settings", t.devices, |s, w, cx| {
                 s.close(w, cx);
                 s.page(Page::Settings(Tab::Devices), w, cx)
@@ -333,6 +356,15 @@ impl Salve {
                 }
             }
         }
+        if self.stream_privacy {
+            d = d.child(
+                row()
+                    .gap_2()
+                    .items_start()
+                    .child(icon("eye-off", 17., p.sub))
+                    .child(self.hint(t.stream_privacy_on).flex_1().min_w_0()),
+            );
+        }
         d.child(self.footer(
             if self.audio == ShareAudio::None { t.silent } else { t.start },
             move |s, w, cx| {
@@ -340,6 +372,8 @@ impl Salve {
                     return;
                 }
                 s.send(Command::StartShare { source: s.source.clone(), audio: s.audio });
+                s.refresh_badge(w);
+                s.ringing();
                 s.close(w, cx)
             },
         ))
@@ -349,6 +383,14 @@ impl Salve {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_privacy_survives_start_and_network_interruption() {
+        assert!(!local_capture(&ShareState::Off));
+        assert!(local_capture(&ShareState::Starting));
+        assert!(local_capture(&ShareState::Interrupted));
+        assert!(local_capture(&ShareState::On { title: None, preview: None, audio: ShareAudio::None }));
+    }
+
     #[test]
     fn thumbnail_refresh_cannot_switch_window_or_enable_audio() {
         let windows = ["a", "b"].map(|id| ShareSource {

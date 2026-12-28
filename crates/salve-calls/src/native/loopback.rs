@@ -1,5 +1,5 @@
-//! Som de um programa, ou do computador todo menos o Salve, pelo loopback de processo do WASAPI
-//! (Windows 10 2004 ou mais novo).
+//! Capture a program or all other computer audio via WASAPI process loopback on supported Windows 10 and
+//! later versions.
 
 use super::audio::RATE;
 use salve_api::{Failure, FailureKind};
@@ -9,20 +9,20 @@ use std::{
 };
 use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat};
 
-/// Quais processos o loopback ouve.
+/// Processes included in loopback capture.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Target {
-    /// A árvore de processos de um programa.
+    /// A program and its child processes.
     Program(u32),
-    /// Tudo menos o próprio Salve, para a chamada não voltar em forma de eco.
+    /// Exclude Salve from system capture to avoid feeding the call back as echo.
     AllButSalve,
 }
 
 fn failure(error: wasapi::WasapiError) -> Failure {
-    Failure::new(FailureKind::CaptureDenied, format!("loopback de áudio: {error}"))
+    Failure::new(FailureKind::CaptureDenied, format!("Audio loopback: {error}"))
 }
 
-/// Cliente pronto para capturar. Serve também para saber de antemão se o loopback funciona.
+/// Initialized capture client. Also used to check loopback availability in advance.
 pub(super) struct Loopback {
     client: AudioClient,
 }
@@ -42,7 +42,7 @@ impl Loopback {
         Ok(Self { client })
     }
 
-    /// Entrega blocos de 10 ms em estéreo até `stop`. Silêncio não gera blocos.
+    /// Deliver 10 ms stereo blocks until `stop`. Silence produces no blocks.
     pub(super) fn run(self, stop: &AtomicBool, mut sink: impl FnMut(&[i16])) -> Result<(), Failure> {
         let event = self.client.set_get_eventhandle().map_err(failure)?;
         let capture = self.client.get_audiocaptureclient().map_err(failure)?;

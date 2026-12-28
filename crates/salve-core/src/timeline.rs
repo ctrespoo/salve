@@ -1,4 +1,4 @@
-//! Linhas do tempo abertas e a tradução dos itens do SDK para o contrato.
+//! Open timelines and conversion from SDK items to API types.
 
 use crate::{
     actor::Ctx,
@@ -53,27 +53,44 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::sync::{broadcast::error::RecvError, watch};
+use tokio::sync::watch;
 
 pub(crate) mod call;
+mod receipts;
+mod threads;
+
+enum View {
+    Live,
+    Context(OwnedEventId),
+    Thread(OwnedEventId),
+}
+
+impl View {
+    fn focus(&self) -> Option<&EventId> {
+        match self {
+            Self::Context(event) => Some(event),
+            Self::Live | Self::Thread(_) => None,
+        }
+    }
+}
 
 const PAGE: u16 = 30;
-/// Máximo de idas ao histórico em um pedido.
+/// Maximum history requests per action.
 const ROUNDS: u8 = 6;
 const COALESCE: Duration = Duration::from_millis(50);
-/// Espera máxima para uma mensagem enviada aparecer.
+/// Longest wait for a sent message to appear.
 const ECHO: Duration = Duration::from_secs(2);
-/// Mensagens carregadas em volta da que recebe o foco.
+/// Messages to load around a focused event.
 const CONTEXT: u16 = 40;
 
 pub(crate) struct Open {
     timeline: Rc<Timeline>,
-    /// Mensagem em foco quando a linha do tempo está em um ponto antigo.
-    focus: Option<OwnedEventId>,
+    view: View,
+    receipt_changes: RefCell<receipts::Changes>,
     history: RefCell<History>,
     newer: RefCell<History>,
     refresh: UnboundedSender<()>,
-    /// Mensagens desta conta no último retrato que a interface recebeu.
+    /// Messages from this account in the last snapshot sent to the UI.
     mine: watch::Sender<HashSet<MessageId>>,
     task: RefCell<Option<AbortHandle>>,
 }
@@ -89,28 +106,50 @@ impl Drop for Open {
 #[derive(Default)]
 pub(crate) struct Timelines {
     open: RefCell<HashMap<OwnedRoomId, Rc<Open>>>,
-    /// Quem pede uma sala que está abrindo espera a abertura terminar.
+    threads: RefCell<HashMap<OwnedRoomId, Rc<Open>>>,
+    loading_threads: RefCell<HashMap<OwnedRoomId, (salve_api::EventId, AbortHandle)>>,
+    /// Callers requesting a room that is opening wait for it to become ready.
     opening: Mutex<()>,
     built: Cell<u32>,
 }
 
 impl Timelines {
     pub(crate) fn clear(&self) {
-        // A tarefa segura a própria `Open`: precisa ser abortada, não só esquecida.
-        for (_, open) in self.open.borrow_mut().drain() {
-            abort(&open);
+        for (_, (_, pending)) in self.loading_threads.borrow_mut().drain() {
+            pending.abort();
+        }
+        // The task holds a reference to its own `Open`. Abort it explicitly on close.
+        for map in [&self.open, &self.threads] {
+            for (_, open) in map.borrow_mut().drain() {
+                abort(&open);
+            }
         }
     }
 
     pub(crate) fn remove(&self, room: &matrix_sdk::ruma::RoomId) {
-        if let Some(open) = self.open.borrow_mut().remove(room) {
-            abort(&open);
+        if let Some((_, pending)) = self.loading_threads.borrow_mut().remove(room) {
+            pending.abort();
+        }
+        for map in [&self.open, &self.threads] {
+            if let Some(open) = map.borrow_mut().remove(room) {
+                abort(&open);
+            }
+        }
+    }
+
+    pub(crate) fn refresh_room(&self, room: &matrix_sdk::ruma::RoomId) {
+        for map in [&self.open, &self.threads] {
+            if let Some(open) = map.borrow().get(room) {
+                let _ = open.refresh.unbounded_send(());
+            }
         }
     }
 
     pub(crate) fn refresh(&self) {
-        for open in self.open.borrow().values() {
-            let _ = open.refresh.unbounded_send(());
+        for map in [&self.open, &self.threads] {
+            for open in map.borrow().values() {
+                let _ = open.refresh.unbounded_send(());
+            }
         }
     }
 
@@ -140,12 +179,11 @@ fn abort(open: &Open) {
     }
 }
 
-/// Mensagens já mostradas antes de um envio.
+/// Messages already visible before a send.
 pub(crate) struct Shown(Option<(watch::Receiver<HashSet<MessageId>>, HashSet<MessageId>)>);
 
 impl Shown {
-    /// Espera a mensagem enviada aparecer, para a interface trocar o que mostrava no lugar dela sem
-    /// piscar. Se demorar, segue sem ela.
+    /// Wait briefly for the sent message to replace the placeholder without flicker. Continue on timeout.
     pub(crate) async fn wait(self) {
         let Some((mut now, before)) = self.0 else { return };
         let appeared = pin!(now.wait_for(|mine| !mine.is_subset(&before)));
@@ -162,14 +200,14 @@ impl Session {
         })))
     }
 
-    /// Linha do tempo aberta pela interface.
+    /// Timeline opened by the UI.
     pub(crate) async fn open(&self, id: &RoomId) -> Result<Rc<Timeline>> {
         Ok(Rc::clone(&self.opened(&parse_room(id)?).await?.timeline))
     }
 
     async fn opened(&self, id: &matrix_sdk::ruma::RoomId) -> Result<Rc<Open>> {
         let _guard = self.timelines.opening.lock().await;
-        self.timelines.get(id).ok_or_else(|| error::not_found(format!("a conversa {id} não está aberta")))
+        self.timelines.get(id).ok_or_else(|| error::not_found(format!("Chat {id} is closed")))
     }
 
     async fn subscribe_open_rooms(&self) {
@@ -178,43 +216,55 @@ impl Session {
         self.sync.room_list_service().reset_and_add_room_subscriptions(&rooms).await;
     }
 
-    async fn build_timeline(&self, room: &SdkRoom, focus: Option<&EventId>) -> Result<Timeline> {
-        // Sem o prefixo, os `MessageId` de uma linha do tempo nova repetiriam os da anterior.
+    async fn build_timeline(&self, room: &SdkRoom, view: &View) -> Result<Timeline> {
+        // Prefix IDs to prevent reuse of a `MessageId` from a previous timeline.
         let number = self.timelines.built.get().wrapping_add(1);
         self.timelines.built.set(number);
-        let mut builder = room.timeline_builder().with_internal_id_prefix(format!("{number}-"));
-        if let Some(target) = focus {
-            builder = builder.with_focus(TimelineFocus::Event {
-                target: target.to_owned(),
+        let focus = match view {
+            // Keep replies visible in the chronological room history too.
+            View::Live => TimelineFocus::Live { hide_threaded_events: false },
+            View::Thread(root) => TimelineFocus::Thread { thread_id: root.clone() },
+            View::Context(target) => TimelineFocus::Event {
+                target: target.clone(),
                 num_context_events: CONTEXT,
                 thread_mode: TimelineEventFocusThreadMode::Automatic { hide_threaded_events: false },
-            });
-        }
-        builder.build().await.map_err(error::unexpected)
+            },
+        };
+        room.timeline_builder()
+            .with_internal_id_prefix(format!("{number}-"))
+            .with_focus(focus)
+            .build()
+            .await
+            .map_err(error::unexpected)
     }
 
-    /// Põe a linha do tempo no lugar da anterior e passa a publicá-la.
+    /// Replace the previous timeline and start publishing the new one.
     fn install(
         self: &Rc<Self>,
         ctx: &Ctx,
         room: SdkRoom,
         timeline: Timeline,
-        focus: Option<OwnedEventId>,
+        view: View,
     ) -> Result<Rc<Open>> {
         if self.closed.get() {
-            return Err(Failure::new(FailureKind::Cancelled, "a conta saiu"));
+            return Err(Failure::new(FailureKind::Cancelled, "Signed out"));
         }
         let (refresh, refreshes) = mpsc::unbounded();
         let open = Rc::new(Open {
             timeline: Rc::new(timeline),
-            focus,
+            view,
+            receipt_changes: RefCell::default(),
             history: RefCell::new(History::Idle),
             newer: RefCell::new(History::Idle),
             refresh,
             mine: watch::Sender::default(),
             task: RefCell::new(None),
         });
-        let previous = self.timelines.open.borrow_mut().insert(room.room_id().to_owned(), Rc::clone(&open));
+        let timelines = match open.view {
+            View::Thread(_) => &self.timelines.threads,
+            View::Live | View::Context(_) => &self.timelines.open,
+        };
+        let previous = timelines.borrow_mut().insert(room.room_id().to_owned(), Rc::clone(&open));
         if let Some(previous) = previous {
             abort(&previous);
         }
@@ -223,9 +273,9 @@ impl Session {
         Ok(open)
     }
 
-    /// O banco local costuma ter pouco: completa uma primeira página.
+    /// Fill the first page when the local cache contains few messages.
     async fn first_page(self: &Rc<Self>, ctx: &Ctx, open: Rc<Open>) {
-        if messages(&open.timeline).await < 20 {
+        if !open.has_thread_root().await && messages(&open.timeline).await < 20 {
             let session = Rc::clone(self);
             self.spawn(ctx, async move { session.paginate(&open).await });
         }
@@ -239,8 +289,8 @@ impl Session {
             return Ok(Outcome::Done);
         }
         let room = self.room(id)?;
-        let timeline = self.build_timeline(&room, None).await?;
-        let open = self.install(ctx, room, timeline, None)?;
+        let timeline = self.build_timeline(&room, &View::Live).await?;
+        let open = self.install(ctx, room, timeline, View::Live)?;
         drop(guard);
         self.subscribe_open_rooms().await;
         self.first_page(ctx, open).await;
@@ -265,17 +315,18 @@ impl Session {
         let room = self.room(id)?;
         let _guard = self.timelines.opening.lock().await;
         let open = self.timelines.get(room.room_id());
-        let open = open.ok_or_else(|| error::not_found("a conversa não está aberta"))?;
-        // Já carregada: a interface só precisa rolar até ela.
+        let open = open.ok_or_else(|| error::not_found("This chat is closed"))?;
+        // Already loaded. The UI only needs to scroll to it.
         if open.timeline.item_by_event_id(&target).await.is_some() {
             return Ok(Outcome::Done);
         }
-        // Falha aqui quando a mensagem não existe ou não é visível.
-        let timeline = self.build_timeline(&room, Some(&target)).await?;
+        // This fails for missing or inaccessible messages.
+        let view = View::Context(target.clone());
+        let timeline = self.build_timeline(&room, &view).await?;
         if timeline.item_by_event_id(&target).await.is_none() {
-            return Err(error::not_found("a mensagem não está nesta conversa"));
+            return Err(error::not_found("The message is outside this chat"));
         }
-        self.install(ctx, room, timeline, Some(target))?;
+        self.install(ctx, room, timeline, view)?;
         Ok(Outcome::Done)
     }
 
@@ -284,13 +335,13 @@ impl Session {
         Ok(Outcome::Done)
     }
 
-    /// Antes de um envio: o que se escreve aparece nas mensagens mais recentes.
+    /// Return to the latest messages before sending.
     pub(crate) async fn show_latest(self: &Rc<Self>, ctx: &Ctx, id: &RoomId) -> Result<()> {
         self.go_latest(ctx, id, None, None).await
     }
 
-    /// Troca a linha do tempo em foco pela ao vivo; com `anchor`, carrega até chegar nele. Com
-    /// `only`, desiste se a pessoa já foi para outro ponto.
+    /// Replace the focused timeline with the live timeline. Load back to `anchor` if supplied. If `only` is
+    /// set, stop when the user navigates elsewhere.
     async fn go_latest(
         self: &Rc<Self>,
         ctx: &Ctx,
@@ -300,12 +351,13 @@ impl Session {
     ) -> Result<()> {
         let room_id = parse_room(id)?;
         let guard = self.timelines.opening.lock().await;
-        let wanted = |open: &Rc<Open>| open.focus.is_some() && only.is_none_or(|only| Rc::ptr_eq(only, open));
+        let wanted =
+            |open: &Rc<Open>| open.view.focus().is_some() && only.is_none_or(|only| Rc::ptr_eq(only, open));
         if !self.timelines.get(&room_id).is_some_and(|open| wanted(&open)) {
             return Ok(());
         }
         let room = self.room(id)?;
-        let timeline = self.build_timeline(&room, None).await?;
+        let timeline = self.build_timeline(&room, &View::Live).await?;
         if let Some(anchor) = anchor {
             for _ in 0..10 {
                 if timeline.item_by_event_id(anchor).await.is_some()
@@ -315,7 +367,7 @@ impl Session {
                 }
             }
         }
-        let open = self.install(ctx, room, timeline, None)?;
+        let open = self.install(ctx, room, timeline, View::Live)?;
         drop(guard);
         self.first_page(ctx, open).await;
         Ok(())
@@ -327,14 +379,15 @@ impl Session {
         }
         open.history.replace(History::Loading);
         let _ = open.refresh.unbounded_send(());
-        // Um pedido pode só andar pelo que já está no aparelho, e o provedor só confirma o começo no
-        // pedido seguinte: insiste até vir meia página ou não haver mais, para o botão não ficar
-        // sem resposta.
+        // The first request may consume only local history, and the provider may signal the start on the
+        // next request. Continue until half a page arrives or history runs out to keep pagination
+        // responsive.
         let wanted = messages(&open.timeline).await + usize::from(PAGE / 2);
         let mut history = History::Idle;
         for _ in 0..ROUNDS {
             match open.timeline.paginate_backwards(PAGE).await {
                 Ok(true) => history = History::Complete,
+                Ok(false) if open.has_thread_root().await => history = History::Complete,
                 Ok(false) if messages(&open.timeline).await < wanted => continue,
                 Ok(false) => {}
                 Err(failure) => history = History::Failed(self.pagination_failure(&failure)),
@@ -346,7 +399,7 @@ impl Session {
     }
 
     fn pagination_failure(&self, error: &matrix_sdk_ui::timeline::Error) -> Failure {
-        // Com a conexão de pé, quem falhou em entregar o histórico foi o provedor.
+        // The connection is up, so report a provider error loading history.
         let kind = if self.online.get() { FailureKind::ServerUnavailable } else { FailureKind::Offline };
         Failure::new(kind, error.to_string())
     }
@@ -362,19 +415,19 @@ impl Session {
 
     pub(crate) async fn load_newer(self: &Rc<Self>, ctx: &Ctx, id: &RoomId) -> Result<Outcome> {
         let open = self.opened(&parse_room(id)?).await?;
-        if open.focus.is_none() || *open.newer.borrow() == History::Loading {
+        if open.view.focus().is_none() || *open.newer.borrow() == History::Loading {
             return Ok(Outcome::Done);
         }
         open.newer.replace(History::Loading);
         let _ = open.refresh.unbounded_send(());
-        // A última já vista: a linha do tempo ao vivo precisa chegar até ela, sem deixar buraco.
+        // Load back to the last visible message to avoid a gap in the live timeline.
         let items = open.timeline.items().await;
         let seen = items.iter().rev().find_map(|item| item.as_event()?.event_id().map(ToOwned::to_owned));
         match open.timeline.paginate_forwards(PAGE).await {
             Ok(false) => {
                 open.newer.replace(History::Idle);
             }
-            // Alcançou o presente: a linha do tempo em foco não recebe mensagens novas.
+            // Switch back at the present, since focused timelines receive no new messages.
             Ok(true) => {
                 open.newer.replace(History::Idle);
                 self.go_latest(ctx, id, Some(&open), seen.as_deref()).await?;
@@ -390,27 +443,53 @@ impl Session {
         Ok(Outcome::Done)
     }
 
-    /// Recarrega o que o SDK esvaziou ao mudar a lista de ignorados.
+    /// Restore the timeline cleared by the SDK after a change to ignored users.
     pub(crate) async fn reload_timelines(&self) {
         sleep(Duration::from_millis(500)).await;
-        let open: Vec<Rc<Open>> = self.timelines.open.borrow().values().cloned().collect();
+        let open: Vec<Rc<Open>> = self
+            .timelines
+            .open
+            .borrow()
+            .values()
+            .chain(self.timelines.threads.borrow().values())
+            .cloned()
+            .collect();
         for open in open {
-            if open.focus.is_none() {
+            if open.view.focus().is_none() {
                 open.history.replace(History::Idle);
                 self.paginate(&open).await;
             }
         }
     }
 
+    pub(crate) async fn read_through(&self, id: &RoomId, event: &salve_api::EventId) -> Result<Outcome> {
+        let room = self.room(id)?;
+        let open = self.opened(room.room_id()).await?;
+        let event = parse_event(event)?;
+        if open.view.focus().is_some() || open.timeline.item_by_event_id(&event).await.is_none() {
+            return Err(error::not_found("The message has left the current timeline"));
+        }
+        let receipts = matrix_sdk::room::Receipts::new().fully_read_marker(event.clone());
+        let receipts = if self.privacy.get().public_read {
+            receipts.public_read_receipt(event)
+        } else {
+            receipts.private_read_receipt(event)
+        };
+        open.timeline.send_multiple_receipts(receipts).await.map_err(error::sdk)?;
+        let _ = self.rooms_dirty.unbounded_send(Some(room.room_id().to_owned()));
+        Ok(Outcome::Done)
+    }
+
     pub(crate) async fn mark_read(&self, id: &RoomId) -> Result<Outcome> {
         let room = self.room(id)?;
-        let open = self.opened(room.room_id()).await.ok().filter(|open| open.focus.is_none());
+        let open = self.opened(room.room_id()).await.ok().filter(|open| open.view.focus().is_none());
         let timeline = match open {
             Some(open) => Rc::clone(&open.timeline),
-            None => Rc::new(self.build_timeline(&room, None).await?),
+            None => Rc::new(self.build_timeline(&room, &View::Live).await?),
         };
-        // A confirmação de leitura zera os contadores; `m.fully_read` move o divisor de novas.
-        for receipt in [ReceiptType::Read, ReceiptType::FullyRead] {
+        // The receipt resets unread counts. `m.fully_read` moves the new message divider.
+        let read = if self.privacy.get().public_read { ReceiptType::Read } else { ReceiptType::ReadPrivate };
+        for receipt in [read, ReceiptType::FullyRead] {
             timeline.mark_as_read(receipt).await.map_err(error::sdk)?;
         }
         room.set_unread_flag(false).await.map_err(error::sdk)?;
@@ -419,23 +498,29 @@ impl Session {
     }
 
     pub(crate) async fn set_typing(&self, id: &RoomId, typing: bool) -> Result<Outcome> {
-        self.room(id)?.typing_notice(typing).await.map_err(error::sdk)?;
+        if !typing || self.privacy.get().show_typing {
+            let room = self.room(id)?;
+            if !crate::notes::owned(&room) {
+                room.typing_notice(typing).await.map_err(error::sdk)?;
+            }
+        }
         Ok(Outcome::Done)
     }
 }
 
-/// Itens já traduzidos, reaproveitados enquanto o item do SDK for o mesmo.
+/// Reuse converted entries while the SDK item stays unchanged.
 struct Cached {
     source: Arc<SdkItem>,
     online: bool,
     readers: u32,
+    delivered: bool,
     can_redact: bool,
     pinned: bool,
-    /// Há uma mensagem recusada antes: esta não sai da fila sozinha.
+    /// An earlier rejection prevents this message from leaving the queue.
     blocked: bool,
-    /// A fila da sala está parada: nada está sendo reenviado agora.
+    /// The room queue is paused and no retries are running.
     stopped: bool,
-    /// Chaves das reações que esta conta está retirando deste evento.
+    /// Keys for reactions this account is removing from the event.
     leaving: Vec<String>,
     item: TimelineItem,
 }
@@ -449,13 +534,13 @@ async fn publish(
     let (_, changes) = open.timeline.subscribe().await;
     let changes = changes.fuse();
     pin_mut!(changes);
-    let (_guard, mut typing) = room.subscribe_to_typing_notifications();
-    let mut typing_users: Vec<OwnedUserId> = Vec::new();
     let mut cache = HashMap::<String, Cached>::new();
+    let mut positions = receipts::Positions::default();
+    let mut thread_order = threads::Order::default();
     let mut fetched = HashSet::new();
     let mut published: Option<salve_api::Timeline> = None;
-    // Nomes de quem reagiu e leu; os remetentes vêm do próprio SDK. Precisa andar junto do laço: parado
-    // entre um retrato e outro, seguraria a trava que o próprio retrato espera.
+    // Resolve names for readers and reactors. The SDK supplies senders. Poll alongside the loop to avoid
+    // holding a lock needed by the next snapshot.
     let named = Cell::new(false);
     let members = async {
         open.timeline.fetch_members().await;
@@ -466,20 +551,27 @@ async fn publish(
         loop {
             if named.replace(false) {
                 cache.clear();
+                positions = receipts::Positions::default();
             }
             let (snapshot, missing, expires) =
-                snapshot(&session, &room, &open, &typing_users, &mut cache).await;
+                snapshot(&session, &room, &open, &mut cache, &mut positions, &mut thread_order).await;
             if published.as_ref() != Some(&snapshot) {
                 published = Some(snapshot.clone());
                 let mine = snapshot.items.iter().filter_map(own_message).cloned().collect();
-                session.emit(Event::Timeline(Arc::new(snapshot)));
+                let timeline = Arc::new(snapshot);
+                session.emit(match &open.view {
+                    View::Live | View::Context(_) => Event::Timeline(timeline),
+                    View::Thread(root) => {
+                        Event::Thread { root: salve_api::EventId::new(root.as_str()), timeline }
+                    }
+                });
                 open.mine.send_replace(mine);
             }
             for event in missing {
                 if fetched.insert(event.clone())
                     && let Err(error) = open.timeline.fetch_details_for_event(&event).await
                 {
-                    log::debug!("mensagem respondida indisponível: {error}");
+                    log::debug!("Reply target unavailable: {error}");
                 }
             }
             let expiry = expires.map(|at| {
@@ -491,11 +583,6 @@ async fn publish(
                 _ = expiry => {}
                 change = changes.next() => if change.is_none() { return },
                 _ = refreshes.next() => {}
-                users = typing.recv().fuse() => match users {
-                    Ok(users) => typing_users = users,
-                    Err(RecvError::Lagged(_)) => {}
-                    Err(RecvError::Closed) => return,
-                },
             }
             sleep(COALESCE).await;
             while let Some(Some(_)) = changes.next().now_or_never() {}
@@ -505,15 +592,21 @@ async fn publish(
     futures_util::future::join(members, publishing).await;
 }
 
-/// Retrato completo e as respostas cujo original ainda precisa ser buscado.
+/// Full snapshot plus the replies whose original messages still need fetching.
 async fn snapshot(
     session: &Session,
     room: &SdkRoom,
     open: &Open,
-    typing: &[OwnedUserId],
     cache: &mut HashMap<String, Cached>,
+    positions: &mut receipts::Positions,
+    thread_order: &mut threads::Order,
 ) -> (salve_api::Timeline, Vec<OwnedEventId>, Option<i64>) {
     let items = open.timeline.items().await;
+    // Capture history alongside the items, before any other await. Pagination
+    // can finish while we resolve members, receipts or edits. Its new state
+    // belongs to the next snapshot, not the current (shorter) page.
+    let history = open.history.borrow().clone();
+    let newer = if open.view.focus().is_some() { open.newer.borrow().clone() } else { History::Complete };
     let me = session.client.user_id();
     let can_redact = match me {
         Some(me) => rooms::power_levels(room).await.user_can_redact_event_of_other(me),
@@ -522,19 +615,12 @@ async fn snapshot(
     let online = session.online.get();
     let pinned = room.pinned_event_ids().unwrap_or_default();
 
-    // Quem leu uma mensagem mais nova também leu as anteriores.
-    let mut readers = vec![0_u32; items.len()];
-    let mut seen = HashSet::<&UserId>::new();
-    for (index, item) in items.iter().enumerate().rev() {
-        if let Some(event) = item.as_event() {
-            for user in event.read_receipts().keys() {
-                if Some(user.as_ref()) != me {
-                    seen.insert(user);
-                }
-            }
-        }
-        readers[index] = u32::try_from(seen.len()).unwrap_or(u32::MAX);
-    }
+    let items = match &open.view {
+        View::Thread(root) => thread_order.restore(room, root, items, online).await,
+        View::Live | View::Context(_) => items,
+    };
+    let receipts::Readers { counts: readers, mut anchors } =
+        positions.resolve(session, room, open, &items).await;
 
     let ids: HashMap<&matrix_sdk::ruma::EventId, &str> = items
         .iter()
@@ -544,7 +630,9 @@ async fn snapshot(
     let mut translated = Vec::with_capacity(items.len());
     let mut next_cache = HashMap::with_capacity(items.len());
     let mut missing = Vec::new();
-    let mut reached_start = false;
+    // SDK thread pagination inserts the root when /relations has no next
+    // token. It may still return false for reached_start on a filled gap.
+    let mut reached_start = matches!(&open.view, View::Thread(root) if ids.contains_key::<EventId>(root));
     let pending = queue::pending(room).await;
     let leaving = match me {
         Some(me) => reaction::leaving(room, me, &pending).await,
@@ -552,7 +640,7 @@ async fn snapshot(
     };
     let mut blocked = false;
     let stopped = session.stopped.borrow().contains(room.room_id());
-    // Quando o primeiro toque em curso vence.
+    // When the first active ring expires.
     let mut expires = None;
     for (index, item) in items.iter().enumerate() {
         let key = item.unique_id().0.clone();
@@ -573,7 +661,7 @@ async fn snapshot(
         if matches!(item.kind(), TimelineItemKind::Virtual(VirtualTimelineItem::TimelineStart)) {
             reached_start = true;
         }
-        // O desfecho de uma chamada depende do que veio depois dela e do relógio.
+        // The clock and subsequent events determine the call outcome.
         let ringing = item
             .as_event()
             .filter(|event| matches!(event.content(), TimelineItemContent::RtcNotification { .. }));
@@ -588,8 +676,13 @@ async fn snapshot(
             })
             .map(|(_, key)| key.clone())
             .collect();
+        let delivered = item
+            .as_event()
+            .filter(|e| e.is_own())
+            .and_then(EventTimelineItem::event_id)
+            .is_some_and(|id| session.delivered.contains(room.room_id(), id));
         let previous = cache.remove(&key);
-        // A linha do tempo já mostra como apagado o que o provedor ainda pode recusar apagar.
+        // The SDK optimistically hides content while the provider can still reject the redaction.
         let before = previous.as_ref().and_then(|cached| match &cached.item {
             TimelineItem::Message(message) if message.body != Body::Deleted => Some(Arc::clone(message)),
             _ => None,
@@ -602,10 +695,11 @@ async fn snapshot(
                 && Arc::ptr_eq(&cached.source, item)
                 && cached.online == online
                 && cached.readers == readers[index]
+                && cached.delivered == delivered
                 && cached.can_redact == can_redact
                 && cached.pinned == is_pinned
         });
-        let cached = match cached {
+        let mut cached = match cached {
             Some(cached) => cached,
             None => {
                 let context = Context {
@@ -619,11 +713,18 @@ async fn snapshot(
                     stopped,
                     leaving: &leaving,
                 };
-                let Some(translation) = context.item(item, &key, readers[index], is_pinned, before).await
+                let Some(mut translation) = context.item(item, &key, readers[index], is_pinned, before).await
                 else {
                     continue;
                 };
+                if delivered
+                    && let TimelineItem::Message(m) = &mut translation
+                    && m.delivery == Delivery::Sent
+                {
+                    Arc::make_mut(m).delivery = Delivery::Delivered;
+                }
                 Cached {
+                    delivered,
                     source: Arc::clone(item),
                     online,
                     readers: readers[index],
@@ -636,7 +737,13 @@ async fn snapshot(
                 }
             }
         };
-        // Os envios pendentes ficam no fim, na ordem da fila.
+        if let TimelineItem::Message(message) = &mut cached.item {
+            let anchor = anchors.remove(&index);
+            if message.read_by.as_ref() != anchor.as_deref().unwrap_or_default() {
+                Arc::make_mut(message).read_by = anchor.unwrap_or_default();
+            }
+        }
+        // Keep pending sends last, in queue order.
         if let Some(event) = item.as_event()
             && matches!(event.send_state(), Some(EventSendState::SendingFailed { is_recoverable: false, .. }))
         {
@@ -648,23 +755,17 @@ async fn snapshot(
     *cache = next_cache;
     drop_own_marker(&mut translated);
 
-    let mut writing = Vec::with_capacity(typing.len());
-    for user in typing.iter().filter(|user| Some(user.as_ref()) != me) {
-        writing.push(rooms::person(session, room, user).await);
-    }
-    let history = if reached_start { History::Complete } else { open.history.borrow().clone() };
     let timeline = salve_api::Timeline {
         room: RoomId::new(room.room_id().as_str()),
         items: translated.into(),
-        history,
-        focus: open.focus.as_ref().map(|event| salve_api::EventId::new(event.as_str())),
-        newer: if open.focus.is_some() { open.newer.borrow().clone() } else { History::Complete },
-        typing: writing.into(),
+        history: if reached_start { History::Complete } else { history },
+        focus: open.view.focus().map(|event| salve_api::EventId::new(event.as_str())),
+        newer,
     };
     (timeline, missing, expires)
 }
 
-/// O marcador do SDK também para antes do que a própria conta enviou, e isso não é novidade para ela.
+/// The SDK marker can appear before this account's own messages. Skip them for the unread divider.
 fn drop_own_marker(items: &mut Vec<TimelineItem>) {
     let Some(marker) = items.iter().position(|item| matches!(item, TimelineItem::NewMessages)) else {
         return;
@@ -688,7 +789,7 @@ struct Context<'a> {
     leaving: &'a [String],
 }
 
-/// Se o provedor ainda não aceitou.
+/// Whether the provider still needs to acknowledge the event.
 fn unsent(state: Option<&EventSendState>) -> bool {
     !matches!(state, None | Some(EventSendState::Sent { .. }))
 }
@@ -779,10 +880,11 @@ impl Context<'_> {
         };
         Person {
             id: PersonId::new(user.as_str()),
-            name: profile
-                .and_then(|profile| profile.display_name.as_deref())
-                .unwrap_or_else(|| user.localpart())
-                .into(),
+            name: rooms::visible_name(
+                user,
+                profile.and_then(|p| p.display_name.as_deref()),
+                profile.is_some_and(|p| p.display_name_ambiguous),
+            ),
             avatar: self.session.avatar_id(profile.and_then(|profile| profile.avatar_url.as_deref())),
         }
     }
@@ -791,17 +893,20 @@ impl Context<'_> {
         let content = event.content();
         let me = self.session.client.user_id();
         let mut cited = mentions::Cited::default();
+        let mut emote = false;
         let (body, edited) = match content {
             TimelineItemContent::MsgLike(like) => match &like.kind {
                 MsgLikeKind::Message(message) => {
+                    emote = matches!(message.msgtype(), MessageType::Emote(_));
                     let (body, read) = self.text_body(message.msgtype(), message.mentions()).await;
                     cited = read;
                     (body, message.is_edited())
                 }
-                // Apagar ainda não aceito, sem o retrato anterior (o aplicativo foi reaberto).
+                // Pending redaction with no prior snapshot after restarting the app.
                 MsgLikeKind::Redacted if unsent(event.redaction_send_state()) => {
                     match self.original(event.event_id()).await {
                         Some((kind, mentions, edited)) => {
+                            emote = matches!(kind, MessageType::Emote(_));
                             let (body, read) = self.text_body(&kind, mentions.as_ref()).await;
                             cited = read;
                             (body, edited)
@@ -811,21 +916,35 @@ impl Context<'_> {
                 }
                 MsgLikeKind::Redacted => (Body::Deleted, false),
                 MsgLikeKind::UnableToDecrypt(_) => (Body::Undecryptable, false),
+                MsgLikeKind::Poll(state) => {
+                    let poll = crate::polls::snapshot(state.results(), me);
+                    (poll.map_or(Body::Unsupported, Body::Poll), state.is_edit())
+                }
                 MsgLikeKind::Sticker(sticker) => {
                     let sticker = sticker.content();
                     let source = MediaSource::from(sticker.source.clone());
                     let media = Media {
                         id: self.session.media.file(&source),
                         thumbnail: None,
-                        file_name: sticker.body.as_str().into(),
-                        caption: None,
+                        // A sticker body is a description supplied by a remote user.
+                        // Never suggest it as the name of a downloaded file.
+                        file_name: match sticker.info.mimetype.as_deref() {
+                            Some("image/gif") => "sticker.gif",
+                            Some("image/jpeg") => "sticker.jpg",
+                            Some("image/webp") => "sticker.webp",
+                            Some("image/avif") => "sticker.avif",
+                            _ => "sticker.png",
+                        }
+                        .into(),
+                        caption: crate::stickers::label(&sticker.body),
+                        spoiler_source: None,
                         mime: sticker.info.mimetype.as_deref().unwrap_or("image/png").into(),
                         size_bytes: sticker.info.size.map(Into::into),
                         width: sticker.info.width.and_then(|value| u32::try_from(value).ok()),
                         height: sticker.info.height.and_then(|value| u32::try_from(value).ok()),
                         duration_ms: None,
                     };
-                    (Body::Image(media), false)
+                    (Body::Sticker(media), false)
                 }
                 _ => (Body::Unsupported, false),
             },
@@ -836,18 +955,13 @@ impl Context<'_> {
             Some(reply) => Some(self.reply(reply.event_id, &reply.event).await),
             None => None,
         };
+        let thread = threads::relation(content);
         let reactions = self.reactions(event).await;
         let mut mentioned = Vec::with_capacity(cited.people.len());
         for (user, name) in &cited.people {
             let person = rooms::person(self.session, self.room, user).await;
             mentioned.push(mentions::named(person, name.as_deref()));
         }
-        // A confirmação fica na última mensagem que a pessoa leu; a de quem enviou não conta.
-        let read_by = self
-            .people(event.read_receipts().keys().filter(|user| {
-                Some(user.as_ref()) != me && *user != event.sender() && !self.session.is_ignored(user)
-            }))
-            .await;
         let deleted = matches!(body, Body::Deleted);
         Message {
             id: MessageId::new(key),
@@ -856,23 +970,25 @@ impl Context<'_> {
             mine: event.is_own(),
             timestamp_ms: i64::from(event.timestamp().0),
             body,
+            emote,
             reply_to,
+            thread,
             reactions: reactions.into(),
             edited,
             change: unsent(event.edit_send_state()).then_some(Change::Editing),
             pinned: false,
             mentions: mentioned.into(),
             mentions_me: cited.me,
-            read_by,
+            read_by: Arc::default(),
             delivery,
             can_edit: event.is_editable() && !deleted,
             can_delete: !deleted && (event.is_own() || self.can_redact),
         }
     }
 
-    /// Texto ou mídia de uma mensagem, com quem ela cita.
+    /// Message text or media, including mentions.
     async fn text_body(&self, kind: &MessageType, mentions: Option<&Mentions>) -> (Body, mentions::Cited) {
-        // Quem foi citado só pelo identificador aparece com o nome.
+        // Replace mentions by ID with the corresponding display name.
         let names = rooms::link_names(self.session, self.room, kind).await;
         let mut body = self.body(kind, &names);
         let mut text = match &body {
@@ -886,7 +1002,7 @@ impl Context<'_> {
         (body, cited)
     }
 
-    /// A mensagem como está guardada, com a última edição, e se houve edição.
+    /// Stored content after the latest edit and whether it has been edited.
     async fn original(&self, event: Option<&EventId>) -> Option<(MessageType, Option<Mentions>, bool)> {
         let (cache, _handles) = queue::event_cache(self.room).await.ok()?;
         let relations = Some(vec![RelationType::Replacement]);
@@ -916,7 +1032,7 @@ impl Context<'_> {
             None | Some(EventSendState::Sent { .. }) => Delivery::Sent,
             Some(EventSendState::NotSentYet { .. }) if self.blocked => Delivery::Failed(Failure::new(
                 FailureKind::Unexpected,
-                "presa atrás de uma mensagem recusada",
+                "Blocked by an earlier rejected message",
             )),
             Some(EventSendState::NotSentYet { progress }) if self.online => Delivery::Sending {
                 progress_percent: progress.as_ref().and_then(|upload| {
@@ -925,8 +1041,8 @@ impl Context<'_> {
                 }),
             },
             Some(EventSendState::NotSentYet { .. }) => Delivery::Queued,
-            // Só a rede fica na fila calada: o provedor com problema é dito como é, e continua dito
-            // durante os reenvios automáticos. "Enviando" volta quando a pessoa tenta de novo.
+            // Only network interruptions remain silent in the queue. Keep provider errors visible through
+            // automatic retries until the user manually retries.
             Some(EventSendState::SendingFailed { error, is_recoverable: true })
                 if error::kind(error) != FailureKind::ServerUnavailable =>
             {
@@ -939,7 +1055,7 @@ impl Context<'_> {
         }
     }
 
-    /// Junta as grafias do mesmo emoji.
+    /// Merge equivalent emoji representations.
     async fn reactions(&self, event: &EventTimelineItem) -> Vec<Reaction> {
         let me = self.session.client.user_id();
         let mut merged: Vec<(String, &str, Vec<OwnedUserId>, bool)> = Vec::new();
@@ -994,103 +1110,119 @@ impl Context<'_> {
 
     fn body(&self, kind: &MessageType, names: &Names) -> Body {
         if let Some(text) = formatted::text(kind, Style::Markdown, names) {
+            if let Some(preview) = crate::spoilers::preview(kind) {
+                return Body::Spoiler { preview: preview.into(), source: crate::spoilers::source(text) };
+            }
             return Body::Text(text.into());
         }
-        let media = &self.session.media;
-        let size = |value: Option<matrix_sdk::ruma::UInt>| value.map(u64::from);
-        let side = |value: Option<matrix_sdk::ruma::UInt>| value.and_then(|v| u32::try_from(v).ok());
-        let millis = |value: Option<Duration>| value.and_then(|value| u64::try_from(value.as_millis()).ok());
-        let file = |source: &MediaSource, name: &str, caption: Option<&str>| Media {
-            id: media.file(source),
-            thumbnail: None,
-            file_name: name.into(),
-            caption: caption.map(Into::into),
-            mime: "application/octet-stream".into(),
-            size_bytes: None,
-            width: None,
-            height: None,
-            duration_ms: None,
-        };
-        match kind {
-            MessageType::Image(image) => {
-                let mut result = file(&image.source, image.filename(), image.caption());
-                if let Some(info) = &image.info {
-                    result.mime = info.mimetype.as_deref().unwrap_or("image/jpeg").into();
-                    result.size_bytes = size(info.size);
-                    result.width = side(info.width);
-                    result.height = side(info.height);
-                    result.thumbnail = info.thumbnail_source.as_ref().map(|source| media.file(source));
-                }
-                if result.thumbnail.is_none()
-                    && let MediaSource::Plain(url) = &image.source
-                {
-                    result.thumbnail = Some(media.server_thumbnail(url));
-                }
-                Body::Image(result)
-            }
-            MessageType::Video(video) => {
-                let mut result = file(&video.source, video.filename(), video.caption());
-                result.mime = "video/mp4".into();
-                if let Some(info) = &video.info {
-                    if let Some(mime) = &info.mimetype {
-                        result.mime = mime.as_str().into();
-                    }
-                    result.size_bytes = size(info.size);
-                    result.width = side(info.width);
-                    result.height = side(info.height);
-                    result.duration_ms = millis(info.duration);
-                    result.thumbnail = info.thumbnail_source.as_ref().map(|source| media.file(source));
-                }
-                Body::Video(result)
-            }
-            MessageType::Audio(audio) => {
-                let mut result = file(&audio.source, audio.filename(), audio.caption());
-                if let Some(info) = &audio.info {
-                    if let Some(mime) = &info.mimetype {
-                        result.mime = mime.as_str().into();
-                    }
-                    result.size_bytes = size(info.size);
-                    result.duration_ms = millis(info.duration);
-                }
-                match &audio.voice {
-                    Some(_) => {
-                        let details = audio.audio.as_ref();
-                        if let Some(details) = details {
-                            result.duration_ms = millis(Some(details.duration));
-                        }
-                        let waveform = details
-                            .map(|details| {
-                                details
-                                    .waveform
-                                    .iter()
-                                    .map(|value| waveform_byte(u64::from(value.get())))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        Body::Voice { media: result, waveform }
-                    }
-                    None => Body::File(result),
-                }
-            }
-            MessageType::File(document) => {
-                let mut result = file(&document.source, document.filename(), document.caption());
-                if let Some(info) = &document.info {
-                    if let Some(mime) = &info.mimetype {
-                        result.mime = mime.as_str().into();
-                    }
-                    result.size_bytes = size(info.size);
-                }
-                Body::File(result)
-            }
-            _ => Body::Unsupported,
+        if let MessageType::Location(v) = kind {
+            return salve_api::GeoPoint::geo_uri(&v.geo_uri).map_or(Body::Unsupported, |point| {
+                Body::Location(salve_api::Place { point, label: v.body.as_str().into() })
+            });
         }
+        attachment_body(self.session, kind)
     }
 }
 
-/// Aviso de uma mudança de estado, se ela interessa a quem lê.
+/// Register the media sources once, with identical metadata for live messages
+/// and for entries reached through the shared content browser.
+pub(crate) fn attachment_body(session: &Session, kind: &MessageType) -> Body {
+    let media = &session.media;
+    let size = |value: Option<matrix_sdk::ruma::UInt>| value.map(u64::from);
+    let side = |value: Option<matrix_sdk::ruma::UInt>| value.and_then(|v| u32::try_from(v).ok());
+    let millis = |value: Option<Duration>| value.and_then(|value| u64::try_from(value.as_millis()).ok());
+    let masked = crate::spoilers::preview(kind);
+    let file = |source: &MediaSource, name: &str, caption: Option<&str>| Media {
+        id: media.file(source),
+        thumbnail: None,
+        file_name: name.into(),
+        caption: masked.as_deref().or(caption).map(Into::into),
+        spoiler_source: masked.as_ref().and_then(|_| formatted::caption_source(kind)),
+        mime: "application/octet-stream".into(),
+        size_bytes: None,
+        width: None,
+        height: None,
+        duration_ms: None,
+    };
+    match kind {
+        MessageType::Image(image) => {
+            let mut result = file(&image.source, image.filename(), image.caption());
+            if let Some(info) = &image.info {
+                result.mime = info.mimetype.as_deref().unwrap_or("image/jpeg").into();
+                result.size_bytes = size(info.size);
+                result.width = side(info.width);
+                result.height = side(info.height);
+                result.thumbnail = info.thumbnail_source.as_ref().map(|source| media.file(source));
+            }
+            if result.thumbnail.is_none()
+                && let MediaSource::Plain(url) = &image.source
+            {
+                result.thumbnail = Some(media.server_thumbnail(url));
+            }
+            Body::Image(result)
+        }
+        MessageType::Video(video) => {
+            let mut result = file(&video.source, video.filename(), video.caption());
+            result.mime = "video/mp4".into();
+            if let Some(info) = &video.info {
+                if let Some(mime) = &info.mimetype {
+                    result.mime = mime.as_str().into();
+                }
+                result.size_bytes = size(info.size);
+                result.width = side(info.width);
+                result.height = side(info.height);
+                result.duration_ms = millis(info.duration);
+                result.thumbnail = info.thumbnail_source.as_ref().map(|source| media.file(source));
+            }
+            Body::Video(result)
+        }
+        MessageType::Audio(audio) => {
+            let mut result = file(&audio.source, audio.filename(), audio.caption());
+            if let Some(info) = &audio.info {
+                if let Some(mime) = &info.mimetype {
+                    result.mime = mime.as_str().into();
+                }
+                result.size_bytes = size(info.size);
+                result.duration_ms = millis(info.duration);
+            }
+            match &audio.voice {
+                Some(_) => {
+                    let details = audio.audio.as_ref();
+                    if let Some(details) = details {
+                        result.duration_ms = millis(Some(details.duration));
+                    }
+                    let waveform = details
+                        .map(|details| {
+                            details
+                                .waveform
+                                .iter()
+                                .map(|value| waveform_byte(u64::from(value.get())))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Body::Voice { media: result, waveform }
+                }
+                None => Body::File(result),
+            }
+        }
+        MessageType::File(document) => {
+            let mut result = file(&document.source, document.filename(), document.caption());
+            if let Some(info) = &document.info {
+                if let Some(mime) = &info.mimetype {
+                    result.mime = mime.as_str().into();
+                }
+                result.size_bytes = size(info.size);
+            }
+            Body::File(result)
+        }
+        _ => Body::Unsupported,
+    }
+}
+
+/// A state change worth showing to the reader.
 fn state_notice(change: &AnyOtherStateEventContentChange) -> Option<Notice> {
     use AnyOtherStateEventContentChange as State;
-    // Permissões, acesso e histórico também são gravados na criação da sala: só a mudança avisa.
+    // Initial permissions, access and history come from room creation. Announce subsequent changes only.
     fn changed<C>(change: &StateEventContentChange<C>) -> Option<Notice>
     where
         C: StaticStateEventContent + RedactContent,
@@ -1119,7 +1251,7 @@ fn state_notice(change: &AnyOtherStateEventContentChange) -> Option<Notice> {
     })
 }
 
-/// A escala do MSC3246 vai de 0 a 1024; o contrato, de 0 a 255.
+/// Scale MSC3246 amplitudes from 0–1024 to the API's 0–255.
 fn waveform_byte(amplitude: u64) -> u8 {
     u8::try_from(amplitude.min(1024) * 255 / 1024).unwrap_or(u8::MAX)
 }
@@ -1136,6 +1268,7 @@ pub(crate) fn message_preview(kind: &MessageType, names: &Names) -> PreviewConte
         return PreviewContent::Text(text.into());
     }
     match kind {
+        MessageType::Location(_) => PreviewContent::Location,
         MessageType::Image(_) => PreviewContent::Image,
         MessageType::Video(_) => PreviewContent::Video,
         MessageType::Audio(audio) if audio.voice.is_some() => PreviewContent::Voice {
@@ -1153,7 +1286,7 @@ pub(crate) fn message_preview(kind: &MessageType, names: &Names) -> PreviewConte
 }
 
 pub(crate) fn preview_content(content: &TimelineItemContent, names: &Names) -> Option<PreviewContent> {
-    // Entrada na sala e outros eventos de estado não são mensagens: a lista fica sem prévia.
+    // Membership and other state changes leave the conversation preview empty.
     let like = match content {
         TimelineItemContent::MsgLike(like) => like,
         TimelineItemContent::CallInvite | TimelineItemContent::RtcNotification { .. } => {
@@ -1165,7 +1298,8 @@ pub(crate) fn preview_content(content: &TimelineItemContent, names: &Names) -> O
         MsgLikeKind::Message(message) => message_preview(message.msgtype(), names),
         MsgLikeKind::Redacted => PreviewContent::Deleted,
         MsgLikeKind::UnableToDecrypt(_) => PreviewContent::Undecryptable,
-        MsgLikeKind::Sticker(_) => PreviewContent::Image,
+        MsgLikeKind::Poll(state) => crate::polls::preview(&state.results().question),
+        MsgLikeKind::Sticker(_) => PreviewContent::Sticker,
         _ => PreviewContent::Other,
     })
 }
@@ -1183,7 +1317,9 @@ mod tests {
             timestamp_ms: 0,
             body: Body::Text("oi".into()),
             reply_to: None,
+            thread: None,
             reactions: Arc::default(),
+            emote: false,
             edited: false,
             change: None,
             pinned: false,

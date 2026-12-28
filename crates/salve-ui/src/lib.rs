@@ -1,29 +1,61 @@
-//! Interface compartilhada pelos executáveis do Salve.
+//! Shared interface for Salve clients.
+mod activity;
+mod alerts;
 mod assets;
+mod attachments;
 mod audio;
 mod panels;
 mod picker;
+mod playback;
+mod polls;
+mod profile;
 mod surface;
-use surface::{Desk, Jump, Pane, context_menu};
+use surface::{ActionNotice, ContextActions, Desk, Jump, Pane, context_menu};
+mod calendar;
 mod call;
 mod chat;
+mod chat_art;
+mod contact_cards;
 mod dialogs;
+mod directory;
+mod directory_admin;
+mod drafts;
 mod entry;
 mod events;
 mod feedback;
+mod finder;
+mod formatting;
+mod gestures;
+mod guide;
+mod keywords;
 mod links;
+mod lists;
+mod location;
 mod manage;
 mod messages;
 mod navigation;
+mod organize;
+mod pagination;
 mod paste;
 mod people;
+mod photos;
+mod qr;
+mod quiet;
+mod selection;
 mod settings;
+mod shared;
 mod sharing;
+mod shortcuts;
 mod splash;
+mod stickers;
 mod style;
+mod talk;
+mod thread_list;
+mod threads;
+mod typing;
 pub use splash::{SplashState, open_splash};
 
-pub use assets::Assets;
+pub use assets::{Assets, SOUNDS, sound_bytes};
 use futures_util::StreamExt;
 use gpui_kit::{
     App, Bounds, ClipboardItem, Context, Div, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
@@ -51,9 +83,19 @@ use style::*;
 
 type Cx<'a> = Context<'a, Salve>;
 
-/// Registra os recursos e assume o ciclo da janela principal e a fila de eventos.
-/// A aplicação deve ser iniciada com [Assets].
+/// Register resources and take over the main window and event loop. Initialize the application with
+/// [Assets].
 pub fn open(platform: Rc<dyn Platform>, connected: Connected, cx: &mut App) {
+    open_with_window(platform, connected, cx, |_| {});
+}
+
+/// Like [`open`], with a hook for native integration after the window is created.
+pub fn open_with_window(
+    platform: Rc<dyn Platform>,
+    connected: Connected,
+    cx: &mut App,
+    ready: impl FnOnce(&Window) + 'static,
+) {
     splash::initialize(cx);
     let splash = cx.global_mut::<splash::Ui>().splash.take();
     let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
@@ -70,10 +112,15 @@ pub fn open(platform: Rc<dyn Platform>, connected: Connected, cx: &mut App) {
     let opening =
         gpui_kit::open_window(options, cx, move |w, cx| cx.new(|cx| Salve::new(platform, connected, w, cx)));
     cx.spawn(async move |cx| {
-        if let Err(error) = opening.await {
-            log::error!("Salve: {error}");
+        match opening.await {
+            Ok((handle, _)) => {
+                if let Err(error) = handle.update(cx, |_, window, _| ready(window)) {
+                    log::warn!("Could not configure the main window: {error}");
+                }
+            }
+            Err(error) => log::error!("Salve: {error}"),
         }
-        // GPUI encerra o processo quando a última janela fecha. Aguarde a nova.
+        // GPUI exits when its last window closes. Wait until the new window is open.
         if let Some(handle) = splash {
             let _ = handle.update(cx, |_, w, _| w.remove_window());
         }
@@ -86,23 +133,38 @@ pub fn open(platform: Rc<dyn Platform>, connected: Connected, cx: &mut App) {
 enum Field {
     User,
     Password,
+    DevicePassword,
     Server,
     Token,
     Key,
     Name,
     Topic,
     Query,
+    DirectoryQuery,
+    Find,
+    RoomAlias,
+    Nickname,
+    Keyword,
     Search,
     Reason,
     History,
+    StickerDescription,
+    Coordinates,
+    PlaceLabel,
+    Status,
+    ThreadReply,
     PaletteQuery,
     MemberQuery,
     DisplayName,
+    Bio,
+    PollQuestion,
+    PollOption(usize),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Profile,
     Security,
+    Privacy,
     Notifications,
     Appearance,
     Devices,
@@ -117,36 +179,70 @@ enum Page {
     Settings(Tab),
     Members(RoomId),
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Filter {
     All,
     Unread,
     Groups,
+    Favourites,
+    Archived,
+    List(ChatList),
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeviceStep {
+    Review,
+    Password,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InfoKind {
+    Message,
+    ThreadReply,
+    Reactions,
+}
+
 #[derive(Clone)]
 enum Dialog {
+    AddToChat,
+    ChooseContact(RoomId),
+    ShareContact(Person),
+    ConfirmContact { person: Person, room: RoomId },
+    Stickers(RoomId),
+    Availability,
+    Quiet,
+    Keywords,
+    NewPoll(RoomId),
     Account,
     Stage,
     RoleFilter,
     Language,
     Person(Person),
     React(MessageId),
-    Info(Arc<Message>, bool),
-    Forward(EventId),
+    Info(Arc<Message>, InfoKind),
+    Forward(Arc<[EventId]>),
+    ForwardReport(Arc<[ForwardFailure]>),
     Report(RoomId, Option<EventId>),
     Jump,
     Devices(bool),
     CategoryMenu(RoomId, Option<RoomId>, String),
     Protection(RoomId),
     PasswordHelp,
-    Provider,
+    Guide(guide::Topic),
+    Provider(entry::ProviderFlow),
     Register,
     Waiting,
     NewChat,
+    ChatLists(Option<RoomId>),
+    EditList { list: Option<ChatList>, room: Option<RoomId> },
+    Directory,
+    Finder,
+    Calendar(calendar::Picker),
+    Activity,
     Group,
     Community,
     Invite(RoomId),
     Channel(RoomId),
+    Organize(RoomId),
     Category(RoomId),
     Room(RoomId),
     Settings(RoomId),
@@ -157,11 +253,14 @@ enum Dialog {
     Search,
     Image(Media),
     AttachmentPreview,
+    Location(RoomId),
+    OpenMap(GeoPoint),
     Link(Arc<str>),
     Verify,
     Recover,
     Key(Secret),
     Rename(DeviceId),
+    Revoke(DeviceId, DeviceStep),
     Update,
     Incoming,
     Picker,
@@ -174,6 +273,7 @@ enum Compose {
     #[default]
     New,
     Reply(Arc<Message>),
+    RestoredReply(EventId),
     Edit(Arc<Message>, Box<Draft>),
 }
 #[derive(Clone, Default)]
@@ -190,25 +290,46 @@ struct Form {
     failed: bool,
     pending: Vec<RequestId>,
     settings: manage::Section,
+    profile_tab: profile::Section,
     discard: bool,
     history: Option<HistoryAccess>,
     notify: Option<NotifyMode>,
+    availability: Availability,
     remove_photo: bool,
+    photo_copy: photos::CopyState,
+    location: location::Position,
+    web_invite: Option<Arc<str>>,
+    use_web_invite: bool,
+    link_share: links::ShareSheet,
     preview: Option<Arc<Image>>,
     destinations: Vec<RoomId>,
+    list: lists::Editor,
     searched: bool,
     search_after: Option<i64>,
     creating: Option<Arc<str>>,
     previous_rooms: Option<Arc<[Arc<Room>]>>,
     required: bool,
     original: Option<(Arc<str>, Arc<str>)>,
+    nickname: Option<Arc<str>>,
+    keywords: Option<Arc<[AlertWord]>>,
     people: Arc<[Person]>,
+    contacts: people::Contacts,
+    directory: pagination::Pages<DirectoryRoom>,
+    activity: activity::Inbox,
+    finder: finder::Finder,
+    directory_admin: directory_admin::Editor,
     selected: Vec<Person>,
     photo: Option<Upload>,
     defaults: bool,
+    poll_entries: usize,
+    poll_multiple: bool,
+    poll_hidden: bool,
+    poll_issue: Option<PollIssue>,
     access: Option<Access>,
     kind: Option<ChannelKind>,
     category: Option<RoomId>,
+    moving: Option<(RoomId, Option<RoomId>)>,
+    stickers: stickers::Picker,
 }
 #[derive(Clone, Copy)]
 enum Mutation {
@@ -228,10 +349,15 @@ impl Mutation {
     }
 }
 enum Pending {
+    Thread(ThreadId, threads::Task),
+    ReadDrafts,
+    WriteDraft,
+    Reading(RoomId),
     Change(Mutation),
     Forward,
     Page(RoomId, bool),
     Results(RoomId, u64),
+    Threads(RoomId, u64, pagination::Step),
     LeaveCall,
     JoinCall(RoomId),
     JoinLink(EventId),
@@ -239,16 +365,29 @@ enum Pending {
     Live(RoomId),
     Pin(RoomId),
     Profile(UserId),
+    SaveStyle,
     CopyLink,
-    Seek(Media, u64),
-    Voice(RoomId, Recording, Option<MessageId>),
+    Voice(RoomId, Recording, Option<EventId>),
     Provider,
     People,
+    Directory(pagination::Step),
+    Activity(pagination::Step),
+    Date,
+    Find,
+    RoomDirectory,
+    StickerPacks,
+    Keywords,
+    AddedKeyword,
+    EnablePack(StickerPackId, bool),
+    SendContact(RoomId),
+    InlineMessage(RoomId),
+    InviteRequest(RoomId, bool),
     Open(RoomId),
     Members(RoomId),
     Media(MediaId),
     Save(Media),
-    Play(Media, bool),
+    Listen,
+    Video(Media),
     Post(RoomId, Draft),
     Navigate(Option<RoomId>),
     Recovery,
@@ -263,15 +402,20 @@ struct Requests {
     pending: RefCell<HashMap<RequestId, Pending>>,
 }
 impl Requests {
+    fn discovering(&self) -> bool {
+        self.pending.borrow().values().any(|op| matches!(op, Pending::Provider))
+    }
+
+    fn cancel_playback(&self) {
+        self.pending.borrow_mut().retain(|_, v| !matches!(v, Pending::Listen | Pending::Video(_)));
+    }
+
     fn start(&self, op: Pending) -> RequestId {
         let id = RequestId(self.seq.get() + 1);
         self.seq.set(id.0);
         {
             let mut pending = self.pending.borrow_mut();
-            // A última pesquisa substitui a anterior mesmo se a resposta nova chegar primeiro.
-            if matches!(op, Pending::Play(..) | Pending::Seek(..)) {
-                pending.retain(|_, v| !matches!(v, Pending::Play(..) | Pending::Seek(..)));
-            }
+            // Each search supersedes the last one, even when the newer response arrives first.
             if matches!(
                 op,
                 Pending::Navigate(_)
@@ -279,6 +423,11 @@ impl Requests {
                     | Pending::SeekEvent(..)
                     | Pending::JoinLink(_)
                     | Pending::People
+                    | Pending::Date
+                    | Pending::Directory(_)
+                    | Pending::Find
+                    | Pending::Activity(_)
+                    | Pending::RoomDirectory
                     | Pending::Provider
                     | Pending::Open(_)
                     | Pending::Recovery
@@ -294,7 +443,22 @@ impl Requests {
     }
     fn clear_dialog(&self) {
         self.pending.borrow_mut().retain(|_, op| {
-            !matches!(op, Pending::People | Pending::Recovery | Pending::Navigate(_) | Pending::JoinLink(_))
+            !matches!(
+                op,
+                Pending::People
+                    | Pending::Date
+                    | Pending::Find
+                    | Pending::Directory(_)
+                    | Pending::Activity(_)
+                    | Pending::RoomDirectory
+                    | Pending::Keywords
+                    | Pending::AddedKeyword
+                    | Pending::StickerPacks
+                    | Pending::InviteRequest(..)
+                    | Pending::Recovery
+                    | Pending::Navigate(_)
+                    | Pending::JoinLink(_)
+            )
         });
     }
 }
@@ -313,17 +477,21 @@ struct MediaCache {
     generation: u64,
 }
 struct LastDelivery {
+    event: Option<EventId>,
     at: i64,
     delivery: Delivery,
     voice_ms: Option<u64>,
 }
 impl LastDelivery {
     fn matches(&self, preview: &Preview) -> bool {
+        if let (Some(id), Some(actual)) = (&self.event, &preview.event) {
+            return id == actual;
+        }
         if self.at == preview.timestamp_ms {
             return true;
         }
-        // O áudio pode receber outro horário ao terminar o upload. Use só o
-        // último áudio confirmado, com a mesma duração exata, no trecho ao vivo.
+        // Upload completion can change a voice message's timestamp. Match only the latest confirmed
+        // recording of exactly the same duration in the live timeline.
         !preview.pending
             && preview.mine
             && self.at.abs_diff(preview.timestamp_ms) < 60_000
@@ -333,7 +501,8 @@ impl LastDelivery {
 }
 
 struct Salve {
-    read_marker: Option<(RoomId, u32, i64)>,
+    read_marker: Option<(RoomId, events::ReadTarget)>,
+    read_retry_at: i64,
     stream_ended: bool,
     browser_opened: bool,
     failed_posts: HashMap<RoomId, Vec<Draft>>,
@@ -360,7 +529,9 @@ struct Salve {
     previous: Option<FocusHandle>,
     fields: HashMap<Field, Entity<InputState>>,
     composer: Entity<TextareaState>,
-    placeholder: String,
+    placeholder: SharedString,
+    web_client: Option<String>,
+    launch_link: Option<String>,
     session: SessionState,
     provider: Option<Provider>,
     server: Arc<str>,
@@ -380,12 +551,13 @@ struct Salve {
     history: ListState,
     receipts: HashMap<RoomId, LastDelivery>,
     drafts: HashMap<RoomId, Draft>,
+    local_drafts: drafts::Persistence,
     compose: Compose,
     attachment: Option<Upload>,
     attachment_preview: Option<Arc<Image>>,
-    typing_until: Option<i64>,
+    writing: typing::Typing,
     recorder: Option<Box<dyn Recorder>>,
-    recording_pending: bool,
+    recording_pending: Option<Rc<RoomId>>,
     media: MediaCache,
     dialog: Option<Dialog>,
     form: Form,
@@ -406,7 +578,7 @@ struct Salve {
     side_chat: bool,
     expanded: bool,
     problem_hidden: bool,
-    watch_user: Option<UserId>,
+    watch_user: Option<(RoomId, UserId)>,
     video: call::Video,
     updater: Option<Rc<dyn Updater>>,
     update: UpdateState,
@@ -415,38 +587,64 @@ struct Salve {
     ring: Option<Sound>,
     last_message: i64,
     last_room: i64,
+    show_badge: bool,
     notify: bool,
+    alerts: alerts::Alerts,
+    quiet: quiet::Quiet,
+    privacy: ChatPrivacy,
+    notify_preview: bool,
+    hide_inbox_previews: bool,
+    stream_privacy: bool,
+    wallpaper: bool,
+    art: chat_art::Art,
+    talk: talk::Talk,
     preview_sound: Option<(Sound, i64)>,
 }
 impl Salve {
     fn new(platform: Rc<dyn Platform>, connected: Connected, w: &mut Window, cx: &mut Cx) -> Self {
         let Connected { backend, mut events } = connected;
-        let lang = if platform.read_setting("language").as_deref() == Some("en") {
-            Language::English
-        } else {
-            Language::Portuguese
-        };
+        let lang = Language::from_setting(platform.read_setting("language").as_deref());
         let theme = platform.read_setting("theme").unwrap_or_else(|| "dark".into());
         let mut fields = HashMap::new();
         use Field::*;
         for field in [
             User,
             Password,
+            DevicePassword,
             Server,
             Token,
             Key,
             Name,
             Topic,
             Query,
+            DirectoryQuery,
+            Find,
+            RoomAlias,
+            Nickname,
+            Keyword,
             Search,
             Reason,
             History,
+            StickerDescription,
+            Coordinates,
+            PlaceLabel,
+            Status,
+            ThreadReply,
             PaletteQuery,
             MemberQuery,
             DisplayName,
-        ] {
-            let state = cx.new(|cx| InputState::new(w, cx).masked(matches!(field, Password | Key)));
+            Bio,
+            PollQuestion,
+        ]
+        .into_iter()
+        .chain((0..NewPoll::MAX_OPTIONS).map(PollOption))
+        {
+            let state =
+                cx.new(|cx| InputState::new(w, cx).masked(matches!(field, Password | DevicePassword | Key)));
             cx.subscribe_in(&state, w, move |this, _, event: &InputEvent, w, cx| {
+                if field == ThreadReply && matches!(event, InputEvent::Change) {
+                    this.thread_edited(cx);
+                }
                 if matches!(event, InputEvent::Change)
                     && field == History
                     && this.desk.pane == Some(Pane::Search)
@@ -458,20 +656,44 @@ impl Salve {
                     this.desk.result_error = None;
                     this.desk.busy = false;
                 }
+                if field == RoomAlias
+                    && matches!(event, InputEvent::Change)
+                    && matches!(this.form.directory_admin, directory_admin::Editor::Taken(_))
+                    && let directory_admin::Editor::Taken(info) =
+                        std::mem::take(&mut this.form.directory_admin)
+                {
+                    this.form.directory_admin = directory_admin::Editor::Ready(info);
+                }
+                if field == DirectoryQuery
+                    && matches!(event, InputEvent::Change)
+                    && matches!(this.dialog, Some(Dialog::Directory))
+                {
+                    this.requests.pending.get_mut().retain(|_, op| !matches!(op, Pending::Directory(_)));
+                    this.form.directory = Default::default();
+                    this.error = None;
+                }
                 if field == Query
                     && matches!(event, InputEvent::Change)
-                    && matches!(this.dialog, Some(Dialog::NewChat | Dialog::Group | Dialog::Invite(_)))
+                    && matches!(
+                        this.dialog,
+                        Some(Dialog::NewChat | Dialog::Group | Dialog::Invite(_) | Dialog::ChooseContact(_))
+                    )
                 {
-                    // Invalide o pedido anterior antes da pausa na digitação.
-                    this.requests.pending.get_mut().retain(|_, op| !matches!(op, Pending::People));
-                    this.form.searched = false;
-                    this.form.people = Arc::default();
-                    this.form.search_after = Some(this.platform.now_ms() + 250);
+                    this.people_changed(cx);
                     this.error = None;
+                }
+                if field == Find
+                    && matches!(event, InputEvent::Change)
+                    && matches!(this.dialog, Some(Dialog::Finder))
+                {
+                    this.finder_changed(cx);
                 }
                 if matches!(event, InputEvent::Change) && field == PaletteQuery {
                     this.desk.emoji_hover = None;
                     this.desk.destination = 0
+                }
+                if matches!(event, InputEvent::Change) && matches!(field, PollQuestion | PollOption(_)) {
+                    this.form.poll_issue = None;
                 }
                 if matches!(event, InputEvent::Change) && matches!(field, Name | Topic | Reason) {
                     this.form.required = false;
@@ -479,30 +701,70 @@ impl Salve {
                 if !this.saving() && matches!(event, InputEvent::PressEnter { .. }) {
                     match field {
                         User if this.provider.as_ref().is_some_and(|p| p.password) => {
-                            this.fields[&Password].update(cx, |i, cx| i.focus(w, cx))
+                            if this.dialog.is_some() || this.login_user(w, cx).is_some() {
+                                this.fields[&Password].update(cx, |i, cx| i.focus(w, cx))
+                            }
                         }
                         Password if this.dialog.is_none() => this.login(w, cx),
+                        DevicePassword => this.submit_device_sign_out(w, cx),
+                        Status => this.save_presence(w, cx),
+                        StickerDescription => this.post_sticker_image(w, cx),
+                        Coordinates if matches!(this.dialog, Some(Dialog::Location(_))) => {
+                            this.focus_field(PlaceLabel, w, cx)
+                        }
+                        PlaceLabel if matches!(this.dialog, Some(Dialog::Location(_))) => {
+                            this.layer.focus(w, cx)
+                        }
                         Password | Token if matches!(this.dialog, Some(Dialog::Register)) => {
                             this.register(w, cx)
                         }
                         Key if matches!(this.dialog, Some(Dialog::Recover)) => {
                             this.send(Command::Recover { key: Secret::new(this.value(Key, cx).as_str()) })
                         }
+                        PollQuestion => this.focus_field(PollOption(0), w, cx),
+                        PollOption(index) if index + 1 < this.form.poll_entries => {
+                            this.focus_field(PollOption(index + 1), w, cx)
+                        }
+                        PollOption(_) if this.form.poll_entries < NewPoll::MAX_OPTIONS => {
+                            this.add_poll_option(w, cx)
+                        }
                         Server => this.discover(w, cx),
-                        Query if this.dialog.is_some() => this.find_people(cx),
+                        Name if matches!(this.dialog, Some(Dialog::EditList { .. })) => {
+                            this.save_chat_list(w, cx)
+                        }
+                        DirectoryQuery if matches!(this.dialog, Some(Dialog::Directory)) => {
+                            this.browse_directory(pagination::Step::First, cx)
+                        }
+                        Query if matches!(this.dialog, Some(Dialog::ChooseContact(_))) => {
+                            this.choose_first_contact(w, cx)
+                        }
+                        Query => this.find_people(cx),
+                        Search if this.dialog.is_none() => this.find_from_search(w, cx),
+                        Find if matches!(this.dialog, Some(Dialog::Finder)) => this.find_across(false, cx),
                         History => this.find_message(w, cx),
+                        ThreadReply if this.dialog.is_none() && this.desk.pane == Some(Pane::Thread) => {
+                            this.post_thread(w, cx)
+                        }
+                        Keyword if matches!(this.dialog, Some(Dialog::Keywords)) => this.add_keyword(w, cx),
+                        Nickname if this.form.settings == manage::Section::Nickname => {
+                            if let Some(Dialog::Settings(id)) = this.dialog.as_ref() {
+                                this.save_settings(&id.clone(), w, cx);
+                            }
+                        }
                         Topic if matches!(this.dialog, Some(Dialog::Community)) => this.join_address(w, cx),
-                        PaletteQuery if matches!(this.dialog, Some(Dialog::Jump | Dialog::Forward(_))) => {
+                        PaletteQuery
+                            if matches!(
+                                this.dialog,
+                                Some(Dialog::Jump | Dialog::Forward(_) | Dialog::ShareContact(_))
+                            ) =>
+                        {
                             if matches!(this.dialog, Some(Dialog::Jump))
                                 && this.visit_link(&this.value(PaletteQuery, cx), w, cx)
                             {
                                 cx.notify();
                                 return;
                             }
-                            if let Some(room) = this
-                                .jump_rooms(cx, matches!(this.dialog, Some(Dialog::Forward(_))))
-                                .get(this.desk.destination)
-                            {
+                            if let Some(room) = this.jump_rooms(cx).get(this.desk.destination) {
                                 this.choose_destination(room.id.clone(), w, cx)
                             }
                         }
@@ -519,8 +781,16 @@ impl Salve {
             match event {
                 InputEvent::PressEnter { shift: false, .. } if this.dialog.is_none() => this.post(w, cx),
                 InputEvent::Change => {
+                    if this.local_drafts.prefilled.is_some()
+                        && this.local_drafts.ignore_change(&this.composer.read(cx).value())
+                    {
+                        cx.notify();
+                        return;
+                    }
+                    this.draft_changed();
                     this.expand_shortcode(w, cx);
                     this.desk.suggestion = 0;
+                    this.desk.suggestion_scroll.scroll_to_top_of_item(0);
                     this.typing(cx)
                 }
                 _ => {}
@@ -532,7 +802,8 @@ impl Salve {
         focus.focus(w, cx);
         let updater = platform.updater();
         let mut s = Self {
-            read_marker: Default::default(),
+            read_marker: None,
+            read_retry_at: 0,
             stream_ended: Default::default(),
             browser_opened: Default::default(),
             failed_posts: Default::default(),
@@ -553,11 +824,24 @@ impl Salve {
                 .unwrap_or(100)
                 .clamp(80, 200),
             reduced: platform.read_setting("reduced").as_deref() == Some("1"),
+            talk: talk::Talk::load(&*platform),
+            art: chat_art::Art::load(platform.read_setting("chat_art").as_deref()),
+            wallpaper: platform.read_setting("wallpaper").as_deref() != Some("0"),
+            privacy: platform.chat_privacy(),
+            notify_preview: platform.read_setting("notify_preview").as_deref() != Some("0"),
+            hide_inbox_previews: platform.read_setting("hide_inbox_previews").as_deref() == Some("1"),
+            stream_privacy: platform.read_setting("stream_privacy").as_deref() != Some("0"),
+            alerts: Default::default(),
+            quiet: quiet::Quiet::restore(platform.read_setting("quiet").as_deref(), platform.now_ms()),
+            show_badge: platform.read_setting("show_badge").as_deref() != Some("0"),
             notify: platform.read_setting("notify").as_deref() != Some("0"),
-            muted: settings::sounds()
-                .into_iter()
+            muted: SOUNDS
+                .iter()
+                .copied()
                 .filter(|v| platform.read_setting(&format!("sound.{v:?}")).as_deref() == Some("0"))
                 .collect(),
+            web_client: platform.web_client_url(),
+            launch_link: platform.take_launch_link(),
             platform,
             focus,
             layer: cx.focus_handle(),
@@ -569,10 +853,17 @@ impl Salve {
             height: w.viewport_size().height.into(),
             fields,
             composer,
-            placeholder: String::new(),
+            placeholder: SharedString::default(),
             session: SessionState::Restoring,
             provider: None,
-            server: "matrix.org".into(),
+            // Isolated desktop tests must not contact public homeservers on startup.
+            server: if cfg!(feature = "driver")
+                && std::env::var("SALVE_E2E").as_deref() == Ok("localhost:18008")
+            {
+                "localhost:18008".into()
+            } else {
+                entry::DEFAULT_PROVIDER.into()
+            },
             connection: Connection::Connecting,
             security: None,
             verification: None,
@@ -586,16 +877,17 @@ impl Salve {
             community: None,
             chat: None,
             timeline: None,
-            // O salto centralizado precisa das alturas medidas de meia tela antes do alvo.
+            // Centering the jump requires measured row heights for half a screen before the target.
             history: ListState::new(0, ListAlignment::Bottom, (w.viewport_size().height * 0.5).max(px(540.))),
             receipts: HashMap::new(),
             drafts: HashMap::new(),
+            local_drafts: Default::default(),
             compose: Compose::New,
             attachment: None,
             attachment_preview: None,
-            typing_until: None,
+            writing: Default::default(),
             recorder: None,
-            recording_pending: false,
+            recording_pending: None,
             media: MediaCache::default(),
             dialog: None,
             form: Form::default(),
@@ -626,17 +918,29 @@ impl Salve {
             preview_sound: None,
         };
         cx.observe_window_activation(w, |s, w, cx| {
+            if !w.is_window_active() {
+                s.release_talk(None);
+                s.hide_spoiler();
+                // Permission prompts can briefly take focus. Pause only an existing capture.
+                s.pause_recording();
+            }
             s.read_visible(w);
             cx.notify()
         })
         .detach();
         cx.on_release(|s, cx| {
+            s.release_talk(None);
+            s.flush_draft(cx);
+            s.cancel_recorder();
+            s.stop_playback();
             s.media.clear(cx);
             s.set_attachment(None, cx);
         })
         .detach();
         #[cfg(target_arch = "wasm32")]
         paste::listen(w, cx);
+        #[cfg(target_arch = "wasm32")]
+        talk::listen(cx);
         s.send(Command::RefreshMediaDevices);
         s.apply_theme(cx);
         s.localize(w, cx);
@@ -726,6 +1030,9 @@ impl Salve {
             return display_name(&space.name, self.t.community);
         }
         let room = self.room(id);
+        if let Some(RoomKind::Notes { isolated }) = room.map(|r| &r.kind) {
+            return if *isolated { self.t.personal_notes } else { self.t.notes_changed };
+        }
         if let Some(name) = room.map(|r| display_name(&r.name, "")).filter(|s| !s.is_empty()) {
             return name;
         }
@@ -755,9 +1062,23 @@ impl Salve {
             return;
         }
         if let Command::JoinCall { room, ring, microphone, camera } = &cmd {
+            // Apply local preferences even after signing out or accepting a call from a notification.
+            self.request(Command::SetMicrophoneProcessing(self.talk.processing), Pending::Other);
             self.desk.last_call.replace(Some((room.clone(), *ring, *microphone, *camera)));
         }
         let op = match &cmd {
+            Command::KeywordAlerts(KeywordChange::Add(_)) => Pending::AddedKeyword,
+            Command::KeywordAlerts(_) => Pending::Keywords,
+            Command::SetProfileStyle(_) => Pending::SaveStyle,
+            Command::SendText { room, .. } if matches!(self.dialog, Some(Dialog::ConfirmContact { .. })) => {
+                Pending::SendContact(room.clone())
+            }
+            Command::SendSticker { room, .. } | Command::SendLocation { room, .. } => {
+                Pending::InlineMessage(room.clone())
+            }
+            Command::SetStickerPackEnabled { pack, enabled, .. } => {
+                Pending::EnablePack(pack.clone(), *enabled)
+            }
             Command::LeaveCall => Pending::LeaveCall,
             Command::Forward { .. } => Pending::Forward,
             Command::DeleteMessage { .. } => Pending::Change(Mutation::Delete),
@@ -769,8 +1090,9 @@ impl Salve {
             | Command::CreateCommunity { .. }
             | Command::Join(_)
             | Command::MakeInviteLink(_) => Pending::Navigate(None),
-            Command::JoinByAddress(url) => links::message_link(url)
-                .map_or(Pending::Navigate(None), |(_, event)| Pending::JoinLink(event)),
+            Command::JoinByAddress(url) => links::room_link(url)
+                .and_then(|link| link.event)
+                .map_or(Pending::Navigate(None), Pending::JoinLink),
             Command::CreateCategory { community, .. } | Command::CreateChannel { community, .. } => {
                 Pending::Navigate(Some(community.clone()))
             }
@@ -785,7 +1107,34 @@ impl Salve {
         self.request(cmd, op)
     }
     fn tick(&mut self, w: &mut Window, cx: &mut Cx) {
+        if self.platform.take_back_request() {
+            self.browser_back(w, cx);
+            cx.notify();
+        }
         self.update_feedback(cx);
+        self.refresh_quiet(cx);
+        self.refresh_badge(w);
+        self.handle_alert_click(w, cx);
+        if self.launch_link.is_some()
+            && self.page == Page::Chat
+            && self.dialog.is_none()
+            && self.account().is_some()
+            && let Some(url) = self.launch_link.take()
+            && let Some(link) = links::invite(&url)
+        {
+            self.confirm_room_link(&link, &url, w, cx);
+            cx.notify();
+        }
+        if self.page == Page::Settings(Tab::About) {
+            let state = self.platform.web_app();
+            if state != self.desk.web_app {
+                self.desk.web_app = state;
+                cx.notify();
+            }
+        }
+        if self.local_drafts.due(self.platform.now_ms()) {
+            self.flush_draft(cx);
+        }
         if self.desk.network_until != 0 && self.platform.now_ms() >= self.desk.network_until {
             self.desk.network_until = 0;
             cx.notify()
@@ -802,7 +1151,14 @@ impl Salve {
             self.find_people(cx);
             cx.notify();
         }
-        if self.dialog.is_none() && self.incoming.is_some() {
+        if self.dialog.is_none()
+            && self.incoming.is_none()
+            && let Some(report) = self.desk.forward_reports.pop_front()
+        {
+            self.show(Dialog::ForwardReport(report), w, cx);
+            cx.notify();
+        }
+        if self.dialog.is_none() && self.incoming.is_some() && !self.alerts_paused() {
             self.show(Dialog::Incoming, w, cx);
             cx.notify()
         }
@@ -869,15 +1225,18 @@ impl Salve {
             self.desk.jump = None;
             cx.notify()
         }
-        if self.desk.copied_until != 0 && self.desk.copied_until <= now {
-            self.desk.copied_until = 0;
+        if self.desk.notice.is_some_and(|(_, until)| until <= now) {
+            self.desk.notice = None;
             cx.notify()
         }
         if self.desk.leave_at.is_some_and(|at| at <= now) {
             self.desk.leave_at = None;
             self.play(Sound::LeaveRoom)
         }
-        if self.typing_until.is_some_and(|t| now >= t) {
+        if self.writing.expire(now) {
+            cx.notify()
+        }
+        if self.writing.idle(now) {
             self.stop_typing()
         }
         if let Some((sound, until)) = self.preview_sound
@@ -910,10 +1269,7 @@ impl Salve {
             self.apply_theme(cx);
             cx.notify()
         }
-        if self.recorder.is_some()
-            || self.call.is_some()
-            || self.platform.player().status().is_some_and(|s| s.playing)
-        {
+        if self.update_playback() || self.recorder.is_some() || self.call.is_some() {
             cx.notify()
         }
     }
@@ -936,6 +1292,19 @@ impl Render for Salve {
         self.composer_focused = self.composer.focus_handle(cx).is_focused(w);
         self.width = size.width.into();
         self.height = size.height.into();
+        if self.page == Page::Chat {
+            if !self.narrow() {
+                self.drawer = false;
+            } else if self.chat.is_none()
+                && self.community.is_none()
+                && !self.rooms.is_empty()
+                && self.desk.arriving.is_none()
+                && self.joining().is_none()
+            {
+                self.drawer = true;
+            }
+        }
+        self.platform.set_back_steps(self.back_steps());
         self.suspend_recording();
         self.desk.maximized = w.is_maximized();
         self.update_placeholder(w, cx);
@@ -962,6 +1331,15 @@ impl Render for Salve {
                 }),
             )
             .capture_action(cx.listener(Self::paste_image))
+            // The text component can dispatch Tab as an indentation action
+            // before the normal key listener receives it.
+            .capture_action(cx.listener(|s, _: &gpui_kit::component::input::IndentInline, w, cx| {
+                if s.suggestion_key("tab", w, cx) {
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    cx.notify()
+                }
+            }))
             .capture_action(cx.listener(|s, _: &gpui_kit::component::input::MoveUp, w, cx| {
                 if s.suggestion_key("up", w, cx) || s.edit_last(w, cx) {
                     cx.stop_propagation();
@@ -996,12 +1374,18 @@ impl Render for Salve {
             .on_mouse_up(
                 gpui_kit::MouseButton::Left,
                 cx.listener(|s, _, _, _| {
+                    s.release_talk(Some(talk::Input::Mouse));
                     if s.desk.resizing {
                         s.desk.resizing = false;
-                        s.platform.write_setting("sidebar", &s.desk.width.to_string())
+                        s.save_preference("sidebar", &s.desk.width.to_string())
                     }
                 }),
             )
+            .capture_key_up(cx.listener(|s, e: &gpui_kit::KeyUpEvent, _, _| {
+                if e.keystroke.key == "f8" {
+                    s.release_talk(Some(talk::Input::Key));
+                }
+            }))
             .capture_key_down(cx.listener(|s, e: &gpui_kit::KeyDownEvent, w, cx| s.keyboard(e, w, cx)));
         let mut status = None;
         if !signed {
@@ -1009,19 +1393,22 @@ impl Render for Salve {
         } else {
             let offline = self.connection == Connection::Offline || self.desk.network_until != 0;
             if offline {
-                status = Some(
-                    center()
-                        .flex_none()
-                        .py_2()
-                        .px_4()
-                        .gap_3()
-                        .bg(rgb(p.tint))
-                        .child(icon("wifi-off", 18., p.accent))
-                        .child(bold(self.t.offline, 14., p.accent))
-                        .when(self.width >= 870., |d| {
-                            d.child(label(self.t.offline_hint, 13., p.fg).truncate())
-                        }),
-                )
+                let bar = center()
+                    .flex_none()
+                    .py_1()
+                    .px_4()
+                    .gap_3()
+                    .bg(rgb(p.tint))
+                    .child(icon("wifi-off", 18., p.accent))
+                    .child(bold(self.t.offline, 14., p.accent).flex_none())
+                    .when(self.width >= 870., |d| d.child(label(self.t.offline_hint, 13., p.fg)));
+                if self.platform.kind() == PlatformKind::Windows {
+                    status = Some(bar);
+                } else {
+                    // Persistent connection status gets its own row. The Web
+                    // client has no title bar above the conversation controls.
+                    root = root.child(bar);
+                }
             }
             if self.dialog.is_none()
                 && let Some(err) = self.error
@@ -1087,7 +1474,7 @@ impl Render for Salve {
                     .bg(rgb(p.tint)),
                 )
             }
-            root = root.child(self.workspace(cx));
+            root = root.children(self.playback_bar()).child(self.workspace(cx));
             if let Some((action, reason, _)) = self.desk.rejected {
                 let detail = match reason {
                     FailureKind::PermissionDenied => self.t.request_refused.to_owned(),
@@ -1110,10 +1497,14 @@ impl Render for Salve {
                 );
             }
         }
-        if self.desk.copied_until > 0 {
+        if let Some((notice, _)) = self.desk.notice {
             status = Some(center().flex_none().bg(rgb(p.panel)).child(
                 row().px_4().py_1().gap_2().child(icon("circle-check", 18., p.ok)).child(bold(
-                    if self.desk.forwarded { self.t.forwarded } else { self.t.copied },
+                    match notice {
+                        ActionNotice::Copied => self.t.copied,
+                        ActionNotice::Forwarded => self.t.forwarded,
+                        ActionNotice::ContactQueued => self.t.contact_queued,
+                    },
                     14.,
                     p.fg,
                 )),
@@ -1122,7 +1513,7 @@ impl Render for Salve {
         if let Some(dialog) = &self.dialog {
             use gpui_kit::{Animation, AnimationExt as _};
             let modal = self.modal(dialog, cx);
-            root = if self.reduced || matches!(dialog, Dialog::Language | Dialog::Provider) {
+            root = if self.reduced || matches!(dialog, Dialog::Language) {
                 root.child(modal)
             } else {
                 root.child(modal.with_animation(
@@ -1187,7 +1578,13 @@ impl Render for Salve {
         if self.platform.kind() == PlatformKind::Windows {
             col()
                 .size_full()
-                .child(surface::caption(p, self.t, Some(self.desk.maximized), status))
+                .child(surface::caption(
+                    p,
+                    self.t,
+                    Some(self.desk.maximized),
+                    status,
+                    Some(Rc::clone(&self.platform)),
+                ))
                 .child(root.flex_1().min_h_0())
         } else {
             root
@@ -1201,8 +1598,15 @@ mod tests {
 
     #[test]
     fn voice_receipt_survives_server_timestamp_but_not_a_different_preview() {
-        let last = LastDelivery { at: 20_000, delivery: Delivery::Read { by: 1 }, voice_ms: Some(3021) };
+        let last = LastDelivery {
+            event: None,
+            at: 20_000,
+            delivery: Delivery::Read { by: 1 },
+            voice_ms: Some(3021),
+        };
         let mut v = Preview {
+            event: None,
+            receipt: None,
             timestamp_ms: 22000,
             pending: false,
             mine: true,
@@ -1220,6 +1624,28 @@ mod tests {
         assert!(!last.matches(&v));
         v.content = PreviewContent::Image;
         assert!(!last.matches(&v));
+    }
+    #[test]
+    fn event_ids_take_precedence_over_matching_timestamps() {
+        let last = LastDelivery {
+            event: Some(EventId::new("$a")),
+            at: 42,
+            delivery: Delivery::Read { by: 1 },
+            voice_ms: None,
+        };
+        let mut preview = Preview {
+            event: Some(EventId::new("$b")),
+            receipt: None,
+            mine: true,
+            timestamp_ms: 42,
+            pending: false,
+            sender: None,
+            content: PreviewContent::Image,
+        };
+        assert!(!last.matches(&preview));
+        preview.event = last.event.clone();
+        preview.timestamp_ms = 68;
+        assert!(last.matches(&preview));
     }
     #[test]
     fn technical_room_ids_are_not_titles() {
@@ -1249,6 +1675,41 @@ mod tests {
             assert!(matches!(requests.finish(id), Some(Pending::Post(..))));
             assert!(requests.finish(id).is_none());
         }
+    }
+
+    #[test]
+    fn stopping_a_download_never_starts_a_newer_voice_note_with_older_bytes() {
+        let requests = Requests::default();
+        let old = requests.start(Pending::Listen);
+        let image = requests.start(Pending::Media(MediaId::new("photo")));
+        requests.cancel_playback();
+        let current = requests.start(Pending::Listen);
+        assert!(requests.finish(old).is_none());
+        assert!(matches!(requests.finish(image), Some(Pending::Media(_))));
+        assert!(matches!(requests.finish(current), Some(Pending::Listen)));
+    }
+
+    #[test]
+    fn ending_the_session_invalidates_outstanding_media_callbacks() {
+        let desk = Desk::default();
+        let callback = desk.session();
+        assert_eq!(callback.strong_count(), 1);
+        drop(desk);
+        let next = Desk::default();
+        assert_eq!(callback.strong_count(), 0);
+        assert_eq!(next.session().strong_count(), 1);
+    }
+
+    #[test]
+    fn provider_loading_ends_with_the_latest_attempt_even_if_the_error_is_dismissed() {
+        let requests = Requests::default();
+        let old = requests.start(Pending::Provider);
+        let current = requests.start(Pending::Provider);
+        requests.clear_dialog();
+        assert!(requests.finish(old).is_none());
+        assert!(requests.discovering());
+        assert!(matches!(requests.finish(current), Some(Pending::Provider)));
+        assert!(!requests.discovering());
     }
 
     #[test]

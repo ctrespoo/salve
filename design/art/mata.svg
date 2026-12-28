@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 224">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#67cdaa"/><stop offset=".85" stop-color="#ffec9e"/></linearGradient>
+    <g id="leaf">
+      <path fill="#173c45" d="M0 0q-74-109-14-151Q46-89 0 0"/>
+      <path fill="none" stroke="#2b7660" stroke-width="4" d="M-12-138 0 0m-9-92-18-15m20 46 20-32"/>
+    </g>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h800v224H0z"/>
+  <circle cx="478" cy="82" r="49" fill="#fff5cd"/>
+  <path fill="#a4ca88" d="M0 100q130-98 286-17t252-7q57-40 124 5t138 27v116H0z"/>
+  <path fill="#459e77" d="M0 39q95-41 233 68 160 91 276 12 150-107 291-12v117H0z"/>
+  <path fill="#286e62" d="M0 86q106-17 178 38t200 53q102-10 176-55t246-14v116H0z"/>
+  <path fill="#bdeab3" d="M472 138q42-17 71-12-64 2-40 18 63 28-74 43-58 1-7 37H286q-46-39 130-47 128-7 63-22-26-5-7-17z"/>
+  <path fill="#173c45" d="M0 122q182 74 277 49-47 46-197 53H0zm492 102q140-66 308-58v58z"/>
+  <g transform="translate(110 255)">
+    <use xlink:href="#leaf" transform="rotate(-50) scale(1.45)"/>
+    <use xlink:href="#leaf" transform="rotate(2) scale(1.3)"/>
+    <use xlink:href="#leaf" transform="rotate(40)"/>
+    <use xlink:href="#leaf" transform="translate(622 3) rotate(-41) scale(1.15)"/>
+    <use xlink:href="#leaf" transform="translate(622 3) rotate(-8) scale(1.54)"/>
+    <use xlink:href="#leaf" transform="translate(622 3) rotate(46) scale(1.3)"/>
+  </g>
+  <g fill="none" stroke="#214f49" stroke-width="4" stroke-linecap="round">
+    <path d="M378 42q11-4 16 6 5-10 15-9m-65 12q9-2 14 7 4-9 14-8"/>
+  </g>
+</svg>

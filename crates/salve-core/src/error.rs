@@ -1,4 +1,4 @@
-//! Tradução dos erros do SDK para [`Failure`].
+//! Map SDK errors to [`Failure`].
 
 use matrix_sdk::{
     Error, HttpError,
@@ -38,8 +38,8 @@ pub(crate) fn kind(error: &Error) -> FailureKind {
     }
 }
 
-/// Erro 5xx ou resposta que não se entende é o provedor com problema, não falta de internet.
-fn http_kind(error: &HttpError) -> FailureKind {
+/// Treat a 5xx or malformed response as a provider error. Connectivity may still be working.
+pub(crate) fn http_kind(error: &HttpError) -> FailureKind {
     if let Some(response) = error.as_client_api_error() {
         return if response.status_code.is_server_error() {
             FailureKind::ServerUnavailable
@@ -57,22 +57,42 @@ fn http_kind(error: &HttpError) -> FailureKind {
     }
 }
 
+fn retry_seconds(delay: std::time::Duration) -> Option<u32> {
+    // Display whole seconds without suggesting a retry before the server's deadline.
+    u32::try_from(delay.as_nanos().div_ceil(1_000_000_000).max(1)).ok()
+}
+
 fn api_kind(kind: &ErrorKind) -> FailureKind {
     match kind {
         ErrorKind::Forbidden => FailureKind::PermissionDenied,
         ErrorKind::UnknownToken(_) | ErrorKind::MissingToken => FailureKind::SessionExpired,
         ErrorKind::NotFound => FailureKind::NotFound,
         ErrorKind::UserDeactivated => FailureKind::AccountDisabled,
+        ErrorKind::RoomInUse => FailureKind::AliasTaken,
         ErrorKind::UserInUse => FailureKind::UserNameTaken,
         ErrorKind::InvalidUsername | ErrorKind::Exclusive => FailureKind::InvalidUserName,
         ErrorKind::WeakPassword => FailureKind::WeakPassword,
         ErrorKind::TooLarge => FailureKind::FileTooLarge { limit_bytes: None },
         ErrorKind::LimitExceeded(data) => FailureKind::RateLimited {
             retry_after_secs: match data.retry_after {
-                Some(RetryAfter::Delay(delay)) => u32::try_from(delay.as_secs()).ok(),
+                Some(RetryAfter::Delay(delay)) => retry_seconds(delay),
                 _ => None,
             },
         },
         _ => FailureKind::Unexpected,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_seconds;
+    use std::time::Duration;
+
+    #[test]
+    fn retry_after_never_rounds_down() {
+        for (ms, seconds) in [(0, 1), (1, 1), (850, 1), (1000, 1), (1001, 2), (2400, 3)] {
+            assert_eq!(retry_seconds(Duration::from_millis(ms)), Some(seconds));
+        }
+        assert_eq!(retry_seconds(Duration::MAX), None);
     }
 }

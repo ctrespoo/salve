@@ -1,4 +1,4 @@
-//! Lado Web do teste de interoperabilidade: o motor de verdade, comandado por `tests/interop/run.mjs`.
+//! Web side of the interop tests. `tests/interop/run.mjs` drives the production engine.
 
 #[cfg(target_arch = "wasm32")]
 mod web {
@@ -30,7 +30,7 @@ mod web {
     impl Harness {
         #[wasm_bindgen(constructor)]
         pub fn new(identity: String) -> Harness {
-            // "broken" simula um trabalhador de E2EE que o servidor não entrega.
+            // `broken` simulates an unavailable E2EE worker script.
             let (engine, events) = if identity == "broken" {
                 Engine::with_worker_url("/missing-worker.mjs")
             } else {
@@ -83,7 +83,7 @@ mod web {
             }
         }
 
-        /// Eventos desde a última chamada, um por linha.
+        /// Return events since the last call, one per line.
         pub fn poll(&mut self) -> String {
             let mut out = String::new();
             while let Ok(event) = self.events.try_recv() {
@@ -106,7 +106,7 @@ mod web {
             out
         }
 
-        /// Identificador da faixa e tamanho de um vídeo, para o teste olhar os pixels.
+        /// Return the track ID and video size for pixel inspection.
         pub fn track(&self, label: &str) -> Option<String> {
             self.videos.get(label).map(|track| track.as_str().to_owned())
         }

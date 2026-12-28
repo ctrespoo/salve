@@ -1,5 +1,5 @@
-//! Participação MatrixRTC em estado da sala (`org.matrix.msc3401.call.member`), no modo
-//! compatível com o Element Call: leitura, validação, publicação e saída adiada (MSC4140).
+//! Read, validate and publish Element Call-compatible MatrixRTC memberships in
+//! `org.matrix.msc3401.call.member` room state. Use delayed leaves (MSC4140) where supported.
 
 use super::{lease, lease::Lease, transport};
 use crate::error::{self, Result};
@@ -21,29 +21,29 @@ use std::{cell::RefCell, collections::HashSet, rc::Rc, time::Duration};
 
 pub(super) const EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
 
-/// Validade anunciada quando o servidor cuida da saída de quem sumiu.
+/// Advertised lifetime when the server can remove stale memberships.
 const EXPIRES_MS: i64 = 4 * 60 * 60 * 1000;
-/// Sem eventos adiados a validade é curta, para um aparelho que caiu não ficar horas na chamada.
+/// Keep lifetimes short without delayed events to prevent hours of stale presence.
 const SHORT_EXPIRES_MS: i64 = 5 * 60 * 1000;
-/// Renova a participação esta margem antes de vencer.
+/// Renew this long before expiry.
 const RENEW_MARGIN_MS: i64 = 2 * 60 * 1000;
 
 pub(super) fn now_ms() -> i64 {
     i64::from(MilliSecondsSinceUnixEpoch::now().0)
 }
 
-/// Participação válida de um aparelho.
+/// Valid membership for one device.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Member {
     pub(super) user: OwnedUserId,
     pub(super) device: OwnedDeviceId,
-    /// Momento da entrada. Muda quando o aparelho sai e volta.
+    /// Join time changes when a device leaves and comes back.
     pub(super) joined_ts: i64,
-    /// Quando a participação vence sozinha, sem evento algum.
+    /// Membership expiry without an explicit leave.
     pub(super) expires_at: i64,
-    /// Serviço de tokens do SFU preferido por este aparelho.
+    /// Preferred SFU token service for this device.
     pub(super) focus: Option<String>,
-    /// Publica no SFU da participação mais antiga, e não no próprio.
+    /// Publish to the earliest participant's SFU.
     follows_oldest: bool,
 }
 
@@ -53,18 +53,18 @@ impl Member {
     }
 }
 
-/// Identidade no SFU no modo compatível: a mesma que o serviço de tokens põe no token.
+/// Identity assigned by the token service in compatibility mode.
 pub(super) fn identity(user: &UserId, device: &str) -> String {
     format!("{user}:{device}")
 }
 
-/// SFU em que um aparelho publica. `members` precisa estar em ordem de entrada.
+/// SFU used by a device for publishing. Sort `members` by join time first.
 pub(super) fn publishing_focus<'a>(member: &'a Member, members: &'a [Member]) -> Option<&'a str> {
     let source = if member.follows_oldest { members.first().unwrap_or(member) } else { member };
     source.focus.as_deref()
 }
 
-/// Foco obrigatório quando a chamada em curso segue o aparelho mais antigo.
+/// Required focus when the call follows the earliest device.
 pub(super) fn forced_focus(members: &[Member]) -> Option<&str> {
     members.first().filter(|oldest| oldest.follows_oldest)?.focus.as_deref()
 }
@@ -95,7 +95,7 @@ fn parse(event: StateEvent, now: i64) -> Option<Member> {
     let device = content.device_id?;
     let call = content.application.as_deref() == Some("m.call")
         && content.call_id.as_deref().is_none_or(str::is_empty);
-    // A chave de estado nomeia o dono: ninguém anuncia participação em nome de outro.
+    // The state key identifies the owner. A participant can only announce their own membership.
     let key = state_key.strip_prefix('_').unwrap_or(&state_key);
     let owned = key.strip_prefix(sender.as_str()).is_some_and(|rest| rest.starts_with('_'));
     let joined_ts = content.created_ts.unwrap_or(origin_server_ts);
@@ -115,7 +115,7 @@ fn parse(event: StateEvent, now: i64) -> Option<Member> {
     Some(Member { user: sender, device, joined_ts, expires_at, focus, follows_oldest })
 }
 
-/// Participações válidas da sala, da mais antiga para a mais nova.
+/// Valid room memberships from earliest to latest.
 pub(super) async fn read(room: &Room) -> Result<Vec<Member>> {
     let events = room.get_state_events(StateEventType::CallMember).await.map_err(error::storage)?;
     let now = now_ms();
@@ -128,49 +128,46 @@ pub(super) async fn read(room: &Room) -> Result<Vec<Member>> {
         .filter_map(|event| parse(event, now))
         .collect();
     members.sort_by(|a, b| (a.joined_ts, &a.user, &a.device).cmp(&(b.joined_ts, &b.user, &b.device)));
-    // O mesmo aparelho sob duas chaves de estado conta uma vez.
+    // Count devices appearing under two state keys only once.
     let mut seen = HashSet::new();
     members.retain(|member| seen.insert((member.user.clone(), member.device.clone())));
     Ok(members)
 }
 
-/// Escreve a participação deste aparelho no servidor.
+/// Write this device's membership to the server.
 #[derive(Clone)]
 pub(super) struct Own {
     client: Client,
     pub(super) room: Room,
     device: OwnedDeviceId,
     state_key: String,
-    /// Serviço de tokens anunciado. Vazio até ser escolhido.
+    /// Announced token service. Empty until selected.
     pub(super) focus: String,
     video: bool,
 }
 
-/// O que foi publicado e precisa ser renovado.
+/// Published membership that will need renewal.
 #[derive(Clone, Debug)]
 pub(super) struct Published {
     pub(super) event_id: String,
-    /// Quando reenviar o estado para a validade não vencer.
+    /// When to resend state to prevent expiration.
     pub(super) renew_at: i64,
 }
 
-/// Resposta a um reinício da saída adiada.
+/// Response to a request to restart a delayed leave.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Restart {
     Accepted,
-    /// A saída adiada já não existe: disparou ou foi descartada.
+    /// The delayed leave already fired or was canceled.
     Gone,
-    /// Sem resposta. A saída marcada continua valendo.
+    /// No response. Keep tracking the scheduled leave.
     Lost,
 }
 
 impl Own {
     pub(super) fn new(client: Client, room: Room, video: bool) -> Result<Self> {
         let (Some(user), Some(device)) = (client.user_id(), client.device_id()) else {
-            return Err(salve_api::Failure::new(
-                salve_api::FailureKind::SessionExpired,
-                "conta desconectada",
-            ));
+            return Err(salve_api::Failure::new(salve_api::FailureKind::SessionExpired, "Signed out"));
         };
         let version = room.create_content().map(|content| content.room_version.to_string());
         let unprefixed = version.is_some_and(|v| v.contains("msc3757") || v.contains("msc3779"));
@@ -201,7 +198,7 @@ impl Own {
         content
     }
 
-    /// Marca a saída adiada. `None` quando o servidor não a oferece ou não respondeu.
+    /// Schedule a delayed leave. Return `None` for unsupported or unresponsive servers.
     async fn schedule_leave(&self) -> Option<String> {
         let request = delayed_state_event::msc4140::Request::new(
             self.room.room_id().to_owned(),
@@ -219,12 +216,12 @@ impl Own {
             Err(error) => Err(error.to_string()),
         };
         response
-            .inspect_err(|error| log::info!("servidor sem saída adiada: {error}"))
+            .inspect_err(|error| log::info!(error:? = error; "Delayed call departures unavailable"))
             .ok()
             .map(|response| response.delay_id)
     }
 
-    /// Envia o estado. `leaves`: há uma saída adiada cuidando de quem sumir.
+    /// Send membership state. `leaves` indicates that a delayed leave protects against a lost connection.
     async fn publish(&self, joined_ts: Option<i64>, leaves: bool) -> Result<Published> {
         let now = now_ms();
         let lifetime = if leaves { EXPIRES_MS } else { SHORT_EXPIRES_MS };
@@ -239,15 +236,15 @@ impl Own {
         Ok(Published { event_id, renew_at: now + lifetime - RENEW_MARGIN_MS })
     }
 
-    /// Adia de novo a saída.
+    /// Restart the delayed leave timer.
     pub(super) async fn restart_delay(&self, delay_id: String) -> Restart {
-        // Repetir não adianta: o próximo reinício já vem.
+        // Skip retries since another restart is due soon.
         let limit = Duration::from_millis(lease::LEAVE_DELAY_MS.unsigned_abs());
         let config = RequestConfig::new().timeout(limit).disable_retry();
         match self.client.update_delayed_event(delay_id, UpdateAction::Restart, Some(config)).await {
             Ok(_) => Restart::Accepted,
             Err(error) => {
-                log::warn!("a saída adiada não foi renovada: {error}");
+                log::warn!(error:? = error; "Could not renew delayed departure");
                 match error.client_api_error_kind() {
                     Some(matrix_sdk::ruma::api::error::ErrorKind::NotFound) => Restart::Gone,
                     _ => Restart::Lost,
@@ -259,7 +256,7 @@ impl Own {
     pub(super) async fn cancel(&self, delay_id: String) {
         let config = Some(transport::request_config());
         if let Err(error) = self.client.update_delayed_event(delay_id, UpdateAction::Cancel, config).await {
-            log::debug!("saída adiada não cancelada: {error}");
+            log::debug!("Could not cancel delayed leave: {error}");
         }
     }
 
@@ -276,9 +273,9 @@ impl Own {
                 }
             }
             Err(error) => {
-                log::warn!("a saída da chamada não foi enviada: {error}");
+                log::warn!(error:? = error; "Could not send call departure");
                 if let Some(id) = delay_id {
-                    // Sem o estado, resta disparar a saída já marcada.
+                    // Without state, trigger the already scheduled leave.
                     let config = Some(transport::request_config());
                     let _ = self.client.update_delayed_event(id, UpdateAction::Send, config).await;
                 }
@@ -287,14 +284,14 @@ impl Own {
     }
 }
 
-/// A participação deste aparelho na chamada em curso, compartilhada com as tarefas que a escrevem.
+/// This device's current call membership, shared with the tasks that write it.
 pub(super) struct Announcement {
     pub(super) own: Own,
     pub(super) published: Option<Published>,
     pub(super) lease: Option<Lease>,
-    /// Algum estado já foi enviado: sair precisa apagá-lo.
+    /// Membership was sent and must be removed on leave.
     pub(super) sent: bool,
-    /// Saiu: nada mais é publicado.
+    /// Stop publishing after leaving.
     pub(super) left: bool,
 }
 
@@ -306,30 +303,28 @@ impl Announcement {
         Rc::new(RefCell::new(new))
     }
 
-    /// A participação está no ar: foi aceita, não venceu e a saída adiada com certeza não disparou.
+    /// Membership is confirmed and unexpired, and the delayed leave cannot yet have fired.
     pub(super) fn holds(&self, now: i64) -> bool {
         self.published.as_ref().is_some_and(|published| now < published.renew_at + RENEW_MARGIN_MS)
             && self.lease.as_ref().is_none_or(|lease| lease.alive(now))
     }
 }
 
-/// Marca a saída adiada e passa a cuidar dela.
+/// Schedule and track the delayed leave.
 pub(super) async fn arm(announced: &Announced) {
     let own = announced.borrow().own.clone();
     let asked = now_ms();
     let Some(id) = own.schedule_leave().await else { return };
     if announced.borrow().left {
-        // Senão ela tiraria uma entrada feita logo em seguida.
+        // An outstanding leave could otherwise remove a subsequent join.
         own.cancel(id).await;
     } else {
         announced.borrow_mut().lease = Some(Lease::new(id, asked));
     }
 }
 
-/// Publica ou renova a participação. A saída adiada é marcada antes, para nenhuma queda deixá-la
-/// para trás. `joined_ts` preserva o momento da entrada em renovações.
-///
-/// Quem chama escreve uma participação de cada vez.
+/// Publish or renew membership. Schedule the delayed leave first to cover a crash. Keep `joined_ts` stable
+/// across renewals. The caller must serialize membership writes.
 pub(super) async fn write(announced: &Announced, joined_ts: Option<i64>) -> Result<()> {
     if announced.borrow().lease.is_none() {
         arm(announced).await;
@@ -344,14 +339,14 @@ pub(super) async fn write(announced: &Announced, joined_ts: Option<i64>) -> Resu
     };
     let published = own.publish(joined_ts, leaves).await?;
     let mut current = announced.borrow_mut();
-    // A saída adiada que disparou com o estado a caminho pode tê-lo apagado: publica de novo.
+    // A delayed leave that fired in transit may have cleared the membership. Send it again.
     if !leaves || current.lease.is_some() {
         current.published = Some(published);
     }
     Ok(())
 }
 
-/// Desfaz o que foi enviado. Quem chama marca `left` antes e espera a escrita em curso.
+/// Remove published membership after the caller sets `left` and waits for pending writes.
 pub(super) async fn withdraw(announced: &Announced) {
     let (own, delay_id, sent) = {
         let mut current = announced.borrow_mut();
@@ -376,7 +371,7 @@ mod tests {
             "origin_server_ts": 1_000,
             "content": content,
         });
-        serde_json::from_value(value).expect("evento de teste")
+        serde_json::from_value(value).expect("Test event")
     }
 
     fn content(selection: &str) -> Value {
@@ -393,10 +388,10 @@ mod tests {
     #[test]
     fn membership_is_validated() {
         let member = parse(event("@a:x", "_@a:x_DEV_m.call", content("multi_sfu")), 2_000);
-        let member = member.expect("válido");
+        let member = member.expect("valid");
         assert_eq!(member.identity(), "@a:x:DEV");
         assert_eq!(member.focus.as_deref(), Some("https://sfu.example"));
-        // Vencido, em nome de outro e saída.
+        // Expired membership, impersonation and leave cases.
         assert!(parse(event("@a:x", "_@a:x_DEV_m.call", content("multi_sfu")), 20_000).is_none());
         assert!(parse(event("@b:x", "_@a:x_DEV_m.call", content("multi_sfu")), 2_000).is_none());
         assert!(parse(event("@a:x", "_@a:x_DEV_m.call", json!({})), 2_000).is_none());
@@ -405,9 +400,9 @@ mod tests {
     #[test]
     fn oldest_membership_decides_the_focus_when_it_asks_to() {
         let mut oldest =
-            parse(event("@a:x", "_@a:x_DEV_m.call", content("oldest_membership")), 2_000).expect("válido");
+            parse(event("@a:x", "_@a:x_DEV_m.call", content("oldest_membership")), 2_000).expect("valid");
         oldest.focus = Some("https://old.example".into());
-        let newer = parse(event("@b:x", "_@b:x_DEV_m.call", content("multi_sfu")), 2_000).expect("válido");
+        let newer = parse(event("@b:x", "_@b:x_DEV_m.call", content("multi_sfu")), 2_000).expect("valid");
         let members = [oldest, newer];
         assert_eq!(forced_focus(&members), Some("https://old.example"));
         assert_eq!(publishing_focus(&members[1], &members), Some("https://sfu.example"));

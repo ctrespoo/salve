@@ -1,10 +1,11 @@
 use super::*;
+use unicode_segmentation::UnicodeSegmentation;
 // Highlight against original byte boundaries even when lowercasing expands a character.
 fn excerpt(text: &str, query: &str) -> (String, Option<std::ops::Range<usize>>) {
     let q = picker::fold(query);
     let found = if q.is_empty() { None } else { picker::fold(text).find(&q) };
     let Some(at) = found else {
-        let mut short = text.chars().take(180).collect::<String>();
+        let mut short = text.graphemes(true).take(180).collect::<String>();
         if short.len() < text.len() {
             short.push('…')
         }
@@ -13,18 +14,18 @@ fn excerpt(text: &str, query: &str) -> (String, Option<std::ops::Range<usize>>) 
     let mut offset = 0;
     let mut start = 0;
     let mut end = text.len();
-    for (i, ch) in text.char_indices() {
+    for (i, grapheme) in text.grapheme_indices(true) {
         if offset <= at {
             start = i;
         }
-        offset += picker::folded(ch).map(char::len_utf8).sum::<usize>();
+        offset += salve_api::text::search_chars(grapheme).map(char::len_utf8).sum::<usize>();
         if offset >= at + q.len() {
-            end = i + ch.len_utf8();
+            end = i + grapheme.len();
             break;
         }
     }
-    let from = text[..start].char_indices().rev().nth(47).map_or(0, |(i, _)| i);
-    let to = text[end..].char_indices().nth(96).map_or(text.len(), |(i, _)| end + i);
+    let from = text[..start].grapheme_indices(true).rev().nth(13).map_or(0, |(i, _)| i);
+    let to = text[end..].grapheme_indices(true).nth(96).map_or(text.len(), |(i, _)| end + i);
     let mut snippet = String::new();
     if from != 0 {
         snippet.push('…')
@@ -47,6 +48,27 @@ impl Form {
     }
 }
 impl Salve {
+    pub(super) fn search_snippet(&self, content: &PreviewContent, query: &str) -> Div {
+        let p = self.p;
+        let (text, hit) = excerpt(&self.preview_text(content), query);
+        let mut snippet = div().text_size(px(14.));
+        if let Some(range) = hit {
+            let mut styled = gpui_kit::StyledText::new(text);
+            styled = styled.with_highlights([(
+                range,
+                gpui_kit::HighlightStyle {
+                    background_color: Some(rgb(p.tint).into()),
+                    color: Some(rgb(p.accent).into()),
+                    ..Default::default()
+                },
+            )]);
+            snippet = snippet.child(styled)
+        } else {
+            snippet = snippet.child(text)
+        }
+        snippet
+    }
+
     pub(super) fn toggle_pane(&mut self, pane: Pane, w: &mut Window, cx: &mut Cx) {
         if self.dialog.is_some() {
             self.close(w, cx)
@@ -56,11 +78,19 @@ impl Salve {
             self.page(Page::Chat, w, cx)
         }
         self.drawer = false;
-        if self.desk.pane == Some(pane) {
-            self.desk.pane = None;
-            self.composer.update(cx, |i, cx| i.focus(w, cx));
+        // Choosing another root replaces an open thread in the same panel.
+        if self.desk.pane == Some(pane) && pane != Pane::Thread {
+            self.close_panel();
+            self.focus_chat(w, cx);
             return;
         }
+        let returning = self.desk.pane == Some(Pane::Thread)
+            && pane == Pane::Threads
+            && self.desk.thread_list.room.as_ref() == Some(&room);
+        if !returning && !(self.desk.pane == Some(Pane::Threads) && pane == Pane::Thread) {
+            self.desk.thread_list = thread_list::Index::default();
+        }
+        self.close_panel();
         self.desk.pane = Some(pane);
         self.desk.result_error = None;
         self.desk.results.clear();
@@ -69,7 +99,13 @@ impl Salve {
         self.desk.query.clear();
         self.desk.busy = false;
         match pane {
+            Pane::Thread => {}
+            Pane::Threads => {
+                self.load_threads(if returning { pagination::Step::Current } else { pagination::Step::First })
+            }
             Pane::Pins => self.load_pins(room),
+            Pane::Shared(filter) => self.load_shared(room, filter),
+            Pane::Bookmarks => self.load_bookmarks(room, false),
             Pane::Members => {
                 self.set(Field::MemberQuery, "", w, cx);
                 self.fields[&Field::MemberQuery].update(cx, |i, cx| i.set_placeholder(self.t.search, w, cx));
@@ -89,6 +125,47 @@ impl Salve {
         self.desk.result_error = None;
         self.desk.query_id += 1;
         self.request(Command::LoadPinned(room.clone()), Pending::Results(room, self.desk.query_id))
+    }
+    pub(super) fn load_bookmarks(&mut self, room: RoomId, more: bool) {
+        if !more {
+            self.desk.results.clear();
+            self.desk.next = None;
+        }
+        self.desk.busy = true;
+        self.desk.result_error = None;
+        self.desk.query_id += 1;
+        self.request(
+            Command::LoadBookmarks { room: room.clone(), from: self.desk.next.clone() },
+            Pending::Results(room, self.desk.query_id),
+        );
+    }
+    pub(super) fn more_results(&mut self, _: &mut Window, cx: &mut Cx) {
+        let Some(room) = self.chat.clone() else { return };
+        if self.desk.busy {
+            return;
+        }
+        if self.desk.result_error == Some(FailureKind::NotFound)
+            && matches!(self.desk.pane, Some(Pane::Search | Pane::Shared(_)))
+        {
+            self.desk.next = None;
+            self.desk.results.clear();
+        }
+        match self.desk.pane {
+            Some(Pane::Pins) => self.load_pins(room),
+            Some(Pane::Shared(filter)) => self.load_shared(room, filter),
+            Some(Pane::Bookmarks) => self.load_bookmarks(room, true),
+            Some(Pane::Search) => self.search_page(true, cx),
+            Some(Pane::Thread | Pane::Threads | Pane::Members) | None => {}
+        }
+    }
+    fn remove_saved(&self, room: &RoomId, event: &EventId) -> impl IntoElement + use<> {
+        self.tool(
+            "x",
+            self.t.unbookmark,
+            send(Command::SetBookmarks { room: room.clone(), events: vec![event.clone()], saved: false }),
+        )
+        .id(format!("unsave-{}", event.as_str()))
+        .size(px(34.))
     }
     pub(super) fn search_page(&mut self, more: bool, cx: &App) {
         let Some(room) = self.chat.clone() else { return };
@@ -110,7 +187,7 @@ impl Salve {
     }
     pub(super) fn jump(&mut self, event: EventId) {
         if self.small() {
-            self.desk.pane = None
+            self.close_panel()
         }
         self.desk.jump = Some(Jump::Waiting(event));
         self.desk.to_live = false;
@@ -131,8 +208,8 @@ impl Salve {
                 .iter()
                 .position(|item| matches!(item,TimelineItem::Message(m) if m.event.as_ref()==Some(&event)))
         {
-            // Com alinhamento inferior a âncora fica depois da última linha.
-            // Materialize o topo da área visível antes de consultar a posição do resultado.
+            // A bottom-aligned anchor follows the last row. Resolve the top of the visible area before
+            // looking up the result position.
             let at_end = self.history.logical_scroll_top().item_ix == self.history.item_count();
             if at_end {
                 self.history.scroll_by(-view.size.height);
@@ -197,8 +274,7 @@ impl Salve {
             self.desk.jump = Some(Jump::Requested(event.clone()));
         }
     }
-    // O núcleo resolve a referência da resposta antes de abrir a linha ao vivo.
-    // Um FocusLatest concorrente aqui invalidaria o MessageId enviado.
+    // The core returns to the live timeline on send. Avoid a concurrent FocusLatest.
     pub(super) fn follow_send(&mut self) {
         self.desk.jump = None;
         self.desk.scrolled = false;
@@ -219,56 +295,85 @@ impl Salve {
     pub(super) fn panel(&self, pane: Pane, cx: &App) -> Div {
         let p = self.p;
         let t = self.t;
-        let mut panel = col()
-            .min_h_0()
-            .bg(rgb(p.side))
-            .border_l_1()
-            .border_color(rgb(p.line))
-            .when(self.small(), |d| d.flex_1())
-            .when(!self.small(), |d| d.w(px(if self.width < 1150. { 270. } else { 326. })).flex_none())
-            .child(
-                self.bar()
-                    .child(
-                        self.title(
-                            match pane {
-                                Pane::Members => t.members,
-                                Pane::Pins => t.pins,
-                                Pane::Search => t.search,
-                            },
-                            17.,
-                        )
-                        .flex_1(),
-                    )
-                    .child(
-                        self.tool("x", t.close, |s, w, cx| {
-                            s.desk.pane = None;
-                            s.composer.update(cx, |i, cx| i.focus(w, cx))
+        let mut panel =
+            col()
+                .min_h_0()
+                .bg(rgb(p.side))
+                .border_l_1()
+                .border_color(rgb(p.line))
+                .when(self.small(), |d| d.flex_1())
+                .when(!self.small(), |d| {
+                    d.w(px(if matches!(pane, Pane::Thread | Pane::Threads) {
+                        (self.width * 0.29).clamp(282., 395.)
+                    } else if self.width < 1150. {
+                        270.
+                    } else {
+                        326.
+                    }))
+                    .flex_none()
+                })
+                .child(
+                    self.bar()
+                        .when(pane == Pane::Thread, |d| {
+                            d.child(self.tool("arrow-left", t.threads, |s, w, cx| {
+                                s.toggle_pane(Pane::Threads, w, cx)
+                            }))
                         })
-                        .id("panel-close"),
-                    ),
-            );
+                        .child(
+                            self.title(
+                                match pane {
+                                    Pane::Thread => t.thread,
+                                    Pane::Threads => t.threads,
+                                    Pane::Members => t.members,
+                                    Pane::Pins => t.pins,
+                                    Pane::Bookmarks => t.bookmarks,
+                                    Pane::Shared(_) => t.shared_content,
+                                    Pane::Search => t.search,
+                                },
+                                17.,
+                            )
+                            .flex_1(),
+                        )
+                        .child(
+                            self.tool("x", t.close, |s, w, cx| {
+                                s.close_panel();
+                                s.focus_chat(w, cx)
+                            })
+                            .id("panel-close"),
+                        ),
+                );
+        if pane == Pane::Threads {
+            return self.thread_list_panel(panel);
+        }
+        if pane == Pane::Thread {
+            return self.discussion_panel(panel, cx);
+        }
+        if let Pane::Shared(filter) = pane {
+            return self.shared_panel(panel, filter);
+        }
         if pane == Pane::Members {
             panel = panel.child(div().px_3().py_2().child(self.field(Field::MemberQuery, "search", "")));
             let Some(all) = self.members.clone() else { return panel.child(self.members_wait()) };
             let q = self.value(Field::MemberQuery, cx).to_lowercase();
             let mut rows = Vec::new();
-            for (i, name) in
-                [t.admin, t.mod_role, t.online, t.absent, t.pending_members].into_iter().enumerate()
+            for (i, name) in [t.admin, t.mod_role, t.online, t.absent, t.pending_members, t.requests_title]
+                .into_iter()
+                .enumerate()
             {
                 let start = rows.len();
                 for (j, m) in all.iter().enumerate() {
-                    let group = if m.state == MemberState::Invited {
-                        4
-                    } else {
-                        match m.role {
+                    let group = match m.state {
+                        MemberState::Requesting if m.can_moderate => 5,
+                        MemberState::Invited => 4,
+                        MemberState::Joined => match m.role {
                             Role::Admin => 0,
                             Role::Moderator => 1,
                             _ if matches!(m.presence, Presence::Online | Presence::Away) => 2,
                             _ => 3,
-                        }
+                        },
+                        MemberState::Requesting | MemberState::Banned => continue,
                     };
                     if i == group
-                        && matches!(m.state, MemberState::Joined | MemberState::Invited)
                         && (m.person.name.to_lowercase().contains(&q) || m.person.id.as_str().contains(&q))
                     {
                         rows.push((Some(j), String::new()))
@@ -292,8 +397,19 @@ impl Salve {
                                 let d = col().h(px(48.)).justify_center();
                                 if let Some(j) = rows[i].0 {
                                     let m = &all[j];
-                                    d.child(
+                                    let button = if m.state == MemberState::Requesting
+                                        && let Some(id) = &s.chat
+                                    {
+                                        s.hit(
+                                            format!("side-{j}"),
+                                            s.t.requests_title,
+                                            show(Dialog::Moderate(id.clone(), m.person.id.clone())),
+                                        )
+                                    } else {
                                         s.person_button(&m.person, format!("side-{j}"))
+                                    };
+                                    d.child(
+                                        button
                                             .w_full()
                                             .min_w_0()
                                             .overflow_hidden()
@@ -347,48 +463,84 @@ impl Salve {
                             .size(px(28.)),
                         )
                     })
-                    .child(self.tool("arrow-right", t.search, Self::find_message).id("find-go")),
+                    .child(self.tool("arrow-right", t.search, Self::find_message).id("find-go"))
+                    .child(self.tool("calendar", t.jump_date, Self::show_calendar).id("open-calendar")),
             )
         }
+        if matches!(pane, Pane::Pins | Pane::Bookmarks) {
+            let mut tabs = row().gap_2().px_3().pt_3().flex_wrap().flex_none();
+            for (section, name) in [(Pane::Pins, t.tab_pins), (Pane::Bookmarks, t.tab_bookmarks)] {
+                tabs = tabs.child(
+                    self.choice(name, section == pane, move |s, w, cx| {
+                        if s.desk.pane != Some(section) {
+                            s.toggle_pane(section, w, cx);
+                        }
+                    })
+                    .flex_1(),
+                );
+            }
+            panel = panel.child(tabs);
+        }
+        let saved_in = self.current().filter(|_| pane == Pane::Bookmarks);
         let mut body = col().gap_2().p_3();
+        if saved_in.is_some() {
+            body = body.child(self.hint(t.bookmarks_hint).mb_1());
+        }
         for (i, m) in self.desk.results.iter().enumerate() {
             let event = m.event.clone();
-            let (text, hit) = excerpt(&self.preview_text(&m.content), &self.desk.query);
-            let mut snippet = div().text_size(px(14.));
-            if let Some(range) = hit {
-                let mut styled = gpui_kit::StyledText::new(text);
-                styled = styled.with_highlights([(
-                    range,
-                    gpui_kit::HighlightStyle {
-                        background_color: Some(rgb(p.tint).into()),
-                        color: Some(rgb(p.accent).into()),
-                        ..Default::default()
-                    },
-                )]);
-                snippet = snippet.child(styled)
-            } else {
-                snippet = snippet.child(text)
-            }
+            let snippet = self.search_snippet(&m.content, &self.desk.query);
+            let card = self
+                .hit(format!("found-{i}"), t.go_to, move |s, _, _| s.jump(event.clone()))
+                .flex_1()
+                .min_w_0()
+                .p_3()
+                .child(
+                    fill()
+                        .gap_2()
+                        .child(
+                            row()
+                                .gap_2()
+                                .child(self.face(&m.sender, 26.))
+                                .child(bold(m.sender.name.to_string(), 14., p.fg).truncate().flex_1())
+                                .child(label(self.when(m.timestamp_ms), 12., p.sub)),
+                        )
+                        .child(snippet),
+                );
             body = body.child(
-                self.hit(format!("found-{i}"), t.go_to, move |s, _, _| s.jump(event.clone()))
+                row()
+                    .rounded(px(12.))
                     .bg(rgb(p.panel))
-                    .p_3()
-                    .child(
-                        fill()
-                            .gap_2()
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .child(self.face(&m.sender, 26.))
-                                    .child(bold(m.sender.name.to_string(), 14., p.fg).truncate().flex_1())
-                                    .child(label(self.when(m.timestamp_ms), 12., p.sub)),
-                            )
-                            .child(snippet),
-                    ),
-            )
+                    .child(card)
+                    .when_some(saved_in, |d, room| d.child(self.remove_saved(&room.id, &m.event))),
+            );
+        }
+        // A missing event or an ignored author must not leave an unremovable
+        // bookmark. Offer removal without leaking any hidden content.
+        if let Some(room) = saved_in
+            && !self.desk.busy
+            && self.desk.next.is_none()
+            && self.desk.result_error.is_none()
+            && self.desk.results.len() < room.bookmarks.len()
+        {
+            for event in
+                room.bookmarks.iter().filter(|event| !self.desk.results.iter().any(|m| m.event == **event))
+            {
+                body = body.child(
+                    row()
+                        .rounded(px(12.))
+                        .bg(rgb(p.panel))
+                        .child(self.hint(t.bookmark_missing).p_3().flex_1())
+                        .child(self.remove_saved(&room.id, event)),
+                );
+            }
         }
         if self.desk.busy {
-            if self.slow(|cmd| matches!(cmd, Command::SearchMessages { .. } | Command::LoadPinned(_))) {
+            if self.slow(|cmd| {
+                matches!(
+                    cmd,
+                    Command::SearchMessages { .. } | Command::LoadPinned(_) | Command::LoadBookmarks { .. }
+                )
+            }) {
                 body =
                     body.child(self.hint(if pane == Pane::Search { t.searching_history } else { t.loading }))
             }
@@ -396,21 +548,21 @@ impl Salve {
             body = body.child(self.hint(self.failure(kind))).child(self.btn(
                 "refresh-cw",
                 t.retry,
-                move |s, _, cx| {
-                    if pane == Pane::Pins {
-                        if let Some(id) = &s.chat {
-                            s.load_pins(id.clone())
-                        }
-                    } else {
-                        s.search_page(true, cx)
-                    }
-                },
+                Self::more_results,
             ))
         } else if self.desk.next.is_some() {
-            body = body.child(self.btn("", t.load_more, |s, _, cx| s.search_page(true, cx)))
-        } else if self.desk.results.is_empty() {
+            let label = if pane == Pane::Search && self.desk.results.is_empty() {
+                body = body.child(self.hint(t.no_recent_matches));
+                t.shared_scan
+            } else {
+                t.load_more
+            };
+            body = body.child(self.btn("", label, Self::more_results))
+        } else if self.desk.results.is_empty() && saved_in.is_none_or(|r| r.bookmarks.is_empty()) {
             body = body.child(self.hint(if pane == Pane::Search && self.desk.query.is_empty() {
                 t.find_in_room
+            } else if pane == Pane::Bookmarks {
+                t.no_bookmarks
             } else if pane == Pane::Pins {
                 t.no_pins
             } else {
@@ -421,7 +573,7 @@ impl Salve {
             fill().id(format!("results-{}", self.desk.query)).overflow_y_scroll().child(body.flex_none()),
         )
     }
-    fn destination_name(&self, r: &Room) -> String {
+    pub(super) fn destination_name(&self, r: &Room) -> String {
         let name = self.chat_title(r);
         if let Some(c) = self
             .communities
@@ -433,19 +585,24 @@ impl Salve {
             name
         }
     }
-    pub(super) fn jump_rooms(&self, cx: &App, forward: bool) -> Vec<&Room> {
+    pub(super) fn jump_rooms(&self, cx: &App) -> Vec<&Room> {
+        let sending = matches!(self.dialog, Some(Dialog::Forward(_) | Dialog::ShareContact(_)));
         let q = picker::fold(&self.value(Field::PaletteQuery, cx));
         self.rooms
             .iter()
             .map(AsRef::as_ref)
             .filter(|r| {
                 r.membership == Membership::Joined
-                    && (!forward || (r.permissions.send && r.kind != RoomKind::Voice))
+                    && (!sending || (r.permissions.send && r.kind != RoomKind::Voice))
                     && (q.is_empty() || picker::fold(&self.destination_name(r)).contains(&q))
             })
             .collect()
     }
     pub(super) fn choose_destination(&mut self, id: RoomId, w: &mut Window, cx: &mut Cx) {
+        if let Some(Dialog::ShareContact(person)) = &self.dialog {
+            self.show(Dialog::ConfirmContact { person: person.clone(), room: id }, w, cx);
+            return;
+        }
         if matches!(self.dialog, Some(Dialog::Forward(_))) {
             self.form.toggle_destination(id);
             self.focus_palette(w, cx);
@@ -459,10 +616,31 @@ impl Salve {
             .map(|c| c.id.clone());
         self.open_chat(id, w, cx)
     }
-    pub(super) fn switcher(&self, forward: Option<&EventId>, cx: &App) -> Div {
+    pub(super) fn switcher(&self, forward: Option<&Arc<[EventId]>>, cx: &App) -> Div {
         let p = self.p;
         let mut d = col().gap_2();
-        if let Some(message) = forward
+        if let Some(events) = forward.filter(|v| v.len() > 1)
+            && let Some(timeline) = self.timeline.as_ref()
+        {
+            let lines = selection::ordered(timeline, events).enumerate().map(|(index, m)| {
+                let (text, _) = excerpt(&self.summary(m), "");
+                row()
+                    .gap_2()
+                    .flex_none()
+                    .child(bold(format!("{}", index + 1), 13., p.accent).w(px(20.)))
+                    .child(self.hint(text).flex_1().min_w_0().truncate())
+            });
+            d = d.child(
+                col()
+                    .gap_1()
+                    .rounded(px(12.))
+                    .bg(rgb(p.soft))
+                    .p_3()
+                    .child(bold(self.message_count(events.len()), 15., p.fg))
+                    .child(col().id("forward-preview").max_h(px(66.)).overflow_y_scroll().children(lines)),
+            );
+        }
+        if let Some(message) = forward.filter(|v| v.len() == 1).and_then(|v| v.first())
             && let Some(m) = self.timeline.as_ref().and_then(|tl| {
                 tl.items.iter().find_map(|i| match i {
                     TimelineItem::Message(m) if m.event.as_ref() == Some(message) => Some(m),
@@ -480,38 +658,45 @@ impl Salve {
                     .child(
                         fill()
                             .child(bold(m.sender.name.to_string(), 14., p.accent).truncate())
-                            .child(self.hint(self.summary(m)).truncate()),
+                            .child(self.hint(excerpt(&self.summary(m), "").0).truncate()),
                     )
                     .when_some(
                         match &m.body {
-                            Body::Image(v) => self.picture(&v.id),
+                            Body::Sticker(v) | Body::Image(v) => self.picture(&v.id),
                             _ => None,
                         },
                         |d, i| d.child(img(i).size(px(48.)).object_fit(ObjectFit::Cover).rounded(px(8.))),
                     ),
             );
         }
+        if let Some(Dialog::ShareContact(person)) = &self.dialog {
+            d = d.child(self.contact_preview(person)).child(self.section(self.t.sending_to));
+        }
         d = d.child(self.field(Field::PaletteQuery, "search", ""));
-        if forward.is_none()
-            && let Some((room, event)) = links::message_link(&self.value(Field::PaletteQuery, cx))
-            && let Some(r) = self.room(&room).filter(|r| r.membership == Membership::Joined)
-        {
-            let name = self.chat_title(r);
+        let navigate = matches!(self.dialog, Some(Dialog::Jump));
+        if navigate && let Some(user) = links::profile_id(&self.value(Field::PaletteQuery, cx)) {
             return d.child(self.menu(
-                "arrow-right",
-                format!("{} · {name}", self.t.go_to),
-                move |s, w, cx| {
-                    s.choose_destination(room.clone(), w, cx);
-                    s.jump(event.clone())
-                },
+                "user",
+                format!("{} · {user}", self.t.person_profile),
+                show(Dialog::Person(self.contact_person(&user))),
             ));
         }
-        let rooms = self.jump_rooms(cx, forward.is_some());
+        if navigate
+            && let Some((link, _)) =
+                links::resolve_room(self.web_client.as_deref(), &self.value(Field::PaletteQuery, cx))
+        {
+            let address = self.value(Field::PaletteQuery, cx);
+            let name = link.name(self);
+            let hint = if link.event.is_some() { self.t.go_to } else { self.t.open_link };
+            return d.child(self.menu("arrow-right", format!("{hint} · {name}"), move |s, w, cx| {
+                s.visit_link(&address, w, cx);
+            }));
+        }
+        let rooms = self.jump_rooms(cx);
         if rooms.is_empty() {
             d = d.child(self.hint(self.t.none).p_3())
         }
-        let capacity =
-            if forward.is_some() { 4 } else { ((self.height - 248.) / 54.).clamp(3., 12.) as usize };
+        let capacity = if !navigate { 4 } else { ((self.height - 248.) / 54.).clamp(3., 12.) as usize };
         let start = (self.desk.destination + 1).saturating_sub(capacity);
         let mut options = col().gap_1();
         for (i, room) in rooms.into_iter().enumerate().skip(start) {
@@ -554,9 +739,22 @@ impl Salve {
                 .overflow_y_scroll()
                 .child(options.flex_none()),
         );
-        if let Some(message) = forward {
+        if let Some(events) = forward {
             let n = self.form.destinations.len();
-            let message = message.clone();
+            let selected = Arc::clone(events);
+            if self
+                .form
+                .destinations
+                .iter()
+                .any(|id| self.room(id).is_some_and(|r| r.encryption == Encryption::NotEncrypted))
+            {
+                d = d.child(
+                    row()
+                        .gap_2()
+                        .child(icon("lock-keyhole-open", 14., p.accent))
+                        .child(label(self.t.forward_warning, 13., p.accent).flex_1().min_w_0()),
+                );
+            }
             d = d.child(self.rule()).child(
                 row()
                     .gap_2()
@@ -592,77 +790,99 @@ impl Salve {
                     )
                     .when(n > 0, |d| {
                         d.child(self.primary("send-horizontal", self.t.forward, move |s, w, cx| {
-                            if let Some(from) = s.chat.clone()
-                                && !s.form.destinations.is_empty()
-                            {
-                                let Some(id) = s.timeline.as_ref().and_then(|tl| {
-                                    tl.items.iter().find_map(|v| match v {
-                                        TimelineItem::Message(m)
-                                            if m.event.as_ref() == Some(&message) && messages::sent(m) =>
-                                        {
-                                            Some(m.id.clone())
-                                        }
-                                        _ => None,
-                                    })
-                                }) else {
-                                    s.error = Some(FailureKind::NotFound);
-                                    return;
-                                };
-                                let to = s.form.destinations.clone();
-                                s.close(w, cx);
-                                s.send(Command::Forward { from, message: id, to })
-                            }
+                            s.forward_selected(&selected, w, cx)
                         }))
                     }),
             )
         }
         d
     }
-    pub(super) fn readers<'a>(&'a self, m: &'a Message) -> impl Iterator<Item = &'a Person> {
+    pub(super) fn readers<'a>(&'a self, m: &'a Message) -> impl Iterator<Item = &'a ReadReceipt> {
         messages::readers(self.raw_history.as_ref().map_or(&[][..], |t| t.items.as_ref()), m)
     }
-    pub(super) fn info_rows(&self, m: &Message, read: bool) -> Div {
+    pub(super) fn info_rows(&self, m: &Message, kind: InfoKind) -> Div {
+        let t = self.t;
+        let p = self.p;
         let mut d = col().gap_1();
-        let add = |who: &Person, key: &str| {
-            self.person_button(who, format!("who-{key}-{}", who.id))
-                .gap_2()
-                .p_2()
-                .child(self.face(who, 32.))
-                .child(label(who.name.to_string(), 15., self.p.fg).truncate().flex_1())
-                .child(key.to_owned())
-        };
-        if read {
-            d = d.children(self.readers(m).map(|v| add(v, "")))
-        } else {
+        if kind == InfoKind::Reactions {
             for reaction in m.reactions.iter() {
-                d = d.children(
-                    reaction.people.iter().map(|v| add(v, &picker::display_faces(&reaction.key, self.lang))),
-                )
+                d = d.children(reaction.people.iter().map(|person| {
+                    self.person_button(person, format!("reaction-{}-{}", reaction.key, person.id))
+                        .gap_2()
+                        .p_2()
+                        .child(self.face(person, 32.))
+                        .child(label(person.name.to_string(), 15., p.fg).truncate().flex_1())
+                        .child(picker::display_faces(&reaction.key, self.lang).into_owned())
+                }));
             }
+            return d.when(m.reactions.is_empty(), |d| d.child(self.hint(t.none)));
         }
-        d.when(if read { self.readers(m).next().is_none() } else { m.reactions.is_empty() }, |d| {
-            d.child(self.hint(if read { self.t.no_readers } else { self.t.none }))
-        })
+
+        let items = match kind {
+            InfoKind::ThreadReply => self.desk.discussion.as_ref().map(|view| view.items.as_ref()),
+            InfoKind::Message => self.raw_history.as_ref().map(|timeline| timeline.items.as_ref()),
+            InfoKind::Reactions => unreachable!(),
+        };
+        let stamp = |time| format!("{} · {}", self.day(time), self.time(time));
+        let (mark, status, color) = match (&m.delivery, m.mine) {
+            (Delivery::Delivered, true) => ("check-check", t.delivered, p.sub),
+            // The timestamp in this row is when we sent the message. The
+            // colored checks belong to the individual readers below.
+            (Delivery::Sent | Delivery::Read { .. }, true) => ("check", t.sent_to_server, p.sub),
+            _ => ("clock", t.message_time, p.sub),
+        };
+        d = d
+            .child(row().p_3().gap_3().rounded(px(12.)).bg(rgb(p.side)).child(icon(mark, 19., color)).child(
+                fill().gap_1().child(bold(status, 14., p.fg)).child(self.hint(
+                    if m.delivery == Delivery::Delivered {
+                        format!("{} · {}", t.message_time, stamp(m.timestamp_ms))
+                    } else {
+                        stamp(m.timestamp_ms)
+                    },
+                )),
+            ))
+            .child(self.section(t.readers).mx_2());
+
+        let mut receipts = messages::readers(items.unwrap_or_default(), m).peekable();
+        if receipts.peek().is_none() {
+            return d.child(self.hint(t.no_readers).p_2());
+        }
+        let mut timed = false;
+        for receipt in receipts {
+            let who = &receipt.person;
+            timed |= receipt.timestamp_ms.is_some();
+            d = d.child(
+                self.person_button(who, format!("reader-{}", who.id))
+                    .gap_3()
+                    .p_2()
+                    .child(self.face(who, 36.))
+                    .child(
+                        fill()
+                            .child(bold(who.name.to_string(), 15., p.fg).truncate())
+                            .when_some(receipt.timestamp_ms, |d, time| {
+                                d.child(self.hint(stamp(time)).truncate())
+                            }),
+                    )
+                    .child(icon("check-check", 17., p.accent)),
+            );
+        }
+        d.when(timed, |d| d.child(self.hint(t.receipt_latest).p_2().whitespace_normal()))
     }
+
     pub(super) fn copy_text(&mut self, value: String, cx: &mut App) {
         cx.write_to_clipboard(ClipboardItem::new_string(value));
-        self.desk.forwarded = false;
-        self.desk.copied_until = self.platform.now_ms() + 1600;
+        self.desk.notice = Some((ActionNotice::Copied, self.platform.now_ms() + 1600));
     }
     pub(super) fn profile_card(&self, person: &Person) -> Div {
         let t = self.t;
         let p = self.p;
         let profile = self.desk.profile.as_ref();
         let v = profile.map_or(person, |pr| &pr.person);
-        let color = author_color(p, v.id.as_str());
+        let cover = profile.map_or(ProfileCover::Auto, |pr| pr.style.cover);
         let user = v.id.clone();
         let mut d = col()
             .gap_1()
-            .child(div().rounded(px(11.)).h(px(70.)).bg(gpui_kit::linear_gradient(
-                125.,
-                gpui_kit::linear_color_stop(rgb(color), 0.),
-                gpui_kit::linear_color_stop(rgb(p.tint), 1.),
-            )))
+            .child(profile::banner(cover, v.id.as_str(), 94.))
             .child(
                 row()
                     .px_3()
@@ -670,65 +890,143 @@ impl Salve {
                     .gap_2()
                     .child(center().size(px(86.)).rounded_full().bg(rgb(p.panel)).child(self.face(v, 76.)))
                     .when_some(profile, |d, pr| {
-                        let (status, c) = match pr.presence {
-                            Presence::Online => (t.online, p.ok),
-                            Presence::Away => (t.away, p.accent),
-                            Presence::Offline => (t.absent, p.sub),
-                            Presence::Unknown => return d,
+                        let Some((status, c)) = self.presence_style(pr.presence) else {
+                            return d;
                         };
                         d.child(presence_label(status, c).mt_10())
                     }),
             )
             .child(self.title(v.name.to_string(), 21.).truncate().mx_3())
             .child(
-                self.hit("copy-profile", t.copy, move |s, w, cx| {
+                self.hit("copy-profile", t.contact_id, move |s, w, cx| {
                     s.copy_text(user.to_string(), cx);
                     s.close(w, cx)
                 })
                 .px_3()
                 .py_1()
                 .gap_2()
-                .child(self.hint(v.id.to_string()).truncate())
+                .child(self.hint(v.id.to_string()).min_w_0().whitespace_normal())
                 .child(icon("copy", 14., p.sub)),
             );
         let other = self.account().is_some_and(|a| a.user_id != v.id);
-        if other {
-            d = d.child(
-                self.primary("message-circle", t.message, {
-                    let id = v.id.clone();
-                    move |s, w, cx| s.submit_form(Command::StartDirect(id.clone()), w, cx)
+        let shared = profile.into_iter().flat_map(|pr| pr.shared_rooms.iter()).filter(|id| {
+            other
+                && (self.space(id).is_some_and(|s| s.membership == Membership::Joined)
+                    || self.room(id).is_some_and(|r| {
+                        r.membership == Membership::Joined
+                            && !matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Notes { .. })
+                    }))
+        });
+        let count = shared.clone().count();
+        let tab = match self.form.profile_tab {
+            profile::Section::Common if count == 0 => profile::Section::About,
+            tab => tab,
+        };
+        d = d.child(
+            row()
+                .flex_wrap()
+                .gap_1()
+                .mx_1()
+                .my_1()
+                .child(
+                    self.choice(t.profile_about, tab == profile::Section::About, |s, _, _| {
+                        s.form.profile_tab = profile::Section::About
+                    })
+                    .flex_1(),
+                )
+                .when(count > 0, |d| {
+                    d.child(self.choice(
+                        format!("{} ({count})", t.shared),
+                        tab == profile::Section::Common,
+                        |s, _, _| s.form.profile_tab = profile::Section::Common,
+                    ))
                 })
-                .m_2(),
-            )
-        }
-        if let Some(pr) = profile {
-            let mut shared = pr
-                .shared_rooms
-                .iter()
-                .filter_map(|id| self.room(id))
-                .filter(|r| !matches!(r.kind, RoomKind::Direct { .. }))
-                .peekable();
-            if shared.peek().is_some() {
-                d = d.child(self.section(t.shared).mx_3().mt_2()).children(shared.map(|r| {
-                    let dest = r.id.clone();
-                    self.menu(
-                        match r.kind {
-                            RoomKind::Group => "users",
-                            RoomKind::Voice => "volume-2",
-                            RoomKind::Announcements => "megaphone",
-                            _ => "hash",
-                        },
-                        self.name(&r.id).to_string(),
-                        move |s, w, cx| s.choose_destination(dest.clone(), w, cx),
-                    )
-                    .id(format!("shared-{}", r.id))
-                }))
+                .child(
+                    self.choice(t.profile_code, tab == profile::Section::Code, |s, _, _| {
+                        s.show_profile_code()
+                    })
+                    .flex_1(),
+                ),
+        );
+        match tab {
+            profile::Section::About => {}
+            profile::Section::Code => return d.child(self.profile_code(v)),
+            profile::Section::Common => {
+                return d
+                    .children(shared.map(|id| {
+                        let dest = id.clone();
+                        let icon = if self.space(id).is_some() {
+                            "globe"
+                        } else {
+                            match self.room(id).map(|r| &r.kind) {
+                                Some(RoomKind::Group) => "users",
+                                Some(RoomKind::Voice) => "volume-2",
+                                Some(RoomKind::Announcements) => "megaphone",
+                                _ => "hash",
+                            }
+                        };
+                        self.menu(icon, self.name(id).to_string(), move |s, w, cx| {
+                            if s.space(&dest).is_some() {
+                                s.close(w, cx);
+                                s.choose_space(dest.clone(), w, cx);
+                            } else {
+                                s.choose_destination(dest.clone(), w, cx);
+                            }
+                        })
+                        .id(format!("shared-{id}"))
+                    }))
+                    .child(self.hint(t.profile_common_help).m_3());
             }
         }
+        if let Some(status) = profile.and_then(|pr| pr.status.as_deref()) {
+            d = d.child(
+                row()
+                    .mx_3()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .rounded(px(12.))
+                    .bg(rgb(p.side))
+                    .child(icon("message-circle", 16., p.accent))
+                    .child(label(status.to_owned(), 14., p.fg).min_w_0().flex_1().whitespace_normal()),
+            );
+        }
+        if let Some(pr) = profile.filter(|pr| !pr.style.bio.is_empty()) {
+            d = d.child(label(pr.style.bio.to_string(), 15., p.fg).mx_3().my_1().whitespace_normal());
+        }
+        let ignored = profile.is_some_and(|pr| pr.ignored) || self.desk.ignored.iter().any(|x| x.id == v.id);
+        if !ignored {
+            d = d.child(self.profile_actions(v));
+        }
         if other {
-            let ignored =
-                profile.is_some_and(|pr| pr.ignored) || self.desk.ignored.iter().any(|x| x.id == v.id);
             d = d.child(self.rule());
+            let saved = self.desk.contacts.contains(&v.id);
+            if saved || !ignored {
+                let user = v.id.clone();
+                let pending =
+                    self.pending(|cmd| matches!(cmd, Command::SetContact { user, .. } if *user == v.id));
+                d = d.child(self.menu(
+                    if pending {
+                        "clock"
+                    } else if saved {
+                        "user-minus"
+                    } else {
+                        "user-plus"
+                    },
+                    if pending {
+                        t.saving_changes
+                    } else if saved {
+                        t.remove_contact
+                    } else {
+                        t.save_contact
+                    },
+                    move |s, _, _| {
+                        if !pending {
+                            s.send(Command::SetContact { user: user.clone(), saved: !saved });
+                        }
+                    },
+                ));
+            }
             if profile.is_some_and(|p| p.verified) {
                 d = d.child(
                     row()
@@ -796,6 +1094,11 @@ impl Salve {
             },
         ));
         if self.permissions(id).manage_channels {
+            d = d.child(self.menu(
+                "folder-open",
+                self.t.organize_channels,
+                show(Dialog::Organize(id.clone())),
+            ));
             let id = id.clone();
             let cat = cat.clone();
             d = d.child(self.menu("plus", self.t.new_channel, move |s, w, cx| {
@@ -852,6 +1155,20 @@ mod tests {
         assert_eq!(excerpt("é", "x"), ("é".to_string(), None));
         assert_eq!(excerpt("é", ""), ("é".to_string(), None));
     }
+    #[test]
+    fn search_highlight_keeps_entire_graphemes() {
+        for (text, query, expected) in [
+            ("Café da manhã", "cafe", "Café"),
+            ("Um cafe\u{301} agora", "cafe", "cafe\u{301}"),
+            ("Matej Dvořák", "Dvorak", "Dvořák"),
+            ("Oi 👩🏿‍💻!", "👩", "👩🏿‍💻"),
+            ("Basquete ⛹️ agora", "⛹", "⛹️"),
+        ] {
+            let (snippet, range) = excerpt(text, query);
+            assert_eq!(&snippet[range.unwrap()], expected);
+        }
+    }
+
     #[test]
     fn forward_toggles_independent_of_filter_order() {
         let mut form = Form::default();

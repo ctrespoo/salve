@@ -1,4 +1,4 @@
-//! Chaves de reação e o que a conta já reagiu.
+//! Reaction keys and this account's existing reactions.
 
 use crate::queue;
 use matrix_sdk::{
@@ -12,16 +12,16 @@ use matrix_sdk::{
     send_queue::{LocalEcho, LocalEchoContent},
 };
 
-/// Pede a forma de emoji; sem ele, os símbolos abaixo saem como texto, em contorno.
+/// Request emoji presentation for symbols that would otherwise appear as text outlines.
 const EMOJI_STYLE: char = '\u{fe0f}';
 const TEXT_BY_DEFAULT: &str = "©®‼⁉™☀☁☝☠☮☯☹☺♥♻⚠✈✉✌✍✏✔✖❣❤";
 
-/// Para comparar: clientes diferentes escrevem o mesmo emoji com e sem o seletor.
+/// Clients differ in their use of the emoji presentation selector. Ignore it for comparison.
 pub(crate) fn plain(key: &str) -> String {
     key.replace(EMOJI_STYLE, "")
 }
 
-/// A forma que se envia e se mostra.
+/// Form to send and display.
 pub(crate) fn styled(key: &str) -> String {
     let mut chars = key.chars();
     match (chars.next(), chars.next()) {
@@ -30,19 +30,19 @@ pub(crate) fn styled(key: &str) -> String {
     }
 }
 
-/// Se o pedido na fila acrescenta esta reação ao evento.
+/// Whether the queued operation adds this reaction to the event.
 pub(crate) fn adds(echo: &LocalEcho, target: &EventId, key: &str) -> bool {
     let LocalEchoContent::Event { serialized_event, .. } = &echo.content else { return false };
     matches!(serialized_event.deserialize(), Ok(AnyMessageLikeEventContent::Reaction(reaction))
         if reaction.relates_to.event_id == target && plain(&reaction.relates_to.key) == key)
 }
 
-/// Se o pedido na fila retira uma destas reações.
+/// Whether the queued operation removes any of these reactions.
 pub(crate) fn removes(echo: &LocalEcho, reactions: &[OwnedEventId]) -> bool {
     matches!(&echo.content, LocalEchoContent::Redaction { redacts, .. } if reactions.contains(redacts))
 }
 
-/// Alvo e chave de uma reação desta conta.
+/// Target and key of a reaction from this account.
 fn annotation(
     event: &matrix_sdk::deserialized_responses::TimelineEvent,
     me: &UserId,
@@ -57,7 +57,7 @@ fn annotation(
     (event.sender == me).then(|| (relation.event_id.clone(), plain(&relation.key)))
 }
 
-/// Os eventos com que a conta reagiu a `target` usando a chave.
+/// Events in which this account reacted to `target` with the given key.
 pub(crate) async fn own(room: &SdkRoom, me: &UserId, target: &EventId, key: &str) -> Vec<OwnedEventId> {
     let Ok((cache, _handles)) = queue::event_cache(room).await else { return Vec::new() };
     let relations = cache.find_event_relations(target, Some(vec![RelationType::Annotation])).await;
@@ -69,7 +69,7 @@ pub(crate) async fn own(room: &SdkRoom, me: &UserId, target: &EventId, key: &str
         .collect()
 }
 
-/// Reações que estão sendo retiradas: evento reagido e chave.
+/// Reactions pending removal, identified by target event and key.
 pub(crate) async fn leaving(
     room: &SdkRoom,
     me: &UserId,

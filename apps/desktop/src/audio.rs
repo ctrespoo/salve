@@ -1,4 +1,4 @@
-//! Saída de áudio: sons do aplicativo e mensagens de voz recebidas.
+//! Audio output for interface sounds and received voice messages.
 
 use crate::{
     opus::{OpusSource, is_ogg_opus},
@@ -11,7 +11,7 @@ use rodio::{
         traits::{DeviceTrait as _, HostTrait as _},
     },
 };
-use salve_api::{PlayerStatus, Sound};
+use salve_api::{PlayerState, PlayerStatus, Sound};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -23,40 +23,14 @@ use std::{
     time::Duration,
 };
 
-fn wav(sound: Sound) -> &'static [u8] {
-    macro_rules! embed {
-        ($name:literal) => {
-            include_bytes!(concat!("../../../design/sons/", $name, ".wav"))
-        };
-    }
-    match sound {
-        Sound::Message => embed!("mensagem"),
-        Sound::IncomingCall => embed!("chamada-recebida"),
-        Sound::Calling => embed!("chamando"),
-        Sound::JoinRoom => embed!("entrar-na-sala"),
-        Sound::LeaveRoom => embed!("sair-da-sala"),
-        Sound::MicrophoneOn => embed!("microfone-ligado"),
-        Sound::MicrophoneOff => embed!("microfone-desligado"),
-        Sound::ShareStarted => embed!("transmissao-iniciada"),
-        Sound::ShareEnded => embed!("transmissao-encerrada"),
-        Sound::Deafened => embed!("ouvir-desligado"),
-        Sound::Undeafened => embed!("ouvir-ligado"),
-        Sound::Disconnected => embed!("conexao-caiu"),
-    }
-}
-
-const fn repeats(sound: Sound) -> bool {
-    matches!(sound, Sound::IncomingCall | Sound::Calling)
-}
-
 struct Output {
     sink: MixerDeviceSink,
     device: Option<String>,
     broken: Arc<AtomicBool>,
 }
 
-/// O aparelho escolhido ou, se ele sumiu, o padrão do sistema. O ID é o do Windows, o mesmo que as
-/// chamadas listam.
+/// Use the selected output or fall back to the system default if it disappeared. Device IDs match those in
+/// call settings.
 fn output_device(selected: Option<&str>) -> Option<cpal::Device> {
     let host = cpal::default_host();
     selected
@@ -76,7 +50,7 @@ impl Output {
         let opened = DeviceSinkBuilder::from_device(device).and_then(|builder| {
             builder
                 .with_error_callback(move |error| {
-                    log::warn!("saída de áudio: {error}");
+                    log::warn!(error:? = error; "Audio output failed");
                     flag.store(true, Ordering::Relaxed);
                 })
                 .open_stream()
@@ -87,8 +61,7 @@ impl Output {
                 Some(Self { sink, device: id, broken })
             }
             Err(error) => {
-                let id = id.unwrap_or_default();
-                log::warn!("não foi possível abrir a saída de áudio {id}: {error}");
+                log::warn!(error:? = error; "Could not open audio output");
                 None
             }
         }
@@ -111,13 +84,13 @@ impl Voice {
 }
 
 pub struct Audio {
-    /// Saída escolhida; `None` segue o padrão do sistema.
+    /// Selected output. `None` follows the system default.
     selected: RefCell<Option<String>>,
     output: RefCell<Option<Output>>,
     sounds: RefCell<HashMap<Sound, rodio::Player>>,
     voice: RefCell<Option<Voice>>,
     speed: Arc<AtomicU32>,
-    /// Volume do que toca. Só os testes o baixam.
+    /// Playback volume. Tests can lower it.
     volume: Cell<f32>,
 }
 
@@ -137,7 +110,7 @@ impl Default for Audio {
 impl Audio {
     pub fn new() -> Self {
         let audio = Self::default();
-        // Abrir antes do primeiro som evita o atraso de iniciar o dispositivo.
+        // Open the device early to avoid delaying the first sound.
         audio.follow_device();
         audio
     }
@@ -145,10 +118,12 @@ impl Audio {
     pub fn set_output_device(&self, device: Option<&str>) {
         *self.selected.borrow_mut() = device.map(str::to_owned);
         self.follow_device();
-        // Se o padrão já estava aberto, nada reabre: sem isto a escolha perdida passaria calada.
-        let current = self.output.borrow().as_ref().and_then(|out| out.device.clone());
-        if device.is_some() && current.as_deref() != device {
-            log::warn!("saída de áudio pedida: {device:?}; em uso: {current:?}");
+        // When the default device is already open, report the missing selection even if no device needs
+        // reopening.
+        let output = self.output.borrow();
+        let current = output.as_ref().and_then(|out| out.device.as_deref());
+        if device.is_some() && current != device {
+            log::warn!("Requested output differs from the active output");
         }
     }
 
@@ -156,7 +131,7 @@ impl Audio {
         self.speed.store(speed.clamp(0.5, 3.0).to_bits(), Ordering::Relaxed);
     }
 
-    /// Reabre a saída se o aparelho em uso mudou ou falhou, levando junto o que estava tocando.
+    /// Reopen a changed or failed output and move active playback to it.
     fn follow_device(&self) {
         let device = output_device(self.selected.borrow().as_deref());
         let id = device.as_ref().and_then(device_id);
@@ -171,18 +146,18 @@ impl Audio {
         if let Some(selected) = self.selected.borrow().as_deref()
             && id.as_deref() != Some(selected)
         {
-            log::warn!("a saída de áudio escolhida não está disponível; usando a padrão");
+            log::warn!("Selected audio output unavailable, using system default");
         }
         let Some(device) = device else {
-            log::warn!("nenhuma saída de áudio");
+            log::warn!("No audio output");
             return self.output.borrow_mut().take().map_or((), drop);
         };
         let before = self.output.replace(Output::open(device));
         if before.is_none() {
             return;
         }
-        // Os toques em repetição continuam; os sons curtos já teriam acabado.
-        let ringing: Vec<Sound> = self.sounds.borrow().keys().copied().filter(|&s| repeats(s)).collect();
+        // Resume loops. Short sounds would already have ended.
+        let ringing: Vec<Sound> = self.sounds.borrow().keys().copied().filter(|s| s.repeats()).collect();
         self.sounds.borrow_mut().clear();
         for sound in ringing {
             self.play_sound(sound);
@@ -199,7 +174,7 @@ impl Audio {
         }
     }
 
-    /// Um novo `Player` na saída atual.
+    /// Create a new `Player` on the current output.
     fn connect(&self) -> Option<rodio::Player> {
         self.follow_device();
         let output = self.output.borrow();
@@ -209,54 +184,54 @@ impl Audio {
     }
 
     pub fn play_sound(&self, sound: Sound) {
-        if repeats(sound) && self.sounds.borrow().contains_key(&sound) {
+        if sound.repeats() && self.sounds.borrow().contains_key(&sound) {
             return;
         }
-        let source = match Decoder::new_wav(Cursor::new(wav(sound))) {
+        let source = match Decoder::new_wav(Cursor::new(salve_ui::sound_bytes(sound))) {
             Ok(source) => source,
-            Err(error) => return log::warn!("som {sound:?} inválido: {error}"),
+            Err(error) => return log::warn!(error:? = error; "Invalid application sound"),
         };
         let Some(player) = self.connect() else {
-            return log::warn!("o som {sound:?} não saiu: sem saída de áudio");
+            return log::warn!("No output available for application sound");
         };
-        if repeats(sound) {
+        if sound.repeats() {
             player.append(source.buffered().repeat_infinite());
         } else {
             player.append(source);
         }
         if let Some(previous) = self.sounds.borrow_mut().insert(sound, player) {
-            // Sons curtos repetidos se sobrepõem em vez de cortar o anterior.
+            // Overlap repeated short sounds so the previous one can finish.
             previous.detach();
         }
     }
 
     pub fn stop_sound(&self, sound: Sound) {
         let Some(player) = self.sounds.borrow_mut().remove(&sound) else { return };
-        // Rampa de 25 ms fora da thread da interface, para o corte não estalar.
-        let fade = std::thread::Builder::new().name("salve-som".into()).spawn(move || {
+        // Fade out over 25 ms off the UI thread to avoid an audible click.
+        let fade = std::thread::Builder::new().name("salve-sound".into()).spawn(move || {
             for step in (0..5u8).rev() {
                 player.set_volume(f32::from(step) / 5.0);
                 std::thread::sleep(Duration::from_millis(5));
             }
             player.stop();
         });
-        // Sem a thread o `Player` é descartado aqui mesmo, o que também para o som.
+        // If the thread cannot start, dropping the `Player` here also stops playback.
         if let Err(error) = fade {
-            log::warn!("som parado sem a rampa: {error}");
+            log::warn!(error:? = error; "Sound stopped without a fade");
         }
     }
 
     pub fn play_voice(&self, id: &str, mime: &str, bytes: Arc<[u8]>, from_ms: u64) {
         self.voice.borrow_mut().take();
         let Some(player) = self.connect() else {
-            return log::warn!("o áudio não tocou: sem saída de áudio");
+            return log::warn!("No output available for playback");
         };
         let mut from_ms = from_ms;
         let pace = Arc::new(Pace::new(Arc::clone(&self.speed)));
         if is_ogg_opus(&bytes) {
             match OpusSource::new(Arc::clone(&bytes), from_ms) {
                 Ok(source) => player.append(Stretch::new(source, Arc::clone(&pace))),
-                Err(error) => return log::warn!("áudio {mime} inválido: {error}"),
+                Err(error) => return log::warn!(error:? = error; "Invalid audio"),
             }
         } else {
             let length = bytes.len() as u64;
@@ -272,7 +247,7 @@ impl Audio {
                     }
                     player.append(Stretch::new(source, Arc::clone(&pace)));
                 }
-                Err(error) => return log::warn!("formato de áudio não suportado ({mime}): {error}"),
+                Err(error) => return log::warn!(error:? = error; "Unsupported audio format"),
             }
         }
         let (id, mime) = (Arc::from(id), mime.to_owned());
@@ -285,13 +260,29 @@ impl Audio {
         }
     }
 
+    pub fn resume_voice(&self) {
+        if let Some(voice) = &*self.voice.borrow() {
+            voice.player.play();
+        }
+    }
+
+    pub fn stop_voice(&self) {
+        self.voice.borrow_mut().take();
+    }
+
     pub fn voice_status(&self) -> Option<PlayerStatus> {
         self.voice.borrow().as_ref().map(|voice| {
             let ended = voice.player.empty();
             PlayerStatus {
                 id: Arc::clone(&voice.id),
-                playing: !voice.player.is_paused() && !ended,
-                // Terminado volta ao início, para o próximo toque recomeçar.
+                state: if ended {
+                    PlayerState::Ended
+                } else if voice.player.is_paused() {
+                    PlayerState::Paused
+                } else {
+                    PlayerState::Playing
+                },
+                // Reset finished playback to the start for the next play action.
                 position_ms: if ended { 0 } else { voice.position_ms() },
             }
         })
@@ -304,32 +295,19 @@ mod tests {
 
     #[test]
     fn every_embedded_sound_decodes() {
-        for sound in [
-            Sound::Message,
-            Sound::IncomingCall,
-            Sound::Calling,
-            Sound::JoinRoom,
-            Sound::LeaveRoom,
-            Sound::MicrophoneOn,
-            Sound::MicrophoneOff,
-            Sound::ShareStarted,
-            Sound::ShareEnded,
-            Sound::Deafened,
-            Sound::Undeafened,
-            Sound::Disconnected,
-        ] {
-            let samples = Decoder::new_wav(Cursor::new(wav(sound))).unwrap().count();
+        for &sound in salve_ui::SOUNDS {
+            let samples = Decoder::new_wav(Cursor::new(salve_ui::sound_bytes(sound))).unwrap().count();
             assert!(samples > 9_000, "{sound:?}: {samples}");
         }
     }
 
-    /// Usa a saída real, com volume zero: nada se ouve.
+    /// Exercise the real audio output at zero volume.
     #[test]
-    #[ignore = "precisa de uma saída de áudio"]
+    #[ignore = "requires an audio output"]
     fn voice_keeps_its_position_across_speed_and_device() {
         let audio = Audio::new();
         audio.volume.set(0.0);
-        let mut encoder = crate::opus::VoiceEncoder::new().unwrap();
+        let mut encoder = crate::opus::VoiceEncoder::new(false).unwrap();
         encoder.push(&vec![0.1; 48_000 * 6]).unwrap();
         let file: Arc<[u8]> = encoder.finish().unwrap().into();
         let wait = || std::thread::sleep(Duration::from_secs(1));
@@ -342,12 +320,18 @@ mod tests {
         wait();
         let fast = position() - normal;
         assert!((1_600..2_400).contains(&fast), "{fast}");
-        // Uma saída que não existe cai na padrão e não perde o ponto.
+        // Falling back to the default output preserves the playback position.
         audio.set_output_device(Some("nenhum"));
         audio.set_output_device(None);
         audio.pause_voice();
         assert!(position() >= normal + fast - 100);
-        assert!(!audio.voice_status().unwrap().playing);
+        assert_eq!(audio.voice_status().unwrap().state, PlayerState::Paused);
+        let paused = position();
+        audio.resume_voice();
+        wait();
+        assert!(position() > paused);
+        audio.stop_voice();
+        assert!(audio.voice_status().is_none());
         audio.play_sound(Sound::Deafened);
         audio.play_sound(Sound::Calling);
         audio.stop_sound(Sound::Calling);

@@ -1,14 +1,14 @@
-//! Um "aparelho" de teste que fala com o núcleo só pelo contrato de `salve-api`.
+//! A test device communicates with the core entirely through `salve-api`.
 
-// Cada arquivo de teste usa uma parte.
+// Each integration test uses a subset of these helpers.
 #![allow(dead_code)]
 
 use salve_api::*;
-use salve_core::{Config, DefaultChannels, DpapiSecrets, OAuthRedirect};
+use salve_core::{Config, DpapiSecrets, OAuthRedirect};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -19,17 +19,23 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 pub struct State {
     pub session: Option<SessionState>,
     pub connection: Option<Connection>,
+    pub own_presence: Option<OwnPresence>,
     pub rooms: Vec<Arc<Room>>,
-    /// Todos os retratos de salas, para conferir o que apareceu no caminho.
+    /// Keep every snapshot to check intermediate room states.
     pub room_history: Vec<Arc<[Arc<Room>]>>,
     pub communities: Vec<Arc<Community>>,
     pub community_history: Vec<Arc<[Arc<Community>]>>,
     pub timelines: HashMap<RoomId, Arc<Timeline>>,
+    pub threads: HashMap<ThreadId, Arc<Timeline>>,
+    /// Preserve the first completed page to catch a premature end-of-history signal.
+    pub completed_threads: HashMap<ThreadId, Arc<Timeline>>,
+    pub typing: HashMap<RoomId, Arc<[Person]>>,
     pub members: HashMap<RoomId, Arc<[Member]>>,
     pub security: Option<Security>,
     pub verification: Option<Verification>,
     pub notifications: Vec<Notification>,
     pub ignored: Vec<Person>,
+    pub contacts: Vec<UserId>,
     finished: HashMap<RequestId, Vec<Result<Outcome, Failure>>>,
 }
 
@@ -71,32 +77,55 @@ pub struct Device {
     pub state: State,
     connected: Connected,
     next: u64,
+    shutdown: Option<salve_core::Shutdown>,
+    _profile: DataDir,
 }
 
-pub fn data_dir(tag: &str) -> PathBuf {
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis());
-    std::env::temp_dir().join(format!("salve-e2e-{tag}-{stamp}"))
+impl Drop for Device {
+    fn drop(&mut self) {
+        if let Some(quit) = self.shutdown.take()
+            && !quit.wait(Duration::from_secs(6))
+        {
+            eprintln!("{} timed out while closing the test profile", self.name);
+        }
+    }
+}
+
+/// Reopened devices share one profile. The last owner cleans up its own directory.
+pub type DataDir = Rc<tempfile::TempDir>;
+
+pub fn data_dir(tag: &str) -> DataDir {
+    let dir = tempfile::Builder::new()
+        .prefix(&format!("salve-e2e-{tag}-"))
+        .tempdir()
+        .expect("create a temporary Matrix profile");
+    Rc::new(dir)
 }
 
 pub fn config(dir: &std::path::Path) -> Config {
     Config {
-        app_name: "Salve (teste)".into(),
-        client_uri: "https://salve.example/".parse().expect("URL fixa"),
-        device_name: "Salve teste".into(),
+        app_name: "Salve (test)".into(),
+        client_uri: "https://salve.example/".parse().expect("constant URL"),
+        device_name: "Salve test".into(),
         data_dir: dir.join("stores"),
         secrets: Arc::new(DpapiSecrets::new(dir.join("secrets"))),
         redirect: OAuthRedirect::Loopback,
-        default_channels: DefaultChannels::default(),
+        privacy: Default::default(),
         calls: None,
     }
 }
 
 impl Device {
-    pub fn start(name: &'static str, dir: &std::path::Path) -> Self {
-        let connected = salve_core::start(config(dir));
-        Self { name, state: State::default(), connected, next: 0 }
+    pub fn start(name: &'static str, dir: &DataDir) -> Self {
+        let (connected, shutdown) = salve_core::start_with_shutdown(config(dir.path()));
+        Self {
+            name,
+            state: State::default(),
+            connected,
+            next: 0,
+            shutdown: Some(shutdown),
+            _profile: Rc::clone(dir),
+        }
     }
 
     fn pump(&mut self) {
@@ -104,6 +133,7 @@ impl Device {
             let state = &mut self.state;
             match event {
                 Event::Session(session) => state.session = Some(session),
+                Event::OwnPresence(value) => state.own_presence = Some(value),
                 Event::Connection(connection) => state.connection = Some(connection),
                 Event::Security(security) => state.security = Some(security),
                 Event::Verification(verification) => state.verification = verification,
@@ -118,6 +148,20 @@ impl Device {
                 Event::Members { room, members } => {
                     state.members.insert(room, members);
                 }
+                Event::Typing { room, people } => {
+                    if people.is_empty() {
+                        state.typing.remove(&room);
+                    } else {
+                        state.typing.insert(room, people);
+                    }
+                }
+                Event::Thread { root, timeline } => {
+                    let id = ThreadId { room: timeline.room.clone(), root };
+                    if timeline.history == History::Complete {
+                        state.completed_threads.entry(id.clone()).or_insert_with(|| Arc::clone(&timeline));
+                    }
+                    state.threads.insert(id, timeline);
+                }
                 Event::Timeline(timeline) => {
                     state.timelines.insert(timeline.room.clone(), timeline);
                 }
@@ -125,6 +169,7 @@ impl Device {
                 Event::Finished { request, result } => {
                     state.finished.entry(request).or_default().push(result);
                 }
+                Event::Contacts(users) => state.contacts = users.to_vec(),
                 Event::Ignored(people) => state.ignored = people.to_vec(),
                 Event::Call(_)
                 | Event::CallFailed { .. }
@@ -145,7 +190,7 @@ impl Device {
             }
             assert!(
                 started.elapsed() < TIMEOUT,
-                "{}: esgotou o tempo esperando {what}; salas={:?}\ncomunidades={:?}",
+                "{} timed out waiting for {what}. Rooms={:?}\nCommunities={:?}",
                 self.name,
                 self.state.rooms.iter().map(|r| (&r.name, &r.kind)).collect::<Vec<_>>(),
                 self.state.communities,
@@ -162,7 +207,7 @@ impl Device {
         request
     }
 
-    /// Se o pedido já foi respondido.
+    /// Return whether this request already received a response.
     pub fn finished(&mut self, request: RequestId) -> bool {
         self.pump();
         self.state.finished.contains_key(&request)
@@ -183,7 +228,7 @@ impl Device {
         let description = format!("{command:?}");
         match self.call(command) {
             Ok(outcome) => outcome,
-            Err(failure) => panic!("{}: {description} falhou: {failure}", self.name),
+            Err(failure) => panic!("{} failed {description} with {failure}", self.name),
         }
     }
 
@@ -191,43 +236,47 @@ impl Device {
         match self.ok(command) {
             Outcome::Room(room) => room,
             Outcome::Community { id, missing } => {
-                assert!(missing.is_empty(), "canais que faltaram: {missing:?}");
+                assert!(missing.is_empty(), "missing channels {missing:?}");
                 id
             }
-            other => panic!("esperava uma sala, veio {other:?}"),
+            other => panic!("expected a room, got {other:?}"),
         }
     }
 
-    /// Todo pedido recebeu exatamente um `Finished`.
+    /// Check that every request received exactly one `Finished`.
     pub fn assert_one_reply_each(&mut self) {
         std::thread::sleep(Duration::from_millis(500));
         self.pump();
         for number in 1..=self.next {
             let replies = self.state.finished.get(&RequestId(number)).map_or(0, Vec::len);
-            assert_eq!(replies, 1, "{}: pedido {number} com {replies} respostas", self.name);
+            assert_eq!(replies, 1, "{} received {replies} responses to request {number}", self.name);
         }
     }
 
     pub fn signed_in(&mut self) -> Account {
-        self.wait("conta conectada", |state| match &state.session {
+        self.wait("account signed in", |state| match &state.session {
             Some(SessionState::SignedIn(account)) => Some(account.clone()),
             _ => None,
         })
     }
 
     pub fn online(&mut self) {
-        self.wait("conexão", |state| (state.connection == Some(Connection::Online)).then_some(()));
+        self.wait("connection", |state| (state.connection == Some(Connection::Online)).then_some(()));
     }
 }
 
 pub const PASSWORD: &str = "Senha-de-teste-123";
 
 pub fn server() -> Arc<str> {
-    std::env::var("SALVE_E2E").expect("defina SALVE_E2E=localhost:18008").into()
+    std::env::var("SALVE_E2E").expect("set SALVE_E2E=localhost:18008").into()
 }
 
 pub fn register(name: &'static str, user: &str) -> (Device, Account) {
-    let mut device = Device::start(name, &data_dir(name));
+    register_at(name, user, &data_dir(name))
+}
+
+pub fn register_at(name: &'static str, user: &str, dir: &DataDir) -> (Device, Account) {
+    let mut device = Device::start(name, dir);
     device.ok(Command::Register {
         server: server(),
         user: user.into(),
@@ -249,12 +298,12 @@ pub fn say(device: &mut Device, room: &RoomId, text: &str) {
 }
 
 pub fn see(device: &mut Device, room: &RoomId, text: &str) -> Message {
-    device.wait(&format!("mensagem {text:?}"), |state| {
+    device.wait(&format!("message {text:?}"), |state| {
         state.text(room, text).filter(|message| message.event.is_some())
     })
 }
 
-/// Outro cliente da mesma conta, falando direto com o servidor, como o Element faria.
+/// A separate client for the same account talks to the server directly, as Element would.
 pub struct Raw {
     pub token: String,
     pub user: String,
@@ -270,7 +319,7 @@ impl Raw {
         });
         let response = request("POST", "/login", "", &body);
         let token = response["access_token"].as_str().expect("token").to_owned();
-        let user = response["user_id"].as_str().expect("usuário").to_owned();
+        let user = response["user_id"].as_str().expect("user").to_owned();
         Self { token, user, sent: 0 }
     }
 
@@ -289,14 +338,18 @@ impl Raw {
 
     pub fn send(&mut self, room: &RoomId, kind: &str, content: Value) -> EventId {
         self.sent += 1;
-        let stamp = std::time::UNIX_EPOCH.elapsed().expect("relógio").as_nanos();
+        let stamp = std::time::UNIX_EPOCH.elapsed().expect("clock").as_nanos();
         let path = format!("/rooms/{}/send/{kind}/{stamp}{}", room.as_str(), self.sent);
         let response = request("PUT", &path, &self.token, &content);
-        EventId::new(response["event_id"].as_str().expect("evento"))
+        EventId::new(response["event_id"].as_str().expect("event"))
     }
 
     pub fn get(&self, path: &str) -> Value {
         request("GET", path, &self.token, &Value::Null)
+    }
+
+    pub fn get_v1(&self, path: &str) -> Value {
+        request_at("v1", "GET", path, &self.token, &Value::Null)
     }
 
     pub fn account_data(&self, room: &RoomId, kind: &str, content: &Value) {
@@ -306,12 +359,16 @@ impl Raw {
 }
 
 pub fn request(method: &str, path: &str, token: &str, body: &Value) -> Value {
-    let url = format!("http://{}/_matrix/client/v3{}", server(), path.replace('#', "%23"));
+    request_at("v3", method, path, token, body)
+}
+
+fn request_at(version: &str, method: &str, path: &str, token: &str, body: &Value) -> Value {
+    let url = format!("http://{}/_matrix/client/{version}{}", server(), path.replace('#', "%23"));
     let mut command = std::process::Command::new("curl");
     command.args(["-s", "-X", method, &url, "-H", &format!("Authorization: Bearer {token}")]);
     if !body.is_null() {
         command.args(["-d", &body.to_string()]);
     }
     let output = command.output().expect("curl");
-    serde_json::from_slice(&output.stdout).expect("JSON do servidor")
+    serde_json::from_slice(&output.stdout).expect("JSON from the server")
 }

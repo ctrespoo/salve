@@ -1,4 +1,4 @@
-//! Sessão conectada: cliente, sincronização, tarefas de fundo e o registro salvo no cofre.
+//! Connected session including the client, sync, background tasks and saved credentials.
 
 use crate::{
     OAuthRedirect,
@@ -25,8 +25,8 @@ use matrix_sdk::{
 };
 use matrix_sdk_ui::{room_list_service, sync_service, sync_service::SyncService};
 use salve_api::{
-    Account, Connection, DeviceId, Event, Failure, FailureKind, MediaId, Membership, RoomId, SessionState,
-    UserId,
+    Account, AccountManagement, Connection, DeviceId, Event, Failure, FailureKind, MediaId, Membership,
+    RoomId, SessionState, UserId,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,14 +43,20 @@ use tokio::sync::{
 
 const RECORD_KEY: &str = "session";
 
-/// O que é preciso para reabrir a conta sem rede.
+/// Data needed to reopen the account offline.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub(crate) store: StoreRef,
     pub(crate) homeserver: String,
-    /// Versão da sincronização moderna descoberta no provedor (MSC4186).
+    /// Sliding sync version advertised by the provider (MSC4186).
     pub(crate) sliding_stable: bool,
     pub(crate) auth: Auth,
+    /// Last own profile name returned by the account endpoint. Earlier
+    /// installations have no value until the next successful connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) display_name: Option<String>,
+    #[serde(default)]
+    pub(crate) availability: salve_api::Availability,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -59,7 +65,7 @@ pub(crate) enum Auth {
     Browser(Box<OAuthSession>),
 }
 
-/// Banco local de uma conta: nome sorteado e a senha que o cifra.
+/// Local account store with a random database name and encryption passphrase.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct StoreRef {
     name: String,
@@ -72,41 +78,61 @@ impl StoreRef {
     }
 }
 
-fn random_hex<const N: usize>() -> Result<String> {
+pub(crate) fn random_hex<const N: usize>() -> Result<String> {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).map_err(error::unexpected)?;
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 pub(crate) enum Server<'a> {
-    /// Digitado pela pessoa: nome do servidor ou endereço.
+    /// Server name or URL entered by the user.
     Typed(&'a str),
-    /// Endereço e versão já descobertos, guardados no registro.
+    /// Previously discovered server URL and sync version.
     Known { url: &'a str, sliding_stable: bool },
 }
 
-/// Cria o cliente. Sem `store`, tudo fica em memória (descoberta e cadastro).
+/// Build the client. Without `store`, use in-memory storage for discovery and registration.
 pub(crate) async fn build_client(ctx: &Ctx, server: Server<'_>, store: Option<&StoreRef>) -> Result<Client> {
     let builder = Client::builder()
         .handle_refresh_tokens()
-        // Sem limite, um provedor com erro 5xx deixaria o pedido sem resposta para sempre.
+        .with_threading_support(matrix_sdk::ThreadingSupport::Enabled { with_subscriptions: false })
+        // Limit retries so persistent 5xx responses cannot keep a command pending forever.
         .request_config(RequestConfig::new().retry_limit(3))
         .with_encryption_settings(EncryptionSettings {
             auto_enable_cross_signing: true,
             auto_enable_backups: true,
             backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
         });
+    let address = provider_address(match server {
+        Server::Typed(input) => input,
+        Server::Known { url, .. } => url,
+    })?;
+    let local_http = address.scheme() == "http";
+    #[cfg(not(target_family = "wasm"))]
+    let builder = if local_http {
+        builder
+    } else {
+        // Cover redirects and discovery as well as authenticated requests.
+        // Keep the SDK's timeouts and HTTP/2 liveness checks.
+        let http = matrix_sdk::reqwest::Client::builder()
+            .user_agent("matrix-rust-sdk")
+            .https_only(true)
+            .min_tls_version(matrix_sdk::reqwest::tls::Version::TLS_1_2)
+            .timeout(Duration::from_secs(30))
+            .http2_keep_alive_interval(Duration::from_secs(10))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true)
+            .build()
+            .map_err(error::unexpected)?;
+        builder.http_client(http)
+    };
     let builder = match server {
-        Server::Typed(input) => {
-            let input = input.trim();
-            let input = if is_loopback(input) { format!("http://{input}") } else { input.to_owned() };
-            builder
-                .server_name_or_homeserver_url(input)
-                .sliding_sync_version_builder(VersionBuilder::Discover)
-        }
-        Server::Known { url, sliding_stable } => {
+        Server::Typed(_) => builder
+            .server_name_or_homeserver_url(address.as_str())
+            .sliding_sync_version_builder(VersionBuilder::Discover),
+        Server::Known { sliding_stable, .. } => {
             let version = if sliding_stable { VersionBuilder::Stable } else { VersionBuilder::Unstable };
-            builder.homeserver_url(url).sliding_sync_version_builder(version)
+            builder.homeserver_url(address.as_str()).sliding_sync_version_builder(version)
         }
     };
     #[cfg(not(target_family = "wasm"))]
@@ -122,14 +148,58 @@ pub(crate) async fn build_client(ctx: &Ctx, server: Server<'_>, store: Option<&S
         ),
         None => builder,
     };
-    builder.build().await.map_err(build_failure)
+    let client = builder.build().await.map_err(build_failure)?;
+    // The well-known document may delegate to another homeserver. Check
+    // that destination before using the client for login or session restore.
+    validate_provider(&client.homeserver(), local_http)?;
+    Ok(client)
 }
 
-/// Servidores de desenvolvimento na própria máquina não têm TLS. O nome precisa ser exato:
-/// `localhost.exemplo.org` não pode receber a senha em texto aberto.
+fn invalid_address() -> Failure {
+    Failure::new(FailureKind::InvalidProviderUrl, "Expected a Matrix server name or HTTPS address")
+}
+
+fn provider_address(value: &str) -> Result<url::Url> {
+    let input = value.trim();
+    if input.is_empty() || input.contains(['\\', '@']) || input.chars().any(char::is_whitespace) {
+        return Err(invalid_address());
+    }
+    let address = if input.contains("://") {
+        url::Url::parse(input)
+    } else if is_loopback(input.trim_end_matches('/')) {
+        url::Url::parse(&format!("http://{input}"))
+    } else {
+        url::Url::parse(&format!("https://{input}"))
+    }
+    .map_err(|_| invalid_address())?;
+    validate_provider(&address, true)?;
+    Ok(address)
+}
+
+fn validate_provider(address: &url::Url, local_http: bool) -> Result<()> {
+    if !safe_management_url(address)
+        || address.query().is_some()
+        || address.fragment().is_some()
+        || !local_http && address.scheme() != "https"
+    {
+        return Err(invalid_address());
+    }
+    Ok(())
+}
+
+/// Local development servers can use HTTP. Match loopback exactly to prevent lookalikes such as
+/// `localhost.example.org` from receiving passwords over an insecure connection.
 fn is_loopback(server: &str) -> bool {
     let (host, port) = server.split_once(':').unwrap_or((server, ""));
     matches!(host, "localhost" | "127.0.0.1") && port.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn safe_management_url(url: &url::Url) -> bool {
+    url.username().is_empty()
+        && url.password().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| url.scheme() == "https" || url.scheme() == "http" && is_loopback(host))
 }
 
 fn build_failure(error: matrix_sdk::ClientBuildError) -> Failure {
@@ -146,7 +216,7 @@ fn build_failure(error: matrix_sdk::ClientBuildError) -> Failure {
     Failure::new(kind, error.to_string())
 }
 
-/// Apaga o banco local. Um arquivo ainda aberto fica para [`remove_orphan_stores`].
+/// Delete the local store. [`remove_orphan_stores`] retries files that are still open.
 pub(crate) async fn wipe_store(ctx: &Ctx, store: &StoreRef) {
     #[cfg(not(target_family = "wasm"))]
     {
@@ -158,7 +228,7 @@ pub(crate) async fn wipe_store(ctx: &Ctx, store: &StoreRef) {
                 Err(_) => sleep(Duration::from_millis(200)).await,
             }
         }
-        log::warn!("o banco local será apagado na próxima abertura");
+        log::warn!("Local database removal deferred until next launch");
     }
     #[cfg(target_family = "wasm")]
     crate::runtime::browser::delete_databases(
@@ -167,7 +237,7 @@ pub(crate) async fn wipe_store(ctx: &Ctx, store: &StoreRef) {
     );
 }
 
-/// Remove bancos de contas que já saíram ou de entradas canceladas.
+/// Remove stores left behind by sign-outs or cancelled sign-ins.
 pub(crate) fn remove_orphan_stores(ctx: &Ctx, keep: Option<&StoreRef>) {
     #[cfg(not(target_family = "wasm"))]
     {
@@ -179,7 +249,7 @@ pub(crate) fn remove_orphan_stores(ctx: &Ctx, keep: Option<&StoreRef>) {
                 && keep.is_none_or(|store| store.name != name)
                 && let Err(error) = std::fs::remove_dir_all(entry.path())
             {
-                log::warn!("banco antigo não apagado: {error}");
+                log::warn!(error:? = error; "Could not remove previous database");
             }
         }
     }
@@ -191,14 +261,14 @@ pub(crate) fn remove_orphan_stores(ctx: &Ctx, keep: Option<&StoreRef>) {
     }
 }
 
-/// `Ok(None)`: não há conta salva.
+/// Return `Ok(None)` when there is no saved account.
 pub(crate) fn read_record(ctx: &Ctx) -> Result<Option<Record>> {
     let Some(json) = ctx.config.secrets.get(RECORD_KEY).map_err(error::storage)? else { return Ok(None) };
     serde_json::from_str(&json).map(Some).map_err(error::storage)
 }
 
-/// Antes de uma conta nova substituir uma ilegível: a cópia do segredo e os bancos são guardados
-/// sob outro nome, fora do alcance de [`remove_orphan_stores`].
+/// Before replacing an unreadable account, move the backed-up secret and databases out of the scope of
+/// [`remove_orphan_stores`].
 pub(crate) fn preserve_unreadable(ctx: &Ctx) {
     if !ctx.unreadable_record.replace(false) {
         return;
@@ -212,7 +282,7 @@ pub(crate) fn preserve_unreadable(ctx: &Ctx) {
             let Some(name) = name.to_str().filter(|name| name.starts_with("account-")) else { continue };
             let kept = ctx.config.data_dir.join(format!("preservado-{name}"));
             if let Err(error) = std::fs::rename(entry.path(), kept) {
-                log::warn!("banco não preservado: {error}");
+                log::warn!(error:? = error; "Could not retain database");
             }
         }
     }
@@ -252,42 +322,61 @@ pub(crate) struct Session {
     record: RefCell<Record>,
     tasks: RefCell<Vec<AbortHandle>>,
     pub(crate) timelines: Timelines,
+    pub(crate) delivered: crate::delivery::Receipts,
+    pub(crate) acknowledgements: RefCell<crate::delivery::Outgoing>,
+    pub(crate) privacy: Rc<Cell<salve_api::ChatPrivacy>>,
     pub(crate) members: RefCell<HashMap<OwnedRoomId, AbortHandle>>,
     pub(crate) media: MediaRegistry,
-    /// Avisa o laço dos retratos de salas e comunidades.
+    pub(crate) image_spaces: tokio::sync::OnceCell<matrix_sdk_ui::spaces::SpaceService>,
+    /// Wake the room and community snapshot loop.
     pub(crate) rooms_dirty: UnboundedSender<Option<OwnedRoomId>>,
     pub(crate) security_dirty: UnboundedSender<()>,
+    pub(crate) device_challenge: RefCell<Option<crate::account::DeviceChallenge>>,
     pub(crate) verifications: security::Verifications,
     pub(crate) online: Cell<bool>,
-    /// Encerrada: pedidos ainda em andamento não podem criar tarefas nem publicar a conta.
+    /// A closed session must reject new tasks and suppress account updates from in-flight requests.
     pub(crate) closed: Cell<bool>,
+    pub(crate) bookmark_updates: futures_util::lock::Mutex<()>,
+    pub(crate) contact_updates: futures_util::lock::Mutex<()>,
+    pub(crate) organizing: Cell<bool>,
     pub(crate) send_order: futures_util::lock::Mutex<()>,
-    /// Uma conversa privada é aberta por vez; guarda as criadas antes de o `m.direct` voltar do
-    /// servidor, para um segundo clique não criar outra.
+    /// Serialize direct chat creation. Remember new rooms until `m.direct` syncs to keep a second click
+    /// from creating duplicates.
     pub(crate) directs: futures_util::lock::Mutex<HashMap<OwnedUserId, OwnedRoomId>>,
-    /// Com quem é a conversa privada que o `m.direct` ainda não conta: criada ou aceita agora.
+    /// Peer of a newly created or accepted direct chat still missing from `m.direct`.
     pub(crate) direct_hints: RefCell<HashMap<OwnedRoomId, OwnedUserId>>,
-    /// Criações em andamento: até terminarem não se sabe o que são as salas que aparecem.
+    /// Rooms may appear before their creation requests finish and establish their type.
     pub(crate) creating: Cell<u32>,
-    /// Canais criados que ainda não constam na comunidade.
+    /// Newly created channels awaiting a link from their community.
     pub(crate) unlisted: RefCell<HashSet<OwnedRoomId>>,
     pub(crate) waiters: queue::Waiters,
-    /// Salas com a fila parada depois de um erro passageiro, à espera do reenvio.
+    /// Queues paused by transient failures and waiting for retry.
     pub(crate) stopped: RefCell<HashSet<OwnedRoomId>>,
-    /// Convites de comunidade aceitos que ainda não têm o que mostrar: seguem como convite.
+    /// Keep accepted community invites visible until there is something to show.
     pub(crate) joining: RefCell<HashMap<OwnedRoomId, Membership>>,
-    /// Salas e comunidades que a interface já recebeu como suas.
+    /// Rooms and communities already presented to the UI as joined.
     pub(crate) listed: watch::Sender<HashSet<RoomId>>,
-    /// Só mensagens a partir daqui geram aviso.
+    /// Only messages received after this point trigger alerts.
     pub(crate) started: MilliSecondsSinceUnixEpoch,
     pub(crate) presence: Presences,
     pub(crate) ignored: RefCell<BTreeSet<OwnedUserId>>,
-    /// Um pedido de ignorar por vez.
+    /// Serialize updates to the ignored user list.
     pub(crate) ignoring: futures_util::lock::Mutex<()>,
-    pub(crate) search_edits: RefCell<HashMap<OwnedRoomId, search::Edits>>,
+    pub(crate) searches: RefCell<search::Searches>,
+    pub(crate) draft_updates: tokio::sync::Mutex<()>,
+}
+
+#[derive(Clone, Copy)]
+enum ProfileSource {
+    Local,
+    Provider,
 }
 
 impl Session {
+    pub(crate) fn password_login(&self) -> bool {
+        matches!(self.record.borrow().auth, Auth::Password(_))
+    }
+
     pub(crate) fn emit(&self, event: Event) {
         let _ = self.events.unbounded_send(event);
     }
@@ -301,7 +390,7 @@ impl Session {
     }
 
     pub(crate) fn own_user(&self) -> Result<&matrix_sdk::ruma::UserId> {
-        self.client.user_id().ok_or_else(|| Failure::new(FailureKind::SessionExpired, "conta desconectada"))
+        self.client.user_id().ok_or_else(|| Failure::new(FailureKind::SessionExpired, "Signed out"))
     }
 
     pub(crate) fn abort_tasks(&self) {
@@ -325,52 +414,89 @@ impl Session {
         }
     }
 
+    pub(crate) fn save_availability(&self, ctx: &Ctx, mode: salve_api::Availability) -> Result<()> {
+        let mut record = self.record.borrow_mut();
+        if record.availability == mode {
+            return Ok(());
+        }
+        let previous = std::mem::replace(&mut record.availability, mode);
+        if let Err(failure) = write_record(ctx, &record) {
+            record.availability = previous;
+            return Err(failure);
+        }
+        Ok(())
+    }
+
     pub(crate) fn is_ignored(&self, user: &matrix_sdk::ruma::UserId) -> bool {
         self.ignored.borrow().contains(user)
     }
 
-    pub(crate) async fn account(&self) -> Result<Account> {
+    async fn account(&self, ctx: &Ctx, source: ProfileSource) -> Result<Account> {
         let user_id = self.own_user()?;
         let device_id = self
             .client
             .device_id()
-            .ok_or_else(|| Failure::new(FailureKind::SessionExpired, "conta sem aparelho"))?;
+            .ok_or_else(|| Failure::new(FailureKind::SessionExpired, "Missing account device"))?;
         let account = self.client.account();
-        // Sem rede ficam os dados guardados no banco local.
-        let name = match timeout(account.get_display_name(), Duration::from_secs(5)).await {
-            Ok(Ok(name)) => name,
-            _ => None,
+        // A restored session can paint immediately, even on a slow network.
+        // Never use a name from an arbitrary room as this account's profile.
+        let cached_name = || self.record.borrow().display_name.clone();
+        let (name, avatar) = match source {
+            ProfileSource::Local => (cached_name(), account.get_cached_avatar_url().await.ok().flatten()),
+            ProfileSource::Provider => {
+                let name = match timeout(account.get_display_name(), Duration::from_secs(5)).await {
+                    Ok(Ok(name)) => {
+                        let mut record = self.record.borrow_mut();
+                        if !self.closed.get()
+                            && record.display_name != name
+                            && name.as_ref().is_none_or(|v| v.len() <= 1024)
+                        {
+                            record.display_name.clone_from(&name);
+                            if let Err(error) = write_record(ctx, &record) {
+                                log::warn!(error:? = error; "Could not save the account display name");
+                            }
+                        }
+                        name
+                    }
+                    _ => cached_name(),
+                };
+                let avatar = match timeout(account.get_avatar_url(), Duration::from_secs(5)).await {
+                    Ok(Ok(url)) => url,
+                    _ => account.get_cached_avatar_url().await.ok().flatten(),
+                };
+                (name, avatar)
+            }
         };
         let name = name.unwrap_or_else(|| user_id.localpart().to_owned());
-        let avatar = match timeout(account.get_avatar_url(), Duration::from_secs(5)).await {
-            Ok(Ok(url)) => url,
-            _ => account.get_cached_avatar_url().await.ok().flatten(),
-        };
-        let manage_url = match self.record.borrow().auth {
-            Auth::Password(_) => false,
-            Auth::Browser(_) => true,
-        };
-        let manage_url = if manage_url {
-            let metadata = self.client.oauth().cached_server_metadata().await.ok();
-            metadata.and_then(|metadata| metadata.account_management_uri).map(|url| Arc::from(url.as_str()))
+        let management = if self.password_login() {
+            AccountManagement::InApp
         } else {
-            None
+            let metadata = self.client.oauth().cached_server_metadata().await.ok();
+            let url = metadata
+                .and_then(|metadata| metadata.account_management_uri)
+                .filter(safe_management_url)
+                .map(|url| Arc::from(url.as_str()));
+            AccountManagement::Provider { url }
         };
         Ok(Account {
             user_id: UserId::new(user_id.as_str()),
             device_id: DeviceId::new(device_id.as_str()),
             display_name: name.into(),
             avatar: avatar.map(|url| self.media.avatar(&url)),
-            manage_url,
+            management,
         })
     }
 
-    pub(crate) async fn publish_account(&self) {
-        match self.account().await {
-            // A conta pode ter saído enquanto o perfil era consultado.
+    pub(crate) async fn refresh_account(&self, ctx: &Ctx) {
+        self.publish_account(ctx, ProfileSource::Provider).await;
+    }
+
+    async fn publish_account(&self, ctx: &Ctx, source: ProfileSource) {
+        match self.account(ctx, source).await {
+            // Sign-out may have occurred during profile lookup.
             Ok(_) if self.closed.get() => {}
             Ok(account) => self.emit(Event::Session(SessionState::SignedIn(account))),
-            Err(failure) => log::warn!("conta indisponível: {failure}"),
+            Err(failure) => log::warn!(error:? = failure; "Account unavailable"),
         }
     }
 
@@ -387,13 +513,13 @@ impl Session {
         if let Some(auth) = updated {
             record.auth = auth;
             if let Err(failure) = write_record(ctx, &record) {
-                log::warn!("tokens renovados não foram salvos: {failure}");
+                log::warn!(error:? = failure; "Could not persist renewed credentials");
             }
         }
     }
 }
 
-/// Salva o registro, liga a sincronização e publica os primeiros retratos.
+/// Save credentials, start sync and publish the initial snapshots.
 pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fresh: bool) -> Result<()> {
     write_record(ctx, &record)?;
     client.send_queue().enable_upload_progress(true);
@@ -402,7 +528,10 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
 
     let (rooms_dirty, rooms_changes) = mpsc::unbounded();
     let (security_dirty, security_changes) = mpsc::unbounded();
-    let (presence, pokes) = Presences::new();
+    let mode = record.availability;
+    let (presence, receivers) = Presences::new(mode);
+    presence::prepare(&client, mode).await?;
+    let delivered = crate::delivery::Receipts::restore(&client, &record.store.passphrase).await;
     let session = Rc::new(Session {
         client,
         sync,
@@ -410,13 +539,21 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
         record: RefCell::new(record),
         tasks: RefCell::default(),
         timelines: Timelines::default(),
+        delivered,
+        acknowledgements: Default::default(),
+        privacy: Rc::clone(&ctx.privacy),
         members: RefCell::default(),
         media: MediaRegistry::default(),
+        image_spaces: Default::default(),
         rooms_dirty,
         security_dirty,
+        device_challenge: RefCell::default(),
         verifications: security::Verifications::default(),
         online: Cell::new(false),
         closed: Cell::new(false),
+        bookmark_updates: Default::default(),
+        contact_updates: Default::default(),
+        organizing: Cell::new(false),
         send_order: Default::default(),
         directs: Default::default(),
         direct_hints: RefCell::default(),
@@ -430,37 +567,40 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
         presence,
         ignored: RefCell::default(),
         ignoring: Default::default(),
-        search_edits: RefCell::default(),
+        searches: RefCell::default(),
+        draft_updates: Default::default(),
     });
     ctx.set_session(Rc::clone(&session));
-    // Antes de qualquer pedido à rede: um token renovado aqui precisa ser salvo.
+    // Subscribe before the first network request to persist any token refresh.
     let session_changes = session.client.subscribe_to_session_changes();
     ctx.emit(Event::Connection(Connection::Connecting));
-    session.publish_account().await;
+    session.publish_account(ctx, if fresh { ProfileSource::Provider } else { ProfileSource::Local }).await;
 
-    // Os assinantes são criados antes do primeiro sync para nada se perder.
+    // Install subscribers before the first sync to avoid missing updates.
     notify::listen(ctx, &session);
     ctx.calls.attach(&session);
     security::watch(ctx, &session, security_changes);
     rooms::watch(ctx, &session, rooms_changes);
     people::watch_ignored(ctx, &session).await;
-    presence::watch(ctx, &session, pokes);
+    crate::contacts::watch(ctx, &session).await;
+    crate::typing::listen(ctx, &session);
+    presence::watch(ctx, &session, receivers);
     session.spawn(ctx, watch_session_changes(Rc::clone(ctx), Rc::clone(&session), session_changes));
     let updates = session.client.send_queue().subscribe();
     session.spawn(ctx, queue::watch(Rc::clone(&session), updates));
-    session.spawn(ctx, watch_connection(Rc::clone(&session), fresh));
+    session.spawn(ctx, watch_connection(Rc::clone(ctx), Rc::clone(&session), fresh));
     session.sync.start().await;
 
     let queue = session.client.send_queue();
     queue.respawn_tasks_for_rooms_with_unsent_requests().await;
-    // Saíram da conta durante a ativação: nada pode continuar rodando.
+    // Sign-out during activation must stop the new tasks as well.
     if session.closed.get() {
         session.sync.stop().await;
     }
     Ok(())
 }
 
-async fn watch_connection(session: Rc<Session>, fresh: bool) {
+async fn watch_connection(ctx: Rc<Ctx>, session: Rc<Session>, fresh: bool) {
     let states = session.sync.state();
     let list_states = session.sync.room_list_service().state();
     let mut state = states.get();
@@ -494,7 +634,7 @@ async fn watch_connection(session: Rc<Session>, fresh: bool) {
                 session.stopped.borrow_mut().clear();
                 let _ = session.rooms_dirty.unbounded_send(None);
                 let _ = session.security_dirty.unbounded_send(());
-                session.publish_account().await;
+                session.refresh_account(&ctx).await;
             }
             session.timelines.refresh();
         }
@@ -521,9 +661,9 @@ async fn watch_session_changes(ctx: Rc<Ctx>, session: Rc<Session>, mut changes: 
             Ok(SessionChange::TokensRefreshed) => session.persist(&ctx),
             Ok(SessionChange::UnknownToken(_)) => {
                 let owner = Rc::clone(&ctx);
-                // Em tarefa própria: encerrar a sessão aborta esta.
+                // Use a separate task because ending the session aborts this one.
                 ctx.spawn(async move {
-                    let reason = Failure::new(FailureKind::SessionExpired, "token recusado");
+                    let reason = Failure::new(FailureKind::SessionExpired, "Token rejected");
                     end(&owner, Some(reason), false).await;
                 });
                 return;
@@ -534,19 +674,19 @@ async fn watch_session_changes(ctx: Rc<Ctx>, session: Rc<Session>, mut changes: 
     }
 }
 
-/// Encerra a conta neste aparelho. `logout` também invalida o token no provedor.
+/// Sign out on this device. With `logout`, also revoke the token at the provider.
 pub(crate) async fn end(ctx: &Rc<Ctx>, reason: Option<Failure>, logout: bool) {
     let Some(session) = ctx.take_session() else { return };
-    // Antes de o token deixar de valer.
+    // Complete this step before invalidating the token.
     ctx.calls.detach().await;
     session.shutdown().await;
-    // Apagado antes da rede: uma entrada nova durante o logout não pode perder o registro dela.
+    // Clear the record before network I/O to avoid deleting a new session established during sign-out.
     let store = session.record.borrow().store.clone();
     forget_record(ctx);
     if logout {
         let result = timeout(session.client.logout().into_future(), Duration::from_secs(10)).await;
         if !matches!(result, Ok(Ok(()))) {
-            log::warn!("o provedor não confirmou a saída");
+            log::warn!("Provider did not confirm sign-out");
         }
     }
     drop(session);
@@ -556,7 +696,7 @@ pub(crate) async fn end(ctx: &Rc<Ctx>, reason: Option<Failure>, logout: bool) {
     ctx.emit(Event::Session(SessionState::SignedOut { reason }));
 }
 
-/// Endereço de retorno da autorização na Web.
+/// Web authorization callback URL.
 pub(crate) fn page_redirect(redirect: &OAuthRedirect) -> Option<&url::Url> {
     match redirect {
         OAuthRedirect::Loopback => None,
@@ -566,7 +706,49 @@ pub(crate) fn page_redirect(redirect: &OAuthRedirect) -> Option<&url::Url> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_loopback;
+    use super::{is_loopback, provider_address, safe_management_url, validate_provider};
+
+    #[test]
+    fn provider_addresses_require_tls_and_cannot_downgrade_during_discovery() {
+        for value in ["example.org", "example.org:8448", "https://example.org/matrix/"] {
+            let address = provider_address(value).unwrap();
+            assert_eq!(address.scheme(), "https");
+            assert!(validate_provider(&address, false).is_ok());
+        }
+        for value in ["localhost:18008", "http://127.0.0.1:18008"] {
+            let address = provider_address(value).unwrap();
+            assert_eq!(address.scheme(), "http");
+            assert!(validate_provider(&address, false).is_err());
+        }
+        for value in [
+            "http://example.org",
+            "http://localhost.example.org",
+            "https://u:p@example.org",
+            "localhost:18008@example.org",
+            "bad provider",
+            "ftp://example.org",
+            "https://example.org/#login",
+            "example.org?access_token=placeholder",
+        ] {
+            assert!(provider_address(value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn management_links_only_allow_web_pages_without_embedded_credentials() {
+        let accepted = |value| safe_management_url(&url::Url::parse(value).unwrap());
+        assert!(accepted("https://accounts.example.org/sessions"));
+        assert!(accepted("http://localhost:18090/account"));
+        for value in [
+            "javascript:alert(0)",
+            "file:///a",
+            "http://example.org/account",
+            "http://localhost.example.org",
+            "https://a@example.org/",
+        ] {
+            assert!(!accepted(value), "{value}");
+        }
+    }
 
     #[test]
     fn only_the_exact_local_hosts_skip_tls() {

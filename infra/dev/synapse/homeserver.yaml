@@ -1,5 +1,5 @@
-# Synapse de desenvolvimento. Nunca exponha esta configuração: segredos fixos, sem limites.
-# server_name é o nome do contêiner para o lk-jwt-service alcançar a federação pela rede interna.
+# Local Synapse only. Never expose this configuration with fixed secrets and relaxed limits.
+# Use the container name as server_name so lk-jwt-service can reach federation internally.
 server_name: "salve-dev-core-synapse:8448"
 public_baseurl: "http://localhost:18008/"
 pid_file: /tmp/hs.pid
@@ -29,8 +29,14 @@ enable_registration_without_verification: true
 registration_shared_secret: "salve-dev-shared"
 max_upload_size: 10M
 user_directory: {enabled: true, search_all_users: true}
+# Allow only the local discovery test's fixture accounts and room aliases.
+room_list_publication_rules:
+  - user_id: '@host*:salve-dev-core-synapse:8448'
+    alias: '#garden*:salve-dev-core-synapse:8448'
+    action: allow
+  - action: deny
 serve_server_wellknown: true
-# MatrixRTC: eventos atrasados, resumo de salas, estado no /sync e o SFU anunciado.
+# MatrixRTC delayed events, room summaries, state in /sync and advertised SFU.
 max_event_delay_duration: 24h
 app_service_config_files: [/jwt/registration.yaml]
 experimental_features:

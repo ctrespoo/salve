@@ -1,27 +1,27 @@
 use salve_api::{
-    CallQuality, Failure, MediaDeviceId, MediaDevices, ShareAudio, SharePicker, ShareSourceId, ShareState,
-    TrackId, VideoOutput,
+    CallQuality, Failure, MediaDeviceId, MediaDevices, MicrophoneProcessing, ShareAudio, SharePicker,
+    ShareSourceId, ShareState, TrackId, VideoOutput,
 };
 use std::{rc::Rc, sync::Arc};
 
-/// Nome, escolhido por quem usa o motor, para uma conexão com um SFU (por exemplo, a URL dele).
+/// Caller-assigned identifier for an SFU connection, such as its URL.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ConnectionId(pub Arc<str>);
 
-/// Identidade do participante no SFU: a que vem no token e a que recebe as chaves E2EE.
+/// SFU participant identity from the token. Also identifies the recipient of E2EE keys.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ParticipantId(pub Arc<str>);
 
-/// Dados para entrar em um SFU. Uma chamada tem uma conexão por SFU em uso.
+/// Parameters for joining an SFU. A call has one connection per active SFU.
 #[derive(Clone)]
 pub struct Connect {
     pub connection: ConnectionId,
-    /// Endereço `ws://` ou `wss://`.
+    /// A `ws://` or `wss://` URL.
     pub url: String,
     pub token: String,
-    /// `true` só no SFU em que este aparelho publica. Há no máximo um por vez.
+    /// True only for the single SFU where this device publishes.
     pub publish: bool,
-    /// Cifra o que envia e decifra o que recebe com as chaves de [`CallEngine::set_key`].
+    /// Encrypt and decrypt media with keys supplied via [`CallEngine::set_key`].
     pub encrypted: bool,
 }
 
@@ -33,8 +33,8 @@ pub enum TrackSource {
     ScreenAudio,
 }
 
-/// Tópico do aviso entre aparelhos do Salve: um byte, 1 para quem deixou de ouvir. Um segundo byte pede
-/// a resposta de quem também deixou.
+/// Topic for the Salve deafen signal. The first byte is 1 for deafened. A second byte asks other deafened
+/// devices to reply.
 #[cfg(windows)]
 pub(crate) const STATE_TOPIC: &str = "salve.state";
 
@@ -43,14 +43,14 @@ pub enum EngineEvent {
     Connected(ConnectionId),
     Reconnecting(ConnectionId),
     Reconnected(ConnectionId),
-    /// A conexão acabou. `failure` é `None` quando foi pedida.
+    /// The connection ended. An intentional disconnect has `failure` set to `None`.
     Disconnected {
         connection: ConnectionId,
         failure: Option<Failure>,
-        /// O SFU derrubou esta conexão porque outra entrou com a mesma identidade.
+        /// The SFU disconnected this client when another client joined with the same identity.
         duplicate: bool,
     },
-    /// Quem já estava no SFU é anunciado antes de [`EngineEvent::Connected`].
+    /// Report existing SFU participants before [`EngineEvent::Connected`].
     ParticipantJoined {
         connection: ConnectionId,
         participant: ParticipantId,
@@ -59,9 +59,9 @@ pub enum EngineEvent {
         connection: ConnectionId,
         participant: ParticipantId,
     },
-    /// Faixa remota anunciada. Microfone e câmera são recebidos sozinhos; tela e áudio da tela
-    /// só depois de [`CallEngine::set_watching`]. Em conexão cifrada, uma faixa com
-    /// `encrypted: false` nunca é recebida.
+    /// Remote track announcement. Subscribe to microphone and camera automatically. Screen and system audio
+    /// require [`CallEngine::set_watching`]. Never subscribe to a cleartext track on an encrypted
+    /// connection.
     TrackPublished {
         connection: ConnectionId,
         participant: ParticipantId,
@@ -82,71 +82,79 @@ pub enum EngineEvent {
         source: TrackSource,
         muted: bool,
     },
-    /// Todos os que estão falando agora, inclusive este aparelho.
+    /// Server estimate used only while a microphone has no local level meter.
     Speaking(Arc<[ParticipantId]>),
+    /// A level transition from the local mic (no track ID) or a decoded remote mic.
+    /// An unavailable meter restores the server fallback until the next measurement.
+    VoiceActivity {
+        track: Option<TrackId>,
+        active: Option<bool>,
+    },
     Quality(CallQuality),
-    /// Falta a chave para decifrar o que este participante envia.
+    /// No key is available to decrypt media from this participant.
     MissingKey(ParticipantId),
-    /// A chave que faltava chegou.
+    /// The missing key arrived.
     KeyRecovered(ParticipantId),
-    /// Outro aparelho do Salve deixou de ouvir, ou voltou. Vai só pelo SFU.
+    /// Another Salve device changed its deafen state. Sent only over the SFU.
     Deafened {
         participant: ParticipantId,
         deafened: bool,
     },
-    /// Estado real do próprio microfone.
+    /// Actual state of this device's microphone.
     Microphone(bool),
-    /// A própria câmera: a faixa serve para mostrar a prévia.
+    /// Local camera track for preview.
     Camera(Option<TrackId>),
-    /// Uma queda deixa [`ShareState::Interrupted`] sem encerrar a captura, que é publicada de novo
-    /// quando a conexão volta. [`CallEngine::leave`] encerra.
+    /// A network drop sets [`ShareState::Interrupted`] and keeps capture running for republication on
+    /// reconnect. [`CallEngine::leave`] stops capture.
     Share(ShareState),
     SharePicker(SharePicker),
     Devices(MediaDevices),
-    /// Falha que não derruba a chamada (captura negada, janela fechada, aparelho sumiu).
+    /// A recoverable error such as denied capture, a closed window or a disconnected device.
     Problem(Failure),
 }
 
-/// Pedidos ao motor. Nenhum bloqueia; o resultado chega como [`EngineEvent`].
+/// Send nonblocking engine requests. Observe results via [`EngineEvent`].
 ///
-/// Na Web, [`CallEngine::start_share`], [`CallEngine::set_camera`] e
-/// [`CallEngine::set_microphone`] precisam ser chamados dentro do gesto da pessoa.
+/// On the Web, invoke [`CallEngine::start_share`], [`CallEngine::set_camera`] and
+/// [`CallEngine::set_microphone`] during a user gesture.
 pub trait CallEngine {
     fn connect(&self, connect: Connect);
     fn disconnect(&self, connection: &ConnectionId);
-    /// Sai de todos os SFUs, para as capturas e esquece as chaves.
+    /// Leave all SFUs, stop capture and forget media keys.
     fn leave(&self);
 
-    /// Guarda a chave (32 bytes aleatórios) de um participante, própria ou alheia, sem mudar o
-    /// índice usado no envio. Pode ser chamado antes de conectar.
+    /// Store a participant's 32 random key bytes without changing the sending index. Accept local and
+    /// remote keys even before connecting.
     fn set_key(&self, participant: &ParticipantId, index: u8, key: &[u8]);
-    /// Passa a cifrar o que este aparelho publica, agora e depois, com a chave deste índice.
+    /// Use the key at this index for current and future local publications.
     fn use_sender_key(&self, index: u8);
 
     fn set_microphone(&self, on: bool);
+    /// Change only microphone input filters. Never opens a microphone or unmutes a track.
+    fn set_microphone_processing(&self, options: MicrophoneProcessing);
     fn set_camera(&self, on: bool);
-    /// Silencia tudo que se ouve dos outros e avisa os demais pelo SFU. Não mexe no microfone.
+    /// Silence remote audio and notify other participants via the SFU. Leave microphone state unchanged.
     fn set_deafened(&self, deafened: bool);
 
-    /// Responde com [`EngineEvent::SharePicker`] (mais de uma vez: a lista e depois miniaturas).
+    /// Emits [`EngineEvent::SharePicker`] for the source list and subsequent thumbnails.
     fn refresh_share_sources(&self);
-    /// `source` é `None` quando o navegador mostra o próprio seletor.
+    /// Use `None` for `source` when the browser provides a picker.
     fn start_share(&self, source: Option<&ShareSourceId>, audio: ShareAudio);
     fn stop_share(&self);
 
-    /// Passa a receber (ou deixa de receber) a tela de quem publica esta faixa, com o áudio dela.
+    /// Start or stop receiving this publisher's screen and its audio.
     fn set_watching(&self, track: &TrackId, watching: bool);
-    /// 100 é o volume original.
+    /// A volume of 100 preserves the original level.
     fn set_participant_volume(&self, participant: &ParticipantId, percent: u16);
     fn set_share_volume(&self, participant: &ParticipantId, percent: u16);
 
-    /// Responde com [`EngineEvent::Devices`].
+    /// Responds with [`EngineEvent::Devices`].
     fn refresh_devices(&self);
-    /// `None` volta ao padrão do sistema. Vale agora e nas próximas chamadas.
+    /// Use `None` for the system default. Applies to this call and future calls.
     fn select_microphone(&self, device: Option<&MediaDeviceId>);
     fn select_speaker(&self, device: Option<&MediaDeviceId>);
     fn select_camera(&self, device: Option<&MediaDeviceId>);
 
-    /// Vídeos das chamadas. Chame na thread da interface.
+    /// Call video accessors for use on the UI thread.
     fn video(&self) -> Rc<dyn VideoOutput>;
 }

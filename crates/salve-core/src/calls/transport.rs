@@ -1,4 +1,4 @@
-//! Descoberta do SFU do provedor e troca do token OpenID pelo token do SFU (`/sfu/get`).
+//! Discover the provider's SFU and exchange an OpenID token for an SFU token at `/sfu/get`.
 
 use super::membership::now_ms;
 use crate::error::{self, Result};
@@ -23,12 +23,12 @@ pub(super) struct Token {
     pub(super) jwt: String,
 }
 
-/// O que já se sabe da conta. Cada item guardado é um pedido a menos ao provedor em cada entrada.
+/// Cached account data saves provider requests on each join.
 #[derive(Default)]
 pub(super) struct Cached {
-    /// Serviço de tokens anunciado pelo provedor.
+    /// Token service advertised by the provider.
     service: Option<String>,
-    /// Token OpenID e até quando ele é reaproveitado.
+    /// OpenID token and its reuse deadline.
     openid: Option<(Value, i64)>,
 }
 
@@ -42,12 +42,12 @@ fn server_error(detail: impl std::fmt::Display) -> Failure {
     Failure::new(FailureKind::ServerUnavailable, detail.to_string())
 }
 
-/// Limites dos pedidos da chamada. O padrão do SDK insiste por minutos num servidor com erro.
+/// Bound call requests because the SDK default can retry for minutes.
 pub(super) fn request_config() -> RequestConfig {
     RequestConfig::new().timeout(Duration::from_secs(20)).retry_limit(2)
 }
 
-/// Na chamada, quem não responde é falta de conexão; o resto segue a regra geral.
+/// Map call timeouts to connection failures and classify other errors as usual.
 fn http_failure(error: HttpError) -> Failure {
     let mut failure = error::http(error);
     if failure.kind == FailureKind::Offline {
@@ -63,7 +63,7 @@ pub(super) fn sdk_failure(error: matrix_sdk::Error) -> Failure {
     }
 }
 
-/// O endereço aponta para a própria máquina.
+/// Whether the URL points to the local machine.
 pub(super) fn is_local(address: &str) -> bool {
     let Ok(url) = Url::parse(address) else { return false };
     url.host_str().is_some_and(|host| {
@@ -71,7 +71,7 @@ pub(super) fn is_local(address: &str) -> bool {
     })
 }
 
-/// O SFU que um endereço nomeia: `ws`, `wss`, `http` e `https` chegam ao mesmo lugar.
+/// Normalize SFU endpoints across `ws`, `wss`, `http` and `https`.
 pub(super) fn sfu_key(address: &str) -> String {
     let Ok(url) = Url::parse(address) else { return address.to_owned() };
     let host = url.host_str().unwrap_or_default();
@@ -79,14 +79,14 @@ pub(super) fn sfu_key(address: &str) -> String {
     format!("{host}:{port}{}", url.path().trim_end_matches('/'))
 }
 
-/// Sem TLS só na própria máquina: os tokens não podem viajar em texto aberto.
+/// Require TLS for non-local endpoints to protect tokens in transit.
 pub(super) fn is_safe_url(address: &str, secure: &str, insecure: &str) -> bool {
     let Ok(url) = Url::parse(address) else { return false };
     url.scheme() == secure || (url.scheme() == insecure && is_local(address))
 }
 
-/// O serviço é escolhido por terceiros. No Windows não se segue redirecionamento, que reenviaria o
-/// token a outro endereço; na Web quem cuida disso é o navegador.
+/// Other participants can choose this service. Disable redirects on Windows to keep tokens on the original
+/// host. On the Web the browser controls redirects.
 fn http_client() -> Result<reqwest::Client> {
     let builder = reqwest::Client::builder();
     #[cfg(not(target_family = "wasm"))]
@@ -96,8 +96,8 @@ fn http_client() -> Result<reqwest::Client> {
     builder.build().map_err(error::unexpected)
 }
 
-/// Só em compilações de desenvolvimento: aceita a autoridade de `SSL_CERT_FILE`, como o LiveKit já
-/// faz, para os testes com TLS local. Sem isso o Windows só confia no próprio repositório.
+/// Development builds honor `SSL_CERT_FILE` for local TLS tests, matching LiveKit. Windows otherwise uses
+/// its own trust store.
 #[cfg(all(debug_assertions, not(target_family = "wasm")))]
 fn trust_test_authority(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
     let Some(path) = std::env::var_os("SSL_CERT_FILE") else { return Ok(builder) };
@@ -106,10 +106,10 @@ fn trust_test_authority(builder: reqwest::ClientBuilder) -> Result<reqwest::Clie
     Ok(builder.tls_certs_merge(authorities))
 }
 
-/// Corpo da resposta, limitado para um serviço hostil não esgotar a memória.
+/// Limit response body size to bound memory use for untrusted services.
 async fn body(response: reqwest::Response) -> Result<Vec<u8>> {
     let failed = |error: reqwest::Error| Failure::new(FailureKind::ConnectionLost, error.to_string());
-    let too_big = || unavailable("resposta grande demais do serviço de chamadas");
+    let too_big = || unavailable("Calling service response too large");
     if response.content_length().is_some_and(|length| length > MAX_RESPONSE as u64) {
         return Err(too_big());
     }
@@ -141,27 +141,27 @@ async fn fetch_json(request: reqwest::RequestBuilder) -> Result<Value> {
         let response = request.send().await.map_err(lost)?;
         let status = response.status();
         if !status.is_success() {
-            return Err(server_error(format!("o serviço de chamadas respondeu {status}")));
+            return Err(server_error(format!("The calling service responded with {status}")));
         }
         body(response).await
     };
     let bytes = timeout(exchange, TIMEOUT)
         .await
-        .map_err(|_| Failure::new(FailureKind::ConnectionLost, "o serviço de chamadas não respondeu"))??;
+        .map_err(|_| Failure::new(FailureKind::ConnectionLost, "The calling service timed out"))??;
     serde_json::from_slice(&bytes).map_err(server_error)
 }
 
-/// Endereço do serviço de tokens anunciado pelo provedor da conta.
+/// Token service URL advertised by the account's own provider.
 pub(super) async fn discover(client: &Client, cache: &Cache) -> Result<String> {
     if let Some(service) = cache.borrow().service.clone() {
         return Ok(service);
     }
-    // Uma falha aqui ainda deixa o `.well-known`, que é onde muitos provedores anunciam.
-    // Sem o cache do SDK, que insiste por minutos num servidor com erro.
+    // Fall back to `.well-known` where many providers advertise their service. Bypass SDK retries that
+    // could take minutes on failure.
     let (announced, failure) = match client.fetch_rtc_transports().await {
         Ok(announced) => (announced.unwrap_or_default(), None),
         Err(error) => {
-            log::warn!("serviços de chamada do provedor: {error}");
+            log::warn!(error:? = error; "Could not discover provider calling services");
             (Vec::new(), Some(http_failure(error)))
         }
     };
@@ -171,14 +171,15 @@ pub(super) async fn discover(client: &Client, cache: &Cache) -> Result<String> {
     });
     let service = match service {
         Some(service) => Some(service),
-        // O ponto novo pode listar só o SFU; o serviço compatível continua no `.well-known`.
+        // The newer endpoint can list only the SFU, with the compatible service still advertised in
+        // `.well-known`.
         None => well_known(client).await,
     };
     let service = service.ok_or_else(|| {
-        failure.unwrap_or_else(|| unavailable("o provedor não informa um serviço de chamadas"))
+        failure.unwrap_or_else(|| unavailable("The provider advertises no calling service"))
     })?;
     if !is_safe_url(&service, "https", "http") {
-        return Err(unavailable(format!("endereço de chamadas inseguro: {service}")));
+        return Err(unavailable(format!("Rejected insecure call endpoint: {service}")));
     }
     cache.borrow_mut().service = Some(service.clone());
     Ok(service)
@@ -210,14 +211,14 @@ struct SfuResponse {
     jwt: String,
 }
 
-/// Token OpenID, que prova a conta a um serviço de chamadas.
+/// OpenID token for proving the account to a call service.
 pub(super) async fn openid(client: &Client, cache: &Cache) -> Result<Value> {
     if let Some((token, until)) = &cache.borrow().openid
         && now_ms() < *until
     {
         return Ok(token.clone());
     }
-    let user = client.user_id().ok_or_else(|| unavailable("conta desconectada"))?.to_owned();
+    let user = client.user_id().ok_or_else(|| unavailable("Signed out"))?.to_owned();
     let asked = now_ms();
     let request = request_openid_token::v3::Request::new(user);
     let openid = client.send(request).with_request_config(request_config()).await.map_err(http_failure)?;
@@ -227,34 +228,34 @@ pub(super) async fn openid(client: &Client, cache: &Cache) -> Result<Value> {
         "matrix_server_name": openid.matrix_server_name,
         "expires_in": openid.expires_in.as_secs(),
     });
-    // Um minuto de margem para o serviço ainda conferir o token.
+    // Leave a minute for the service to validate the token.
     let lifetime = i64::try_from(openid.expires_in.as_millis()).unwrap_or_default() - 60_000;
     cache.borrow_mut().openid = Some((token.clone(), asked + lifetime));
     Ok(token)
 }
 
-/// Token para entrar no SFU atendido por `service`.
+/// Obtain a token for the SFU handled by `service`.
 pub(super) async fn token(client: &Client, cache: &Cache, service: &str, room: &RoomId) -> Result<Token> {
     if !is_safe_url(service, "https", "http") {
-        return Err(unavailable(format!("endereço de chamadas inseguro: {service}")));
+        return Err(unavailable(format!("Rejected insecure call endpoint: {service}")));
     }
-    // A pessoa pode ter saído da sala enquanto a chamada seguia.
+    // The caller may have left the room while the call continued.
     if client.get_room(room).is_none_or(|room| room.state() != RoomState::Joined) {
         return Err(error::not_found(room));
     }
     let openid = openid(client, cache).await?;
-    let device = client.device_id().ok_or_else(|| unavailable("conta sem aparelho"))?;
+    let device = client.device_id().ok_or_else(|| unavailable("Missing account device"))?;
     let body = json!({ "room": room, "device_id": device, "openid_token": openid });
     let request = http_client()?
         .post(format!("{}/sfu/get", service.trim_end_matches('/')))
         .header("content-type", "application/json")
         .body(body.to_string());
-    // Depois de uma recusa, o que estava guardado é perguntado de novo.
+    // Refresh cached entries after rejection.
     let response = fetch_json(request).await.inspect_err(|_| *cache.borrow_mut() = Cached::default())?;
     let response: SfuResponse = serde_json::from_value(response).map_err(server_error)?;
-    // Alguns serviços informam o SFU como `https://`; o LiveKit aceita as duas formas.
+    // LiveKit accepts both URL forms. Some providers advertise the SFU with `https://`.
     if !is_safe_url(&response.url, "wss", "ws") && !is_safe_url(&response.url, "https", "http") {
-        return Err(unavailable("o serviço de chamadas devolveu um SFU inseguro"));
+        return Err(unavailable("The calling service returned an insecure SFU URL"));
     }
     Ok(Token { url: response.url, jwt: response.jwt })
 }

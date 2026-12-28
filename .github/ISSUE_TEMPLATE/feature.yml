@@ -1,0 +1,17 @@
+name: Feature or usability suggestion
+description: Suggest an improvement in English or Portuguese.
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What were you trying to do?
+      description: Describe the conversation, task or barrier without personal details.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: How could Salve help?
+      description: Mention any related Matrix features or clients if you know them.
+    validations:
+      required: true

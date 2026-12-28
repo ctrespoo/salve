@@ -1,4 +1,4 @@
-//! Descoberta do provedor, entrada por senha ou navegador, cadastro, restauração e saída.
+//! Provider discovery, password and browser sign-in, registration, restoration and sign-out.
 
 use crate::{
     actor::Ctx,
@@ -8,7 +8,7 @@ use crate::{
 use matrix_sdk::{
     Client,
     authentication::oauth::{
-        ClientRegistrationData, OAuthError,
+        ClientRegistrationData, OAuthAuthorizationData, OAuthError,
         error::OAuthAuthorizationCodeError,
         registration::{ApplicationType, ClientMetadata, Localized, OAuthGrantType},
     },
@@ -28,10 +28,10 @@ use matrix_sdk::{
     utils::UrlOrQuery,
 };
 use salve_api::{Event, Failure, FailureKind, Outcome, Provider, Registration, Secret, SessionState};
-use std::{rc::Rc, sync::Arc};
+use std::rc::Rc;
 use url::Url;
 
-/// Conta salva neste aparelho. Sem ela, já anuncia `SignedOut`.
+/// Read the account saved on this device. Emit `SignedOut` immediately if none exists.
 pub(crate) fn saved_account(ctx: &Ctx) -> Option<Record> {
     match session::read_record(ctx) {
         Ok(record) => {
@@ -41,10 +41,10 @@ pub(crate) fn saved_account(ctx: &Ctx) -> Option<Record> {
             }
             record
         }
-        // Pode ser passageiro (arquivo preso, perfil do Windows restaurado pela metade): nada é
-        // apagado e a próxima abertura tenta de novo.
+        // File locks and incomplete Windows profile restoration can be temporary. Preserve the data and
+        // retry on next launch.
         Err(failure) => {
-            log::error!("conta salva ilegível: {failure}");
+            log::error!(error:? = failure; "Could not read saved account");
             ctx.unreadable_record.set(true);
             ctx.emit(Event::Session(SessionState::SignedOut { reason: Some(failure) }));
             None
@@ -73,9 +73,9 @@ pub(crate) async fn discover(ctx: &Ctx, server: &str) -> Result<Provider> {
     let client = build_client(ctx, Server::Typed(server), None).await?;
     let password = match client.matrix_auth().get_login_types().await {
         Ok(types) => types.flows.iter().any(|flow| matches!(flow, LoginType::Password(_))),
-        // Provedores só OAuth não respondem `/login`.
+        // OAuth-only providers may lack `/login`.
         Err(error) => {
-            log::debug!("sem tipos de login clássicos: {error}");
+            log::debug!("No legacy login methods: {error}");
             false
         }
     };
@@ -86,10 +86,13 @@ pub(crate) async fn discover(ctx: &Ctx, server: &str) -> Result<Provider> {
         None => probe_registration(&client).await?,
     };
     if !password && oauth.is_none() {
-        return Err(Failure::new(FailureKind::ProviderUnsupported, "o provedor não oferece senha nem OAuth"));
+        return Err(Failure::new(
+            FailureKind::ProviderUnsupported,
+            "The provider supports neither password nor OAuth login",
+        ));
     }
     Ok(Provider {
-        // O nome que a pessoa digitou, e não o endereço técnico para onde ele aponta.
+        // Keep the name entered by the user even if discovery points to another address.
         server: server.trim().trim_end_matches('/').into(),
         password,
         browser: oauth.is_some(),
@@ -113,7 +116,7 @@ async fn probe_registration(client: &Client) -> Result<Registration> {
     })
 }
 
-/// Fluxo de cadastro que o Salve conclui sozinho: só `dummy` e token de convite.
+/// Salve can complete registration flows requiring only `dummy` authentication and an invitation token.
 fn simple_flow(info: &UiaaInfo) -> Option<&[AuthType]> {
     info.flows
         .iter()
@@ -124,13 +127,13 @@ fn simple_flow(info: &UiaaInfo) -> Option<&[AuthType]> {
         .min_by_key(|stages| stages.len())
 }
 
-/// Conta recém-autenticada, à espera de ativação.
+/// Newly authenticated account awaiting activation.
 pub(crate) struct Login {
     pub(crate) client: Client,
     pub(crate) record: Record,
 }
 
-/// Entra em um banco novo, anotado em `pending_store` para ser apagado se não virar sessão.
+/// Use a fresh database. Track it in `pending_store` until the session is activated or abandoned.
 async fn with_new_store(
     ctx: &Ctx,
     server: &str,
@@ -141,15 +144,14 @@ async fn with_new_store(
     ctx.pending_store.replace(Some(store.clone()));
     let client = build_client(ctx, Server::Typed(server), Some(&store)).await?;
     login(&client).await?;
-    // A sessão OAuth vem primeiro: `matrix_auth` também enxerga os tokens dela, mas não
-    // sabe renová-los.
+    // Check for OAuth first. `matrix_auth` can see the same tokens but cannot refresh them.
     let auth = if let Some(session) = client.oauth().full_session() {
         Auth::Browser(Box::new(session))
     } else {
         let session = client
             .matrix_auth()
             .session()
-            .ok_or_else(|| error::unexpected("o provedor não devolveu a sessão"))?;
+            .ok_or_else(|| error::unexpected("The provider returned no session"))?;
         Auth::Password(Box::new(session))
     };
     let record = Record {
@@ -157,6 +159,8 @@ async fn with_new_store(
         homeserver: client.homeserver().to_string(),
         sliding_stable: matches!(client.sliding_sync_version(), Version::Stable),
         auth,
+        display_name: None,
+        availability: Default::default(),
     };
     Ok(Login { client, record })
 }
@@ -198,7 +202,7 @@ async fn create_account(client: &Client, user: &str, password: &Secret, token: O
     request.username = Some(user.to_owned());
     request.password = Some(password.expose().to_owned());
     request.inhibit_login = true;
-    // Cada volta cumpre uma etapa; os fluxos aceitos têm no máximo duas.
+    // Each iteration completes one stage. Supported flows have at most two.
     for _ in 0..4 {
         let Err(error) = client.matrix_auth().register(request.clone()).await else {
             return Ok(());
@@ -223,7 +227,7 @@ async fn create_account(client: &Client, user: &str, password: &Secret, token: O
             }
             Some(AuthType::RegistrationToken) => {
                 let token = token.ok_or_else(|| {
-                    Failure::new(FailureKind::RegistrationTokenInvalid, "falta o token de convite")
+                    Failure::new(FailureKind::RegistrationTokenInvalid, "Missing registration token")
                 })?;
                 let mut stage = uiaa::RegistrationToken::new(token.trim().to_owned());
                 stage.session.clone_from(&info.session);
@@ -232,12 +236,12 @@ async fn create_account(client: &Client, user: &str, password: &Secret, token: O
             _ => {
                 return Err(Failure::new(
                     FailureKind::RegistrationClosed,
-                    "o provedor exige etapas que só a página dele oferece",
+                    "The remaining registration steps require the provider's website",
                 ));
             }
         });
     }
-    Err(Failure::new(FailureKind::Unexpected, "o cadastro não terminou"))
+    Err(Failure::new(FailureKind::Unexpected, "Registration incomplete"))
 }
 
 pub(crate) async fn with_browser(ctx: &Ctx, server: &str, create: bool) -> Result<Login> {
@@ -249,36 +253,35 @@ async fn authorize(ctx: &Ctx, client: &Client, create: bool) -> Result<()> {
     use matrix_sdk::utils::local_server::LocalServerBuilder;
     let (redirect, answer) = LocalServerBuilder::new().spawn().await.map_err(error::unexpected)?;
     let redirect = session::page_redirect(&ctx.config.redirect).cloned().unwrap_or(redirect);
-    start_authorization(ctx, client, redirect, ApplicationType::Native, create).await?;
-    let query =
-        answer.await.ok_or_else(|| Failure::new(FailureKind::Cancelled, "autorização interrompida"))?;
+    let request = authorization(ctx, client, redirect, ApplicationType::Native, create).await?;
+    ctx.emit(Event::Session(SessionState::WaitingBrowser { url: request.url.as_str().into() }));
+    let query = answer.await.ok_or_else(|| Failure::new(FailureKind::Cancelled, "Authorization canceled"))?;
     finish_authorization(client, UrlOrQuery::Query(query.0)).await
 }
 
 #[cfg(target_family = "wasm")]
 async fn authorize(ctx: &Ctx, client: &Client, create: bool) -> Result<()> {
-    use crate::runtime::{OAUTH_CHANNEL, browser};
+    use crate::runtime::browser;
     let redirect = session::page_redirect(&ctx.config.redirect)
-        .cloned()
-        .ok_or_else(|| error::unexpected("a Web precisa de OAuthRedirect::Page"))?;
-    let answer = browser::oauth_callback(OAUTH_CHANNEL);
-    start_authorization(ctx, client, redirect, ApplicationType::Web, create).await?;
-    let callback = browser::resolve(answer)
-        .await
-        .and_then(|value| value.as_string())
-        .ok_or_else(|| Failure::new(FailureKind::Cancelled, "autorização interrompida"))?;
-    let callback = Url::parse(&callback).map_err(error::unexpected)?;
+        .ok_or_else(|| error::unexpected("Web login requires OAuthRedirect::Page"))?;
+    let request = authorization(ctx, client, redirect.clone(), ApplicationType::Web, create).await?;
+    // Listen before the UI can open the authorization page, even on a fast redirect.
+    let callback = {
+        let (_channel, response) = browser::OAuthCallback::listen(redirect, request.state.secret())?;
+        ctx.emit(Event::Session(SessionState::WaitingBrowser { url: request.url.as_str().into() }));
+        response.await.map_err(|_| Failure::new(FailureKind::Cancelled, "Authorization canceled"))?
+    };
     finish_authorization(client, UrlOrQuery::Url(callback)).await
 }
 
-/// Registra o cliente no provedor e publica o endereço que a interface deve abrir.
-async fn start_authorization(
+/// Register the client and prepare a new authorization request for each attempt.
+async fn authorization(
     ctx: &Ctx,
     client: &Client,
     redirect: Url,
     application: ApplicationType,
     create: bool,
-) -> Result<()> {
+) -> Result<OAuthAuthorizationData> {
     let mut metadata = ClientMetadata::new(
         application,
         vec![OAuthGrantType::AuthorizationCode { redirect_uris: vec![redirect.clone()] }],
@@ -290,20 +293,12 @@ async fn start_authorization(
     if create {
         login = login.prompt(vec![Prompt::Create]);
     }
-    let url: Arc<str> = login
-        .build()
-        .await
-        .map_err(|error| Failure::new(FailureKind::ProviderUnsupported, error.to_string()))?
-        .url
-        .as_str()
-        .into();
-    ctx.emit(Event::Session(SessionState::WaitingBrowser { url }));
-    Ok(())
+    login.build().await.map_err(|error| Failure::new(FailureKind::ProviderUnsupported, error.to_string()))
 }
 
 async fn finish_authorization(client: &Client, callback: UrlOrQuery) -> Result<()> {
     client.oauth().finish_login(callback).await.map_err(|error| {
-        // Só a recusa na página do provedor é silenciosa; o resto precisa aparecer.
+        // Only a denial on the provider's page is silent. Display other failures.
         match &error {
             matrix_sdk::Error::OAuth(oauth)
                 if matches!(

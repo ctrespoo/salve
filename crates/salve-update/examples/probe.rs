@@ -1,9 +1,9 @@
-//! Aplicativo mínimo para testar instalação e atualização de ponta a ponta, sem a interface.
+//! Minimal app for end-to-end installation and update tests.
 //!
-//! Compile com `SALVE_UPDATE_URL` e `SALVE_UPDATE_PUBKEY`, empacote com `vpk` usando um id de
-//! teste (nunca `Salve`) e instale. O registro vai para o arquivo de `PROBE_LOG`.
-//! `PROBE_PERIOD_SECS` e `PROBE_RUN_SECS` encurtam o ciclo. Com `PROBE_APPLY`, pede o reinício
-//! assim que houver uma atualização pronta, como o botão das configurações.
+//! Run `node scripts/test-update.mjs` to build two disposable portable
+//! versions, serve a signed feed over loopback and verify the restart.
+//! `PROBE_LOG` selects the log path. `PROBE_PERIOD_SECS` and `PROBE_RUN_SECS`
+//! override timing. `PROBE_APPLY` models the restart button in Settings.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -38,7 +38,7 @@ mod probe {
                 return;
             }
             if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-                // Sem onde registrar uma falha do próprio registro.
+                // Logging failures have no secondary output.
                 let _ = writeln!(file, "[{}] {} {}", std::process::id(), record.level(), record.args());
             }
         }
@@ -85,7 +85,7 @@ mod probe {
                 log::info!("PROBE state {now:?}");
                 state = now;
             }
-            // Uma vez só por execução: a variável não sobrevive à tentativa que falhar.
+            // Attempt once per run. The variable is cleared even if the attempt fails.
             if matches!(state, UpdateState::Ready { .. }) && std::env::var_os("PROBE_APPLY").is_some() {
                 log::info!("PROBE apply");
                 updates.restart_and_apply();

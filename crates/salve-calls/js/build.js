@@ -1,4 +1,4 @@
-// Gera os arquivos versionados em dist/. Rode depois de mudar bridge.js ou atualizar o livekit-client.
+// Rebuild the tracked dist/ files after changing bridge.js or updating livekit-client.
 import { copyFile, mkdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 

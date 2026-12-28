@@ -1,54 +1,33 @@
 use super::*;
 pub(super) const SPEEDS: [f32; 3] = [1., 1.5, 2.];
 impl Salve {
-    pub(super) fn attach_files(&mut self, room: Option<RoomId>, files: Vec<Upload>, cx: &mut App) {
-        let Some(id) = room else { return };
-        if self.chat.as_ref() != Some(&id) || matches!(self.compose, Compose::Edit(..)) {
-            let draft = if self.chat.as_ref() == Some(&id)
-                && let Compose::Edit(_, prior) = &mut self.compose
-            {
-                prior.as_mut()
-            } else {
-                self.drafts.entry(id).or_default()
-            };
-            for f in files {
-                if draft.file.is_none() { draft.file = Some(f) } else { draft.extra.push(f) }
-            }
-            return;
-        }
-        for f in files {
-            if self.attachment.is_none() { self.set_attachment(Some(f), cx) } else { self.desk.extra.push(f) }
+    pub(super) fn cancel_mic_request(&mut self) {
+        if self.recording_pending.take().is_some() {
+            self.platform.cancel_recording_request();
         }
     }
-    pub(super) fn drop_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Cx) {
-        if !self.chat_visible() || !self.current().is_some_and(|r| r.permissions.send) {
-            return;
-        }
-        let room = self.chat.clone();
-        let task = self.platform.read_files(paths);
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |s, cx| {
-                match result {
-                    Ok(files) => s.attach_files(room, files, cx),
-                    Err(f) => s.error = Some(f.kind),
-                }
-                cx.notify()
-            });
-        })
-        .detach()
-    }
-    pub(super) fn suspend_recording(&mut self) {
-        if let Some(rec) = &self.recorder
-            && (!self.chat_visible() || self.desk.recording != self.chat)
-        {
+
+    pub(super) fn pause_recording(&mut self) {
+        if let Some(rec) = &self.recorder {
             if !rec.paused() {
                 rec.pause()
             }
             self.stop_preview()
         }
     }
-    pub(super) fn send_recording(&mut self, id: RoomId, rec: Recording, reply: Option<MessageId>) {
+
+    pub(super) fn suspend_recording(&mut self) {
+        if let Some(room) = &self.recording_pending
+            && (!self.chat_visible() || self.chat.as_ref() != Some(room))
+        {
+            self.cancel_mic_request();
+        }
+        if self.recorder.is_some() && (!self.chat_visible() || self.desk.recording != self.chat) {
+            self.pause_recording();
+        }
+    }
+
+    pub(super) fn send_recording(&mut self, id: RoomId, rec: Recording, reply: Option<EventId>) {
         if self.chat.as_ref() == Some(&id) {
             self.follow_send()
         }
@@ -63,15 +42,29 @@ impl Salve {
             self.platform.player().pause()
         }
     }
+    pub(super) fn discard_preview(&mut self) {
+        self.desk.preview_seq += 1;
+        let player = self.platform.player();
+        if player.status().is_some_and(|s| s.id.as_ref() == "salve-preview") {
+            player.stop();
+        }
+    }
+
     fn play_preview(&mut self, from: u64, cx: &mut Cx) {
         self.stop_preview();
+        self.stop_playback();
         let Some(rec) = &self.recorder else { return };
         let task = rec.preview();
         let seq = self.desk.preview_seq;
+        let session = self.desk.session();
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |s, cx| {
-                if s.desk.preview_seq != seq || !s.chat_visible() {
+                if session.strong_count() == 0
+                    || s.desk.preview_seq != seq
+                    || !s.chat_visible()
+                    || !s.recorder.as_ref().is_some_and(|rec| rec.paused())
+                {
                     return;
                 }
                 match result {
@@ -147,7 +140,11 @@ impl Salve {
         let t = self.t;
         let Some(rec) = &self.recorder else { return div() };
         let paused = rec.paused();
-        let playing = self.platform.player().status().is_some_and(|v| &*v.id == "salve-preview" && v.playing);
+        let playing = self
+            .platform
+            .player()
+            .status()
+            .is_some_and(|v| &*v.id == "salve-preview" && v.state == PlayerState::Playing);
         row()
             .gap_1()
             .child(self.tool(
@@ -155,6 +152,9 @@ impl Salve {
                 if paused { t.resume } else { t.pause },
                 move |s, _, _| {
                     s.stop_preview();
+                    if paused {
+                        s.interrupt_playback();
+                    }
                     if let Some(v) = &s.recorder {
                         if paused { v.resume() } else { v.pause() }
                     }

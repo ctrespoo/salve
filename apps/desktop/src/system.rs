@@ -1,6 +1,6 @@
-//! Chamadas ao Windows: tema, links, instância única.
+//! Windows theme, link handling and single-instance services.
 
-use crate::{logger::redact, window::Window};
+use crate::window::Window;
 use futures_channel::mpsc::UnboundedSender;
 use raw_window_handle::{RawWindowHandle, Win32WindowHandle};
 use std::{ffi::OsStr, num::NonZero, path::Path, thread};
@@ -8,6 +8,7 @@ use url::Url;
 use windows::{
     Win32::{
         Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
+        Globalization::GetUserDefaultLocaleName,
         System::{
             Registry::{HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW},
             Threading::{CreateEventW, CreateMutexW, INFINITE, SetEvent, WaitForSingleObject},
@@ -21,10 +22,18 @@ use windows::{
     core::{HSTRING, PCWSTR, w},
 };
 
+/// User's BCP 47 locale including region, without the Win32 NUL terminator.
+pub(super) fn locale() -> Option<String> {
+    let mut name = [0u16; 85]; // LOCALE_NAME_MAX_LENGTH
+    // SAFETY: the projected function receives the capacity of our writable UTF-16 slice.
+    let written = usize::try_from(unsafe { GetUserDefaultLocaleName(&mut name) }).ok()?;
+    String::from_utf16(name.get(..written.checked_sub(1)?)?).ok()
+}
+
 pub fn prefers_dark() -> Option<bool> {
     let mut light = 0u32;
     let mut size = size_of::<u32>() as u32;
-    // SAFETY: o destino é um `u32` e `size` informa exatamente esse tamanho.
+    // SAFETY: The destination is a `u32` and `size` specifies its exact size.
     let result = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -39,11 +48,11 @@ pub fn prefers_dark() -> Option<bool> {
     result.is_ok().then_some(light == 0)
 }
 
-/// Grava um texto em `HKEY_CURRENT_USER`, criando a chave.
+/// Write a string under `HKEY_CURRENT_USER`, creating the key if needed.
 pub fn set_user_string(key: &str, name: &str, value: &str) -> windows::core::Result<()> {
     let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
     let bytes = u32::try_from(data.len() * 2).unwrap_or(0);
-    // SAFETY: os textos são terminados em zero e `bytes` é o tamanho de `data`.
+    // SAFETY: The strings are NUL-terminated and `bytes` is the size of `data`.
     unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
@@ -57,14 +66,14 @@ pub fn set_user_string(key: &str, name: &str, value: &str) -> windows::core::Res
     .ok()
 }
 
-/// A janela do Salve que está em uso, para os diálogos terem dono.
+/// Active Salve window to use as the owner of system dialogs.
 pub fn active_window() -> Option<Window> {
-    // SAFETY: a consulta não tem pré-condições.
+    // SAFETY: The query has no preconditions.
     let window = unsafe { GetActiveWindow() };
     NonZero::new(window.0 as isize).map(|hwnd| Window(RawWindowHandle::Win32(Win32WindowHandle::new(hwnd))))
 }
 
-/// Só endereços que abrem um navegador ou o e-mail: um link recebido não pode iniciar programas.
+/// Allow only browser and mail links. A received link must not launch arbitrary programs.
 pub fn allowed_url(url: &str) -> Option<Url> {
     let parsed = Url::parse(url).ok()?;
     matches!(parsed.scheme(), "http" | "https" | "mailto").then_some(parsed)
@@ -72,36 +81,36 @@ pub fn allowed_url(url: &str) -> Option<Url> {
 
 fn shell_open(target: &OsStr) {
     let target = HSTRING::from(target);
-    // SAFETY: todos os textos vivem durante a chamada.
+    // SAFETY: All strings live for the duration of the call.
     let result =
         unsafe { ShellExecuteW(None, w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL) };
-    // Por convenção da API, valores até 32 são códigos de erro.
+    // The API reserves values up to 32 for error codes.
     if result.0 as usize <= 32 {
-        log::warn!("o Windows não abriu o destino: código {}", result.0 as usize);
+        log::warn!(code = result.0 as usize; "Windows could not open the target");
     }
 }
 
 pub fn open_url(url: &str) {
     match allowed_url(url) {
         Some(url) => shell_open(OsStr::new(url.as_str())),
-        None => log::warn!("endereço recusado: {}", redact(url)),
+        None => log::warn!("Rejected unsupported external address"),
     }
 }
 
-/// Abre no programa padrão um arquivo que o próprio Salve gravou.
+/// Open a file written by Salve with the default application.
 pub fn open_file(path: &Path) {
     shell_open(path.as_os_str());
 }
 
-/// Mantida enquanto o aplicativo roda. O sistema fecha os objetos quando o processo termina.
+/// Keep these objects alive until the OS closes them on process exit.
 pub struct Instance {
     _mutex: HANDLE,
 }
 
-/// `None` quando já há um Salve aberto nesta sessão do Windows; ele é chamado à frente.
-/// Os pedidos das próximas aberturas chegam por `activate`.
+/// Return `None` after activating an existing instance in this Windows session. Later launches send
+/// requests through `activate`.
 pub fn single_instance(name: &str, activate: UnboundedSender<()>) -> windows::core::Result<Option<Instance>> {
-    // SAFETY: nomes válidos; os identificadores ficam abertos até o fim do processo.
+    // SAFETY: Valid names. Both handles stay open until the process exits.
     let (mutex, existed, event) = unsafe {
         let mutex = CreateMutexW(None, false, &HSTRING::from(format!("Local\\{name}.instance")))?;
         let existed = GetLastError() == ERROR_ALREADY_EXISTS;
@@ -109,19 +118,19 @@ pub fn single_instance(name: &str, activate: UnboundedSender<()>) -> windows::co
         (mutex, existed, event)
     };
     if existed {
-        // SAFETY: `event` é válido. A permissão deixa a outra instância vir para a frente.
+        // SAFETY: `event` is valid. Grant foreground permission so the other process can raise its window.
         unsafe {
             if let Err(error) = AllowSetForegroundWindow(ASFW_ANY) {
-                log::warn!("sem permissão para trazer a outra janela: {error}");
+                log::warn!(error:? = error; "Could not grant permission to raise the other window");
             }
             SetEvent(event)?;
         }
         return Ok(None);
     }
     let event = event.0 as usize;
-    let spawned = thread::Builder::new().name("salve-instancia".into()).spawn(move || {
+    let spawned = thread::Builder::new().name("salve-instance".into()).spawn(move || {
         let event = HANDLE(event as *mut _);
-        // SAFETY: o evento nunca é fechado enquanto o processo existe.
+        // SAFETY: The event stays open for the life of this process.
         while unsafe { WaitForSingleObject(event, INFINITE) } == WAIT_OBJECT_0 {
             if activate.unbounded_send(()).is_err() {
                 break;
@@ -129,7 +138,7 @@ pub fn single_instance(name: &str, activate: UnboundedSender<()>) -> windows::co
         }
     });
     if let Err(error) = spawned {
-        log::warn!("segundas aberturas não trarão a janela à frente: {error}");
+        log::warn!(error:? = error; "New launches cannot activate the existing window");
     }
     Ok(Some(Instance { _mutex: mutex }))
 }
@@ -160,6 +169,6 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(10));
             receiver.try_recv().is_ok()
         });
-        assert!(woke, "a primeira instância não foi avisada");
+        assert!(woke, "the first instance was not notified");
     }
 }

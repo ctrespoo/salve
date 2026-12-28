@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Salve · Galeria de telas</title>
-<link rel="icon" href="marca/favicon.svg">
+<link rel="icon" href="brand/favicon.svg">
 <style>
-@font-face{font-family:Manrope;src:url(fontes/Manrope.ttf);font-weight:200 800}
+@font-face{font-family:Manrope;src:url(fonts/Manrope.ttf);font-weight:200 800}
 *{box-sizing:border-box}
 body{margin:0;background:#101116;color:#faf9f6;font:600 15px Manrope,sans-serif;--panel:#22232c;--text:#faf9f6;--muted:#b2b4c4;color-scheme:dark}
 body.claro{background:#e9e9f0;color:#17181e;--panel:#fff;--text:#17181e;--muted:#56596b;color-scheme:light}
@@ -21,16 +21,16 @@ figure{margin:0;overflow:auto;border-radius:14px;box-shadow:0 8px 24px #08080f15
 <body>
 <main>
 <header>
-<img id="logo" src="marca/logo-escuro.svg" alt="Salve">
+<img id="logo" src="brand/logo-dark.svg" alt="Salve">
 <select id="lista" aria-label="Tela"></select>
 <nav aria-label="Controles da galeria">
 <button id="voltar" aria-label="Tela anterior">←</button><button id="avancar" aria-label="Próxima tela">→</button>
 <button id="escuro" aria-pressed="true">Escuro</button><button id="claro" aria-pressed="false">Claro</button>
 </nav>
 </header>
-<figure><img width="1440" height="900" id="prancha" alt="" src="telas/escuro/06-assistir.png"></figure>
+<figure><img width="1440" height="900" id="prancha" alt="" src="studies/escuro/06-assistir.png"></figure>
 <footer><span id="contador" aria-live="polite"></span> · <span>Use as setas para navegar e T para trocar o tema</span>
-<a href="README.md">Guia visual e sonoro</a><button id="zoom" aria-pressed="false">Ver em 100%</button><a id="png" href="telas/escuro/06-assistir.png">Abrir PNG ↗</a></footer>
+<a href="README.md">Guia visual e sonoro</a><button id="zoom" aria-pressed="false">Ver em 100%</button><a id="png" href="studies/escuro/06-assistir.png">Abrir PNG ↗</a></footer>
 </main>
 <script>
 const telas=[
@@ -45,9 +45,9 @@ function ver(n=atual,t=tema){
   document.body.className=t
   $('lista').selectedIndex=atual
   $('contador').textContent=(atual+1)+' / '+telas.length
-  $('logo').src='marca/logo-'+t+'.svg'
+  $('logo').src='brand/logo-'+(t==='claro'?'light':'dark')+'.svg'
   $('prancha').alt=rotulo+' · Tema '+t
-  $('prancha').src=$('png').href='telas/'+t+'/'+nome+'.png'
+  $('prancha').src=$('png').href='studies/'+t+'/'+nome+'.png'
   for(const k of ['claro','escuro'])$(k).setAttribute('aria-pressed',k===t)
 }
 function ampliar(){

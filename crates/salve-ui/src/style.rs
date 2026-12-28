@@ -94,10 +94,10 @@ impl Palette {
 }
 pub(super) fn brand(light: bool, dense: bool) -> Div {
     let path = match (light, dense) {
-        (true, true) => "marca/logo-claro@2x.png",
-        (true, false) => "marca/logo-claro.png",
-        (false, true) => "marca/logo-escuro@2x.png",
-        (false, false) => "marca/logo-escuro.png",
+        (true, true) => "brand/logo-light@2x.png",
+        (true, false) => "brand/logo-light.png",
+        (false, true) => "brand/logo-dark@2x.png",
+        (false, false) => "brand/logo-dark.png",
     };
     div().w(px(132.)).h(px(39.)).flex_none().child(img(path).size_full())
 }
@@ -123,7 +123,7 @@ pub(super) fn bold(s: impl Into<SharedString>, size: f32, color: u32) -> Div {
     label(s, size, color).font_family("Salve Display").font_weight(FontWeight::NORMAL)
 }
 pub(super) fn icon(name: &str, size: f32, color: u32) -> Svg {
-    svg().path(format!("icones/{name}.svg")).size(px(size)).flex_none().text_color(rgb(color))
+    svg().path(format!("icons/{name}.svg")).size(px(size)).flex_none().text_color(rgb(color))
 }
 pub(super) fn line(color: u32) -> Div {
     div().flex_none().h(px(1.)).bg(rgb(color))
@@ -139,7 +139,7 @@ pub(super) fn live(text: &'static str) -> Div {
         .child(div().size(px(7.)).rounded_full().bg(rgb(WHITE)))
         .child(bold(text, 11., WHITE))
 }
-fn identity_hash(id: &str) -> u32 {
+pub(super) fn identity_hash(id: &str) -> u32 {
     let h = id.bytes().fold(2166136261u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(16777619));
     h ^ (h >> 16)
 }
@@ -223,7 +223,7 @@ impl Salve {
             .active(|d| d.opacity(0.84))
             .focus_visible(move |d| d.border_1().border_color(rgb(p.focus)))
             .on_click(move |event, w, cx| {
-                // Um arrasto sobre o texto seleciona, sem abrir as ações da mensagem.
+                // Dragging across text selects it without opening message actions.
                 if let gpui_kit::ClickEvent::Mouse(mouse) = event {
                     let diff = mouse.up.position - mouse.down.position;
                     if diff.x.abs() > px(4.) || diff.y.abs() > px(4.) {
@@ -277,7 +277,7 @@ impl Salve {
         let weak = self.weak.clone();
         button.on_hover(move |inside, w, cx| {
             let _ = weak.update(cx, |s, cx| {
-                if *inside && s.dialog.is_none() {
+                if *inside && !w.last_input_was_touch() && s.dialog.is_none() {
                     let pos = w.mouse_position();
                     s.desk.tip = Some((name.clone(), pos.x.into(), pos.y.into(), s.platform.now_ms() + 420))
                 } else if s.desk.tip.as_ref().is_some_and(|v| v.0 == name) {
@@ -305,8 +305,14 @@ impl Salve {
     pub(super) fn edit_menu(&self, key: Option<Field>) -> Div {
         use gpui_kit::component::input::{Copy, Cut, Paste, SelectAll};
         let mut items = col();
+        let format = matches!(key, None | Some(Field::ThreadReply));
+        if format {
+            items = items.child(self.format_bar(key.is_some(), true));
+        }
         for (n, title) in [self.t.cut, self.t.copy, self.t.paste, self.t.select_all].into_iter().enumerate() {
-            if matches!(key, Some(Field::Password | Field::Token | Field::Key)) && n < 2 {
+            if matches!(key, Some(Field::Password | Field::DevicePassword | Field::Token | Field::Key))
+                && n < 2
+            {
                 continue;
             }
             items = items.child(self.menu("", title, move |s, w, cx| {
@@ -327,7 +333,7 @@ impl Salve {
                 )
             }))
         }
-        self.popup_at("".into(), items, 220., 220., true)
+        self.popup_at("".into(), items, 220., if format { 270. } else { 220. }, true)
     }
     pub(super) fn tool(&self, ic: &str, name: impl Into<SharedString>, action: impl Click) -> Button {
         self.tinted_tool(ic, name, self.p.sub, action)
@@ -433,7 +439,7 @@ impl Salve {
         avatar
     }
     fn monogram(&self, identity: &str, name: &str, sz: f32, space: bool) -> Div {
-        // Usar a identidade mantém a cor ao mudar o nome e separa homônimos.
+        // Key colors by identity to keep them stable across renames and distinguish namesakes.
         let factor = if space { 0xc2b2ae35 } else { 0x9e3779b9 };
         let hue = (identity_hash(identity).wrapping_mul(factor) >> 8) as f32 / 16_777_216.;
         let top = gpui_kit::hsla((hue + 0.065).fract(), 0.93, 0.86, 1.);
@@ -463,6 +469,13 @@ impl Salve {
             .when(!initial.is_empty(), |d| d.child(bold(initial, sz * 0.39, INK)))
     }
     pub(super) fn room_avatar(&self, r: &Room, sz: f32) -> Div {
+        if let RoomKind::Notes { isolated } = r.kind {
+            return center().flex_none().size(px(sz)).rounded_full().bg(rgb(self.p.tint)).child(icon(
+                if isolated { "notebook" } else { "shield-alert" },
+                sz * 0.55,
+                if isolated { self.p.accent } else { self.p.bad },
+            ));
+        }
         if let RoomKind::Direct { with, .. } = &r.kind {
             self.avatar(with.id.as_str(), self.name(&r.id), r.avatar.as_ref().or(with.avatar.as_ref()), sz)
         } else {

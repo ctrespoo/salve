@@ -1,7 +1,6 @@
-//! Criar, entrar, sair, configurar e moderar salas e comunidades.
+//! Create, join, leave, configure and moderate rooms and communities.
 
 use crate::{
-    DefaultChannels,
     actor::Ctx,
     error::{self, Result},
     media, presence, rooms,
@@ -36,9 +35,10 @@ use matrix_sdk::{
         serde::Raw,
     },
 };
+use salve_api::DefaultChannels;
 use salve_api::{
     Access, ChannelKind, Event, EventId, Failure, FailureKind, HistoryAccess, Member, MemberState,
-    Membership, NotifyMode, Outcome, Role, RoomId, Upload, UserId,
+    Membership, NotifyMode, Outcome, Role, RoomId, RoomNickname, Upload, UserId,
 };
 use serde_json::json;
 use std::{rc::Rc, sync::Arc, time::Duration};
@@ -66,7 +66,7 @@ where
     InitialStateEvent::new(EmptyStateKey, content).to_raw_any()
 }
 
-/// Permissões de partida: qualquer membro entra em chamadas; o resto segue o padrão.
+/// Allow all members to join calls. Keep the remaining default permissions.
 pub(crate) fn power_levels<T>(users: &[(OwnedUserId, i64)], announcements: bool) -> Result<Raw<T>> {
     let users: serde_json::Map<String, serde_json::Value> =
         users.iter().map(|(user, level)| (user.to_string(), json!(level))).collect();
@@ -99,23 +99,23 @@ impl Session {
 
     async fn create(&self, request: create_room::v3::Request) -> Result<OwnedRoomId> {
         let room = self.client.create_room(request).await.map_err(error::sdk)?;
-        // Sem o estado sincronizado não se sabe quem criou, o que as salas filhas precisam saber.
+        // Child rooms need creator information that is unavailable until state syncs.
         self.await_sync(room.room_id()).await;
         let _ = self.rooms_dirty.unbounded_send(Some(room.room_id().to_owned()));
         Ok(room.room_id().to_owned())
     }
 
-    /// Segura as salas novas fora da lista até a criação dizer o que elas são.
+    /// Withhold new rooms from the list until their creation requests establish their type.
     pub(crate) fn creating(&self) -> Creating<'_> {
         self.creating.set(self.creating.get() + 1);
         Creating(self)
     }
 
-    /// Espera a sala chegar pela sincronização.
+    /// Wait for sync to deliver the room.
     pub(crate) async fn await_sync(&self, room: &SdkRoomId) {
         let echo = self.client.await_room_remote_echo(room);
         if matrix_sdk::timeout::timeout(echo, Duration::from_secs(10)).await.is_err() {
-            log::debug!("{room} ainda não sincronizada");
+            log::debug!("Room {room} has not synced yet");
         }
     }
 
@@ -128,7 +128,7 @@ impl Session {
         Ok(state(content))
     }
 
-    /// Liga `child` ao fim da lista de `parent`.
+    /// Append `child` to the list of rooms under `parent`.
     async fn add_child(
         &self,
         parent: &SdkRoom,
@@ -137,11 +137,11 @@ impl Session {
         order: u64,
     ) -> Result<()> {
         let mut content = SpaceChildEventContent::new(vec![self.server_name()?]);
-        // Tempo de criação em largura fixa: ordena como texto.
+        // Format creation timestamps at a fixed width for lexical sorting.
         let order = format!("{order:016}");
         content.order = Some(order.try_into().map_err(error::unexpected)?);
         let mut content = serde_json::to_value(&content).map_err(error::unexpected)?;
-        // Quem ainda não entrou não enxerga as permissões do canal: a hierarquia leva esta marca.
+        // People outside the channel cannot read its permissions. Include a hint in the hierarchy.
         if announcements {
             content[spaces::ANNOUNCEMENTS_HINT] = true.into();
         }
@@ -185,7 +185,8 @@ impl Session {
                 (&names.announcements, ChannelKind::Announcements),
                 (&names.voice, ChannelKind::Voice),
             ];
-            // Juntos, para um provedor lento não triplicar a espera; a ordem vai no `order`.
+            // Create channels concurrently on slow providers and preserve their display order through
+            // `order`.
             let first = now_order();
             let created = future::join_all(channels.iter().zip(first..).map(|(&(name, kind), order)| {
                 let id = &id;
@@ -194,7 +195,7 @@ impl Session {
             .await;
             for ((name, _), result) in channels.into_iter().zip(created) {
                 if let Err(failure) = result {
-                    log::warn!("canal {name} não criado: {failure}");
+                    log::warn!(error:? = failure; "Could not create a default channel");
                     missing.push(name.clone());
                 }
             }
@@ -203,7 +204,7 @@ impl Session {
     }
 
     pub(crate) async fn create_category(&self, community: &RoomId, name: &str) -> Result<Outcome> {
-        let community = self.room(community)?;
+        let community = self.editable_space(community).await?;
         let mut creation = CreationContent::new();
         creation.room_type = Some(RoomType::Space);
         let _creating = self.creating();
@@ -215,16 +216,23 @@ impl Session {
             vec![self.parent_state(community.room_id())?, state(restricted_to(community.room_id()))];
         request.power_level_content_override = Some(power_levels(&self.staff(&community).await?, false)?);
         let id = self.create(request).await?;
-        self.add_child(&community, &id, false, now_order()).await?;
+        if let Err(failure) = self.add_child(&community, &id, false, now_order()).await {
+            if let Some(category) = self.client.get_room(&id)
+                && let Err(error) = category.leave().await
+            {
+                log::warn!(error:? = error; "Could not leave an unlinked category");
+            }
+            return Err(failure);
+        }
         Ok(Outcome::Room(RoomId::new(id.as_str())))
     }
 
-    /// Cargos da comunidade, copiados para as salas novas. Cada sala continua com os seus.
+    /// Copy community roles into new rooms. Each room retains its own roles afterwards.
     async fn staff(&self, community: &SdkRoom) -> Result<Vec<(OwnedUserId, i64)>> {
         self.await_sync(community.room_id()).await;
         let creators = community
             .creators()
-            .ok_or_else(|| Failure::new(FailureKind::Unexpected, "a comunidade ainda não sincronizou"))?;
+            .ok_or_else(|| Failure::new(FailureKind::Unexpected, "The community has not synced yet"))?;
         let levels = rooms::power_levels(community).await;
         let mut users: Vec<(OwnedUserId, i64)> =
             levels.users.iter().map(|(user, level)| (user.clone(), i64::from(*level))).collect();
@@ -233,7 +241,8 @@ impl Session {
         {
             users.push((me.to_owned(), ADMIN));
         }
-        // Criadores (sala versão 12+) já têm poder total e não podem constar na lista.
+        // Room creators already have full power in room versions 12 and later and must be omitted from this
+        // list.
         users.retain(|(user, _)| {
             !creators.contains(user) || levels.for_user(user) != UserPowerLevel::Infinite
         });
@@ -248,6 +257,8 @@ impl Session {
         kind: ChannelKind,
         access: Access,
     ) -> Result<Outcome> {
+        let root = self.editable_space(community).await?;
+        self.category_in(&root, category).await?;
         let _creating = self.creating();
         let id = self.new_channel(community, category, name, kind, access, now_order()).await?;
         Ok(Outcome::Room(RoomId::new(id.as_str())))
@@ -278,6 +289,7 @@ impl Session {
         let rule = match access {
             Access::Community => restricted_to(community.room_id()),
             Access::InviteOnly => RoomJoinRulesEventContent::new(JoinRule::Invite),
+            Access::Request => RoomJoinRulesEventContent::new(JoinRule::Knock),
             Access::Public => RoomJoinRulesEventContent::new(JoinRule::Public),
         };
         request.initial_state = vec![
@@ -285,9 +297,8 @@ impl Session {
             state(rule),
             state(RoomHistoryVisibilityEventContent::new(HistoryVisibility::Shared)),
         ];
-        // Canal fechado é conversa privada: cifrado. Canal aberto mantém o histórico legível
-        // para quem chega depois.
-        if access == Access::InviteOnly {
+        // Encrypt private channels. Keep public channel history readable for newcomers.
+        if matches!(access, Access::InviteOnly | Access::Request) {
             request.initial_state.push(state(RoomEncryptionEventContent::with_recommended_defaults()));
         }
         request.power_level_content_override =
@@ -296,14 +307,14 @@ impl Session {
         let id = room.room_id().to_owned();
         let announcements = kind == ChannelKind::Announcements;
         if let Err(failure) = self.add_child(&parent, &id, announcements, order).await {
-            // Fora da comunidade sobraria uma conversa solta que ninguém pediu.
+            // A channel unattached to its community would appear as an unexpected standalone chat.
             if let Err(error) = room.leave().await {
-                log::warn!("canal órfão {id} não abandonado: {error}");
+                log::warn!(error:? = error; "Could not leave orphaned channel");
             }
             return Err(failure);
         }
         self.unlisted.borrow_mut().insert(id.clone());
-        // Sem o estado sincronizado não se abre o canal.
+        // Wait for room state before opening the channel.
         self.await_sync(&id).await;
         let _ = self.rooms_dirty.unbounded_send(Some(id.clone()));
         Ok(id)
@@ -315,8 +326,8 @@ impl Session {
         self.join_with(id.as_str(), &via).await
     }
 
-    /// Servidores pelos quais dá para alcançar a sala.
-    async fn via(&self, id: &SdkRoomId) -> Vec<OwnedServerName> {
+    /// Servers through which the room can be reached.
+    pub(crate) async fn via(&self, id: &SdkRoomId) -> Vec<OwnedServerName> {
         for space in self.client.rooms() {
             if space.is_space() && space.state() == RoomState::Joined {
                 let children = spaces::local_children(&space).await;
@@ -325,7 +336,7 @@ impl Session {
                 }
             }
         }
-        // Salas até a versão 11 trazem o servidor no próprio ID.
+        // Room IDs up to version 11 include a server name.
         let own = self.client.user_id().map(|user| user.server_name().to_owned());
         id.server_name().map(ToOwned::to_owned).into_iter().chain(own).collect()
     }
@@ -340,14 +351,14 @@ impl Session {
             Some(room) => room.is_direct().await.unwrap_or_default(),
             None => false,
         };
-        // A comunidade só deixa os convites quando já houver o que mostrar.
+        // Show the invitation until the community has something to display.
         let joining = match &invited {
             Some(room) if room.is_space() => {
                 Some(self.joining(room.room_id(), rooms::membership(self, room).await))
             }
             _ => None,
         };
-        // Sabido antes de entrar: senão a conversa passa um instante com cara de grupo.
+        // Record the direct chat partner before joining to prevent a brief appearance as a group.
         if direct
             && let Some(room) = &invited
             && let Some(inviter) = room.invite_details().await.ok().and_then(|invite| invite.inviter)
@@ -355,16 +366,16 @@ impl Session {
             let user = inviter.user_id().to_owned();
             self.direct_hints.borrow_mut().insert(room.room_id().to_owned(), user);
         }
-        // O IndexedDB do SDK nunca apaga o estado do convite, que passa a valer mais que o da sala:
-        // quem aceitou seguiria "convidado" e sem os outros membros. Apagado antes de entrar.
+        // Clear stale invitation state before joining on IndexedDB. Otherwise the invitation can overshadow
+        // joined room state, hiding other members and leaving the room displayed as invited.
         #[cfg(target_family = "wasm")]
         if let Some(room) = &invited
             && let Err(error) = self.client.state_store().remove_room(room.room_id()).await
         {
-            log::warn!("estado do convite não apagado: {error}");
+            log::warn!(error:? = error; "Could not clear the saved invitation");
         }
         let joined = self.client.join_room_by_id_or_alias(&address, via).await;
-        // Sem a entrada, o convite apagado volta: senão sumiria ao recarregar a página.
+        // If joining fails, restore the invitation so it survives a page reload.
         #[cfg(target_family = "wasm")]
         if let Some(room) = &invited
             && joined.is_err()
@@ -372,19 +383,19 @@ impl Session {
             let mut changes = matrix_sdk::StateChanges::default();
             changes.add_room(room.clone_info());
             if let Err(error) = self.client.state_store().save_changes(&changes).await {
-                log::warn!("convite não regravado: {error}");
+                log::warn!(error:? = error; "Could not restore the invitation");
             }
         }
         let room = joined.map_err(error::sdk)?;
         if direct && let Err(error) = room.set_is_direct(true).await {
-            log::warn!("conversa não marcada como direta: {error}");
+            log::warn!(error:? = error; "Could not mark chat as direct");
         }
-        // Para saber o tipo dela.
+        // Wait until the room type is known.
         self.await_sync(room.room_id()).await;
         if joining.is_some() || room.is_space() {
-            // A entrada na comunidade já aconteceu; um canal que falhe pode ser aberto depois.
+            // The community is joined. Failed channels can still be opened individually later.
             if let Err(failure) = spaces::join_open_rooms(self, room.room_id()).await {
-                log::warn!("canais de {} não abertos: {failure}", room.room_id());
+                log::warn!(error:? = failure; "Could not open all community channels");
             }
         }
         drop(joining);
@@ -393,20 +404,19 @@ impl Session {
         Ok(Outcome::Room(id))
     }
 
-    /// Mantém o convite no que a interface recebe, e os canais fora da lista de conversas, enquanto
-    /// se entra em uma comunidade.
+    /// Keep the invitation visible and child channels out of the chat list while joining a community.
     fn joining<'a>(&'a self, space: &'a SdkRoomId, invite: Membership) -> Joining<'a> {
         self.joining.borrow_mut().insert(space.to_owned(), invite);
         Joining { space, _creating: self.creating() }
     }
 
-    /// O pedido de entrada só termina quando a sala já deixou de ser convite no que a interface vê.
+    /// Finish joining only after the UI receives the change from invited to joined.
     async fn await_listed(&self, id: &RoomId) {
         let mut listed = self.listed.subscribe();
         let _ = self.rooms_dirty.unbounded_send(None);
         let published = listed.wait_for(|listed| listed.contains(id));
         if matrix_sdk::timeout::timeout(published, Duration::from_secs(10)).await.is_err() {
-            log::warn!("a entrada em {id:?} ainda não apareceu nas listas");
+            log::warn!("Joined room has not appeared in the room lists");
         }
     }
 
@@ -429,7 +439,7 @@ impl Session {
             MatrixId::Room(id) => self.join_with(id.as_str(), &via).await,
             MatrixId::RoomAlias(alias) => self.join_with(alias.as_str(), &via).await,
             MatrixId::Event(room, _) => self.join_with(room.as_str(), &via).await,
-            _ => Err(error::not_found("o endereço não é de uma sala")),
+            _ => Err(error::not_found("Expected a room address")),
         }
     }
 
@@ -439,13 +449,13 @@ impl Session {
         leaving.retain(|room| matches!(room.state(), RoomState::Joined | RoomState::Invited));
         for child in leaving {
             if let Err(error) = child.leave().await {
-                log::warn!("não saiu de {}: {error}", child.room_id());
+                log::warn!(error:? = error; "Could not leave a child room");
             }
         }
         room.leave().await.map_err(error::sdk)?;
         self.timelines.remove(room.room_id());
         if let Err(error) = room.forget().await {
-            log::debug!("sala não esquecida: {error}");
+            log::debug!("Could not forget room: {error}");
         }
         let _ = self.rooms_dirty.unbounded_send(None);
         Ok(Outcome::Done)
@@ -456,8 +466,21 @@ impl Session {
         Ok(Outcome::Link(link.to_string().into()))
     }
 
-    pub(crate) async fn invite(&self, id: &RoomId, users: &[UserId]) -> Result<Outcome> {
+    /// Users with admin rights in a trusted direct chat should still get
+    /// a separate room when starting a group. Check here as well as in the UI.
+    pub(crate) fn group_room(&self, id: &RoomId) -> Result<SdkRoom> {
         let room = self.room(id)?;
+        if rooms::direct_room(self, &room) || crate::notes::owned(&room) {
+            return Err(Failure::new(
+                FailureKind::PermissionDenied,
+                "Create a separate group for more people",
+            ));
+        }
+        Ok(room)
+    }
+
+    pub(crate) async fn invite(&self, id: &RoomId, users: &[UserId]) -> Result<Outcome> {
+        let room = self.group_room(id)?;
         for user in users {
             room.invite_user_by_id(&parse_user(user)?).await.map_err(error::sdk)?;
         }
@@ -471,8 +494,8 @@ impl Session {
         topic: Option<Arc<str>>,
         access: Option<Access>,
     ) -> Result<Outcome> {
-        let room = self.room(id)?;
-        // A tela manda nome e assunto mesmo sem mudança: repetir o valor viraria um aviso na conversa.
+        let room = self.group_room(id)?;
+        // Avoid emitting redundant notices when a form submits an unchanged name or topic.
         if let Some(name) = name
             && room.name().as_deref() != Some(&*name)
         {
@@ -487,10 +510,11 @@ impl Session {
             let content = match access {
                 Access::Community => restricted_to(&self.community_of(&room).await?),
                 Access::InviteOnly => RoomJoinRulesEventContent::new(JoinRule::Invite),
+                Access::Request => RoomJoinRulesEventContent::new(JoinRule::Knock),
                 Access::Public => RoomJoinRulesEventContent::new(JoinRule::Public),
             };
-            // Canal fechado é conversa privada: cifrado antes de fechar, como na criação.
-            if access == Access::InviteOnly
+            // Encrypt a channel before restricting access, as on creation.
+            if matches!(access, Access::InviteOnly | Access::Request)
                 && !room.latest_encryption_state().await.map_err(error::sdk)?.is_encrypted()
             {
                 room.enable_encryption().await.map_err(error::sdk)?;
@@ -500,10 +524,10 @@ impl Session {
         Ok(Outcome::Done)
     }
 
-    /// Comunidade do canal: sobe de pai em pai até o topo.
+    /// Walk up through parents to find the channel's top-level community.
     async fn community_of(&self, room: &SdkRoom) -> Result<OwnedRoomId> {
         let mut current = room.room_id().to_owned();
-        // Categorias têm um nível; o limite evita ciclos.
+        // Categories have one level. Bound the walk to handle cycles.
         for _ in 0..8 {
             let mut parent = None;
             for space in self.client.rooms() {
@@ -521,13 +545,13 @@ impl Session {
             }
         }
         if current == room.room_id() {
-            return Err(Failure::new(FailureKind::NotFound, "a sala não pertence a uma comunidade"));
+            return Err(Failure::new(FailureKind::NotFound, "This room does not belong to a community"));
         }
         Ok(current)
     }
 
     pub(crate) async fn set_room_avatar(&self, id: &RoomId, image: Option<Upload>) -> Result<Outcome> {
-        let room = self.room(id)?;
+        let room = self.group_room(id)?;
         match image {
             Some(image) => {
                 let url = media::upload(&self.client, &image).await?;
@@ -557,7 +581,17 @@ impl Session {
             HistoryAccess::Anyone => HistoryVisibility::WorldReadable,
         };
         let content = RoomHistoryVisibilityEventContent::new(visibility);
-        self.room(id)?.send_state_event(content).await.map_err(error::sdk)?;
+        self.group_room(id)?.send_state_event(content).await.map_err(error::sdk)?;
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn set_nickname(&self, id: &RoomId, name: &RoomNickname) -> Result<Outcome> {
+        let room = self.group_room(id)?;
+        if room.state() != RoomState::Joined || room.is_space() {
+            return Err(Failure::new(FailureKind::PermissionDenied, "Choose a joined group or channel"));
+        }
+        // The SDK copies our own membership event, retaining the avatar and other fields.
+        room.set_own_member_display_name(Some(name.as_str().to_owned())).await.map_err(error::sdk)?;
         Ok(Outcome::Done)
     }
 
@@ -576,6 +610,45 @@ impl Session {
 
     pub(crate) async fn set_favourite(&self, id: &RoomId, favourite: bool) -> Result<Outcome> {
         self.room(id)?.set_is_favourite(favourite, None).await.map_err(error::sdk)?;
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn set_chat_tag(&self, id: &RoomId, key: &str, enabled: bool) -> Result<Outcome> {
+        use matrix_sdk::ruma::events::tag::{TagInfo, TagName};
+
+        let room = self.room(id)?;
+        let tag = TagName::from(key);
+        if enabled {
+            room.set_tag(tag, TagInfo::new()).await.map_err(error::sdk)?;
+        } else {
+            room.remove_tag(tag).await.map_err(error::sdk)?;
+        }
+        Ok(Outcome::Done)
+    }
+
+    pub(crate) async fn edit_chat_list(
+        &self,
+        list: &salve_api::ChatList,
+        add: &[RoomId],
+        remove: &[RoomId],
+    ) -> Result<Outcome> {
+        // Preflight the whole diff. A stale picker must never modify a room
+        // we've left, or issue conflicting operations for the same tag.
+        let mut seen = std::collections::HashSet::new();
+        for id in add.iter().chain(remove) {
+            if !seen.insert(id) {
+                return Err(error::unexpected("Duplicate chat list operation"));
+            }
+            if self.room(id)?.state() != RoomState::Joined {
+                return Err(error::not_found("Chat is no longer joined"));
+            }
+        }
+        let key = format!("u.{}", list.name());
+        for (rooms, enabled) in [(add, true), (remove, false)] {
+            for id in rooms {
+                self.set_chat_tag(id, &key, enabled).await?;
+            }
+        }
         Ok(Outcome::Done)
     }
 
@@ -612,7 +685,7 @@ impl Session {
         Ok(Outcome::Link(link.to_string().into()))
     }
 
-    /// Salas em que uma ação sobre a comunidade também vale.
+    /// Child rooms to which a community action also applies.
     async fn with_descendants(&self, room: SdkRoom) -> Vec<SdkRoom> {
         let mut all = if room.is_space() { spaces::descendants(self, &room).await } else { Vec::new() };
         all.retain(|room| room.state() == RoomState::Joined);
@@ -633,9 +706,9 @@ impl Session {
             let result = room.update_power_levels(vec![(&user, level)]).await;
             match result {
                 Ok(_) => {}
-                // A comunidade é o pedido; nas salas dela vai até onde houver autoridade.
+                // Apply the requested change to the community first, then to child rooms where permitted.
                 Err(error) if index == 0 => return Err(error::sdk(error)),
-                Err(error) => log::warn!("cargo não aplicado em {}: {error}", room.room_id()),
+                Err(error) => log::warn!(error:? = error; "Role change failed in one room"),
             }
         }
         Ok(Outcome::Done)
@@ -665,7 +738,7 @@ impl Session {
             match result {
                 Ok(()) => {}
                 Err(error) if index == 0 => return Err(error::sdk(error)),
-                Err(error) => log::warn!("moderação não aplicada em {}: {error}", room.room_id()),
+                Err(error) => log::warn!(error:? = error; "Moderation failed in one room"),
             }
         }
         Ok(Outcome::Done)
@@ -704,30 +777,33 @@ impl Session {
     }
 
     async fn members_of(&self, room: &SdkRoom) -> Result<Arc<[Member]>> {
-        let memberships = RoomMemberships::JOIN | RoomMemberships::INVITE | RoomMemberships::BAN;
+        let memberships =
+            RoomMemberships::JOIN | RoomMemberships::INVITE | RoomMemberships::BAN | RoomMemberships::KNOCK;
         let members = room.members(memberships).await.map_err(error::sdk)?;
         let me = self.own_user()?;
         let levels = rooms::power_levels(room).await;
         let my_level = levels.for_user(me);
         let can_remove = levels.user_can_kick(me) || levels.user_can_ban(me);
+        let can_review = levels.user_can_invite(me) || levels.user_can_kick(me);
         let mut list: Vec<Member> = members
             .iter()
             .map(|member| {
                 let level = levels.for_user(member.user_id());
                 Member {
-                    person: salve_api::Person {
-                        id: UserId::new(member.user_id().as_str()),
-                        name: member.display_name().unwrap_or_else(|| member.user_id().localpart()).into(),
-                        avatar: self.avatar_id(member.avatar_url()),
-                    },
+                    person: rooms::person_from_member(self, member.user_id(), Some(member)),
                     role: role(level),
                     presence: self.presence.get(member.user_id()),
                     state: match member.membership().as_str() {
                         "ban" => MemberState::Banned,
                         "invite" => MemberState::Invited,
+                        "knock" => MemberState::Requesting,
                         _ => MemberState::Joined,
                     },
-                    can_moderate: can_remove && member.user_id() != me && my_level > level,
+                    can_moderate: if member.membership().as_str() == "knock" {
+                        can_review
+                    } else {
+                        can_remove && member.user_id() != me && my_level > level
+                    },
                 }
             })
             .collect();
@@ -752,7 +828,7 @@ fn role(level: UserPowerLevel) -> Role {
     }
 }
 
-/// Uma criação em andamento; ao terminar, a lista de salas é refeita.
+/// Refresh the room list when creation finishes.
 pub(crate) struct Creating<'a>(&'a Session);
 
 impl Drop for Creating<'_> {
@@ -762,7 +838,7 @@ impl Drop for Creating<'_> {
     }
 }
 
-/// Uma comunidade em que se está entrando.
+/// Track the community being joined.
 struct Joining<'a> {
     space: &'a SdkRoomId,
     _creating: Creating<'a>,
@@ -770,12 +846,12 @@ struct Joining<'a> {
 
 impl Drop for Joining<'_> {
     fn drop(&mut self) {
-        // Antes de `_creating`, que refaz a lista.
+        // Drop before `_creating` refreshes the list.
         self._creating.0.joining.borrow_mut().remove(self.space);
     }
 }
 
-/// Posição de um canal novo: o tempo de criação.
+/// Use creation time as the position of a new channel.
 fn now_order() -> u64 {
     MilliSecondsSinceUnixEpoch::now().0.into()
 }
@@ -804,7 +880,7 @@ async fn publish_members(session: &Session, room: &SdkRoom) {
                     session.emit(Event::Members { room, members });
                 }
             }
-            Err(failure) => log::warn!("membros de {} indisponíveis: {failure}", room.room_id()),
+            Err(failure) => log::warn!(error:? = failure; "Member list unavailable"),
         }
         select! {
             update = updates.recv().fuse() => match update {

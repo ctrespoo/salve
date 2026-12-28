@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 800 224">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#382c72"/><stop offset="1" stop-color="#cf576f"/></linearGradient>
+    <path id="flag" d="M0 0h42v52L21 40 0 52z"/>
+    <path id="star" d="M0-13 3-3 13 0 3 3 0 13-3 3-13 0-3-3z" fill="#ffe5a3"/>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h800v224H0z"/>
+  <circle cx="599" cy="101" r="36" fill="#ffe5a3"/>
+  <path fill="#5e3871" d="M0 157q40-43 147 2t167 0q98-63 188 0t157-6q83-62 141-25v96H0z"/>
+  <path fill="#2d255c" d="m0 176 38-23 30 17v-46l48-24 48 24v61l26-12 27 12v19h72v-21l31-17 36 17v15h56v-23l48-19 48 19v20h123v-41l34-17 34 17v25h28v-61l36-17 38 17v106H0z"/>
+  <path stroke="#ffcf5e" stroke-width="11" d="M97 135v16m33-16v16m185 39v12m130-19v13m30-13v13m179-11v15m82-40v14m29-14v14"/>
+  <path fill="none" stroke="#ffddd4" stroke-width="4" d="M-14 3Q281 156 573-9M512-10Q661 71 818 5"/>
+  <use xlink:href="#flag" transform="translate(14 17) rotate(24)" fill="#ffc252"/>
+  <use xlink:href="#flag" transform="translate(77 43) rotate(18)" fill="#fa726e"/>
+  <use xlink:href="#flag" transform="translate(141 63) rotate(11)" fill="#65dfc3"/>
+  <use xlink:href="#flag" transform="translate(206 73) rotate(5)" fill="#ffc252"/>
+  <use xlink:href="#flag" transform="translate(273 77) rotate(-2)" fill="#fa726e"/>
+  <use xlink:href="#flag" transform="translate(340 72) rotate(-9)" fill="#65dfc3"/>
+  <use xlink:href="#flag" transform="translate(406 59) rotate(-16)" fill="#ffc252"/>
+  <use xlink:href="#flag" transform="translate(471 40) rotate(-24)" fill="#fa726e"/>
+  <use xlink:href="#flag" transform="translate(546 6) rotate(18) scale(.74)" fill="#ffc252"/>
+  <use xlink:href="#flag" transform="translate(598 23) rotate(8) scale(.74)" fill="#65dfc3"/>
+  <use xlink:href="#flag" transform="translate(652 32) scale(.74)" fill="#fa726e"/>
+  <use xlink:href="#flag" transform="translate(706 30) rotate(-10) scale(.74)" fill="#ffc252"/>
+  <use xlink:href="#flag" transform="translate(758 24) rotate(-19) scale(.74)" fill="#65dfc3"/>
+  <use xlink:href="#star" x="209" y="29"/><use xlink:href="#star" x="383" y="132"/>
+  <use xlink:href="#star" x="511" y="97"/><use xlink:href="#star" x="686" y="104"/>
+</svg>

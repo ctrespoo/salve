@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-Roda um programa em uma área de trabalho separada do Windows, sem nada aparecer na tela.
-A entrada e a saída passam direto, então o driver do GPUI funciona:
-  'screenshot foto.png' | powershell -File infra\dev\headless.ps1 target\debug\salve.exe
+Run a program on a separate Windows desktop without covering the user's screen.
+Standard input and output are passed through for the GPUI driver.
+  'screenshot target/demo.png' | powershell -File infra\dev\headless.ps1 target\debug\salve.exe
 #>
 param(
     [Parameter(Mandatory)][string]$Program,
@@ -38,6 +38,7 @@ public static class Headless
         int flags, IntPtr environment, string directory, ref Startup startup, out Started started);
     [DllImport("kernel32")] static extern IntPtr GetStdHandle(int which);
     [DllImport("kernel32")] static extern bool SetHandleInformation(IntPtr handle, int mask, int flags);
+    [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("kernel32")] static extern int WaitForSingleObject(IntPtr handle, int timeout);
     [DllImport("kernel32")] static extern bool GetExitCodeProcess(IntPtr process, out int code);
 
@@ -56,10 +57,15 @@ public static class Headless
             var command = new StringBuilder("\"" + program + "\" " + arguments);
             if (!CreateProcessW(program, command, IntPtr.Zero, IntPtr.Zero, true, 0, IntPtr.Zero, directory, ref startup, out started))
                 throw new Win32Exception();
-            WaitForSingleObject(started.Process, -1);
-            int code;
-            GetExitCodeProcess(started.Process, out code);
-            return code;
+            CloseHandle(started.Thread);
+            try
+            {
+                int code;
+                if (WaitForSingleObject(started.Process, -1) != 0 || !GetExitCodeProcess(started.Process, out code))
+                    throw new Win32Exception();
+                return code;
+            }
+            finally { CloseHandle(started.Process); }
         }
         finally { CloseDesktop(desktop); }
     }

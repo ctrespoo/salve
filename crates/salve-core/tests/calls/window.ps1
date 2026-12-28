@@ -1,26 +1,51 @@
-# Janela de teste para transmitir: fundo magenta e um contador que muda. Fica fora da tela, sem
-# botão na barra e sem tomar o foco; a captura a pega do mesmo jeito. A área de trabalho escondida do
-# `infra/dev/headless.ps1` não serve: a captura de tela do Windows não funciona nela.
+# A 720p synthetic source. A nearly transparent, click-through window keeps drawing
+# without taking focus. Windows may suspend capture for windows entirely off screen.
+param([string]$Title = 'salve-rtc-window')
+$ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @'
-public class OffscreenForm : System.Windows.Forms.Form
+using System;
+using System.Drawing;
+using System.Windows.Forms;
+
+public sealed class TestSource : Form
 {
+    private readonly Timer clock = new Timer { Interval = 50 };
+    private int frame;
+    protected override CreateParams CreateParams {
+        get {
+            var cp = base.CreateParams;
+            cp.ExStyle |= 0x08000000 | 0x00000020; // WS_EX_NOACTIVATE | WS_EX_TRANSPARENT
+            return cp;
+        }
+    }
     protected override bool ShowWithoutActivation { get { return true; } }
+    public TestSource(string title)
+    {
+        Text = title;
+        DoubleBuffered = true;
+        ShowInTaskbar = false;
+        FormBorderStyle = FormBorderStyle.None;
+        StartPosition = FormStartPosition.Manual;
+        ClientSize = new Size(1280,720);
+        var bounds = SystemInformation.VirtualScreen;
+        Opacity = 0.005;
+        Location = new Point(bounds.Left, bounds.Top);
+        clock.Tick += (sender, args) => { ++frame; Invalidate(); };
+        clock.Start();
+    }
+    protected override void OnPaint(PaintEventArgs args)
+    {
+        var canvas = args.Graphics;
+        canvas.Clear(Color.Magenta);
+        canvas.FillRectangle(frame % 16 < 8 ? Brushes.Cyan : Brushes.Lime, 824, 223, 272, 274);
+        canvas.DrawString(frame.ToString(), Font, Brushes.Black, 32, 32);
+    }
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) clock.Dispose();
+        base.Dispose(disposing);
+    }
 }
 '@
-$form = New-Object OffscreenForm
-$form.Text = 'salve-rtc-window'
-$form.ShowInTaskbar = $false
-$form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-$form.Location = New-Object System.Drawing.Point(-4000, -4000)
-$form.ClientSize = New-Object System.Drawing.Size(640, 360)
-$form.BackColor = [System.Drawing.Color]::Magenta
-$label = New-Object System.Windows.Forms.Label
-$label.Location = New-Object System.Drawing.Point(10, 10)
-$label.AutoSize = $true
-$form.Controls.Add($label)
-$timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 50
-$timer.Add_Tick({ $label.Text = [string][DateTime]::Now.Ticks })
-$timer.Start()
-[System.Windows.Forms.Application]::Run($form)
+[System.Windows.Forms.Application]::Run([TestSource]::new($Title))

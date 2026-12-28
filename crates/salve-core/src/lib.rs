@@ -1,24 +1,35 @@
-//! Núcleo do Salve: implementa o contrato de `salve-api` sobre o matrix-rust-sdk.
+//! Salve's implementation of the `salve-api` contract using matrix-rust-sdk.
 //!
-//! A casca monta um [`Config`] e chama [`start`]. No Windows o núcleo roda em uma thread própria;
-//! na Web, na própria thread da página. Detalhes em `crates/salve-core/README.md`.
+//! Clients provide [`Config`] and call [`start`]. The core runs on a dedicated thread on Windows and on the
+//! page thread on the Web. See `crates/salve-core/README.md`.
 
 #![recursion_limit = "256"]
 
 mod account;
+mod activity;
 mod actor;
 mod auth;
+mod bookmarks;
 mod calls;
 mod config;
+mod contacts;
+mod delivery;
+mod directory;
+mod directory_admin;
+mod drafts;
 mod error;
 mod formatted;
+mod keywords;
 mod manage;
 mod media;
 mod mentions;
 mod messages;
+mod notes;
 mod notify;
 mod people;
+mod polls;
 mod presence;
+mod profile;
 mod queue;
 mod reaction;
 mod rooms;
@@ -27,10 +38,14 @@ mod search;
 mod secrets;
 mod security;
 mod session;
+mod space_edit;
 mod spaces;
+mod spoilers;
+mod stickers;
 mod timeline;
+mod typing;
 
-pub use config::{CallEngineHandle, CallSetup, Config, DefaultChannels, OAuthRedirect};
+pub use config::{CallEngineHandle, CallSetup, Config, OAuthRedirect};
 pub use runtime::{OAUTH_CHANNEL, TAB_LOCKED, start};
 #[cfg(not(target_family = "wasm"))]
 pub use runtime::{Shutdown, start_with_shutdown};

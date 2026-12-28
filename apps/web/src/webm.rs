@@ -1,6 +1,6 @@
-//! Troca o contêiner WebM por Ogg sem recodificar o Opus.
+//! Remux Opus from WebM into Ogg without re-encoding.
 //!
-//! Chrome e Edge só gravam Opus em WebM, e outros clientes Matrix esperam mensagens de voz em Ogg.
+//! Chrome and Edge may record WebM, while other Matrix clients expect Ogg voice messages.
 
 use ogg::{PacketWriteEndInfo, PacketWriter};
 
@@ -14,7 +14,7 @@ const SIMPLE_BLOCK: u32 = 0xA3;
 const BLOCK: u32 = 0xA1;
 const SERIAL: u32 = 0x5341_4c56;
 
-/// Inteiro de largura variável do EBML. Devolve o valor, o tamanho e se é "desconhecido".
+/// Read an EBML variable-width integer. Return its value, byte count and unknown-size flag.
 fn vint(data: &[u8], keep_marker: bool) -> Option<(u64, usize, bool)> {
     let first = *data.first()?;
     let length = first.leading_zeros() as usize + 1;
@@ -31,7 +31,7 @@ fn vint(data: &[u8], keep_marker: bool) -> Option<(u64, usize, bool)> {
     Some((value, length, unknown))
 }
 
-/// Amostras a 48 kHz de um pacote Opus, pelo byte TOC (RFC 6716, seção 3.1).
+/// Number of 48 kHz samples per Opus packet from its TOC byte (RFC 6716, section 3.1).
 fn packet_samples(packet: &[u8]) -> Option<u64> {
     let toc = *packet.first()?;
     let config = toc >> 3;
@@ -48,7 +48,7 @@ fn packet_samples(packet: &[u8]) -> Option<u64> {
     Some(frame * frames)
 }
 
-/// Cabeçalho e pacotes Opus. Um arquivo cortado rende o que houver antes do corte.
+/// Read the Opus header and complete packets preceding a truncated tail.
 fn demux(mut data: &[u8]) -> (Option<&[u8]>, Vec<&[u8]>) {
     let (mut head, mut packets) = (None, Vec::new());
     while let Some((id, id_length, _)) = vint(data, true) {
@@ -57,8 +57,7 @@ fn demux(mut data: &[u8]) -> (Option<&[u8]>, Vec<&[u8]>) {
         };
         data = &data[id_length + size_length..];
         let id = u32::try_from(id).unwrap_or(0);
-        // Nos elementos que só agrupam, basta seguir lendo os filhos; assim tamanhos
-        // desconhecidos, comuns na gravação ao vivo, não atrapalham.
+        // Descend into grouping elements without skipping ahead. Live recordings often use unknown sizes.
         if matches!(id, SEGMENT | CLUSTER | BLOCK_GROUP | TRACKS | TRACK_ENTRY) {
             continue;
         }
@@ -71,7 +70,7 @@ fn demux(mut data: &[u8]) -> (Option<&[u8]>, Vec<&[u8]>) {
         match id {
             CODEC_PRIVATE if body.starts_with(b"OpusHead") => head = Some(body),
             SIMPLE_BLOCK | BLOCK => {
-                // Número da faixa, 2 bytes de tempo e 1 de sinalizadores. O MediaRecorder não usa lacing.
+                // Track number, two timestamp bytes and one flag byte. MediaRecorder does not use lacing.
                 if let Some((_, track_length, _)) = vint(body, false)
                     && let Some(&flags) = body.get(track_length + 2)
                     && flags & 0x06 == 0
@@ -85,7 +84,7 @@ fn demux(mut data: &[u8]) -> (Option<&[u8]>, Vec<&[u8]>) {
     (head, packets)
 }
 
-/// `None` quando o arquivo não é um WebM com Opus.
+/// `None` unless this is a WebM file containing Opus.
 pub fn opus_to_ogg(webm: &[u8]) -> Option<Vec<u8>> {
     let (head, packets) = demux(webm);
     let head = head?;
@@ -129,10 +128,10 @@ mod tests {
         webm.extend(element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &element(&[0x63, 0xA2], head))));
         webm.extend([0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
         for byte in 0..3u8 {
-            // Config 1 (SILK, 20 ms), um quadro por pacote.
+            // Configuration 1 (SILK, 20 ms), one frame per packet.
             webm.extend(element(&[0xA3], &[0x81, 0, byte, 0x80, 0x08, byte]));
         }
-        // Um bloco cortado no fim é ignorado.
+        // Ignore incomplete trailing blocks.
         webm.extend([0xA3, 0x90, 0x81]);
 
         let ogg = opus_to_ogg(&webm).unwrap();

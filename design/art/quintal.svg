@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1600 1120">
+  <defs>
+    <g id="tile" fill="none" stroke="#9e95ae" stroke-opacity=".105" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Kites, coffee, a coastal sunset and the Salve sun. -->
+      <path d="m54 12 32 17-8 38-38-9Zm0 0 24 55M40 58l46-29M78 67q18 9 4 18t-3 22M90 79l-12-4m10 19-14-2"/>
+      <g transform="translate(175 48) rotate(10)">
+        <path d="M-30-7h54q2 33-26 33T-30-7Zm55 4q21 0 9 14l-12 2m-54 17h65M-13-15q8-5 0-12t1-12M7-15q8-5 0-12t1-12"/>
+      </g>
+      <path d="M273 53a19 19 0 0 1 38 0m-51 0h65m-58 9q9 7 18 0t18 0 18 0m-42 14q8-5 14 0t14 0M292 24V13m-30 29-9-5m19-9-6-9m46 9 6-7m5 21 7-3"/>
+      <g transform="translate(332 185) rotate(-12)">
+        <path d="M-20 18q-20-12-9-34 10-19 33-15 28 4 26 27t-35 27l-18 10zm10-21q-1-3 0-7m17 4v-7m-19 19q13 11 22-2m10-39 3-10m5 15 9-6m-4 14 12-1"/>
+      </g>
+      <path d="M130 159q11-29 47-42 8 41-22 67l-13-8-3-9-9-8zm17 15-19 19m17-20 13-26m-20 44 12 16m-20-13-15 9m63-85 10-8M219 240q4-23 26-31 41-8 31 24-4 17-29 19l-19-4-11 6zm13-11h26m-28 9h17"/>
+      <path d="M14 179q33-27 71 3m-67 14q34-24 67 1m-21-13 5 18m-38-18-3 18M186 246l8-13m-23 9 1-12m32 25 8-6"/>
+      <path d="m248 114 4 12 12 4-12 4-4 12-4-12-12-4 12-4zm105-32 3 8 8 3-8 3-3 8-3-8-8-3 8-3zM83 222l3 9 9 3-9 3-3 9-3-9-9-3 9-3z"/>
+      <circle cx="105" cy="131" r="5"/><circle cx="279" cy="178" r="4"/><circle cx="27" cy="100" r="3"/><circle cx="129" cy="37" r="3"/>
+      <path d="M13 241q4-9 11-4t12-4M202 87q6 8 12 0t12-3m124 168 7-13m8 17 8-15m-243 9 25 11M379 23q-16-4-14 10t-13 10"/>
+    </g>
+    <g id="row">
+      <use xlink:href="#tile"/>
+      <use xlink:href="#tile" x="400"/>
+      <use xlink:href="#tile" x="800"/>
+      <use xlink:href="#tile" x="1200"/>
+      <use xlink:href="#tile" x="1600"/>
+    </g>
+  </defs>
+  <use xlink:href="#row"/>
+  <use xlink:href="#row" x="-200" y="280"/>
+  <use xlink:href="#row" y="560"/>
+  <use xlink:href="#row" x="-200" y="840"/>
+</svg>

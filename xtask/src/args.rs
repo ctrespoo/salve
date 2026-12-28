@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 
-/// `--nome valor` e argumentos soltos. Cada comando retira o que conhece; o resto é erro.
+/// Each command consumes its own options and rejects the remaining arguments.
 pub(crate) struct Args {
     named: HashMap<String, String>,
     free: Vec<String>,
@@ -14,9 +14,9 @@ impl Args {
         while let Some(arg) = args.next() {
             match arg.strip_prefix("--") {
                 Some(name) => {
-                    let value = args.next().with_context(|| format!("--{name} precisa de um valor"))?;
+                    let value = args.next().with_context(|| format!("--{name} requires a value"))?;
                     if named.insert(name.to_owned(), value).is_some() {
-                        bail!("--{name} repetido");
+                        bail!("duplicate option --{name}");
                     }
                 }
                 None => free.push(arg),
@@ -30,23 +30,15 @@ impl Args {
     }
 
     pub(crate) fn required(&mut self, name: &str) -> Result<String> {
-        self.optional(name).with_context(|| format!("falta --{name}"))
+        self.optional(name).with_context(|| format!("missing --{name}"))
     }
 
-    pub(crate) fn positional(&mut self, what: &str) -> Result<String> {
-        if self.free.is_empty() {
-            bail!("falta {what}");
-        }
-        Ok(self.free.remove(0))
-    }
-
-    /// Depois de retirar tudo: um argumento sobrando é erro de digitação.
     pub(crate) fn finish(self) -> Result<()> {
         if let Some(name) = self.named.keys().next() {
-            bail!("opção desconhecida: --{name}");
+            bail!("unknown option --{name}");
         }
         if let Some(value) = self.free.first() {
-            bail!("argumento a mais: {value}");
+            bail!("unexpected argument {value}");
         }
         Ok(())
     }

@@ -1,17 +1,11 @@
-# Bibliotecas modificadas
+# Vendored dependencies
 
-## gpui_platform_web
+## GPUI Web
 
-Cópia de [gpui_platform_web 0.3.0](https://crates.io/crates/gpui_platform_web/0.3.0)
-(<https://github.com/zed-industries/gpui>, Apache-2.0), ligada por `[patch.crates-io]`.
+[gpui_platform_web 0.3.0](https://crates.io/crates/gpui_platform_web/0.3.0) comes from [GPUI](https://github.com/zed-industries/gpui) under [Apache 2.0](gpui_platform_web/LICENSE-APACHE). The workspace selects this copy through `[patch.crates-io]`.
 
-No navegador o GPUI só conhece as fontes embutidas. A biblioteca já desenha com as fontes do sistema,
-pelo Canvas, alguns emojis; aqui isso vale para tudo que faltar nas fontes: CJK, árabe, hebraico,
-tailandês, símbolos e qualquer sequência de emoji. Os trechos mudados estão marcados com `Salve:`, em
-`src/canvas_fallback.rs` e `src/run_replacements.rs`.
+The browser renderer normally relies on embedded fonts. Salve extends the Canvas fallback for emoji to missing characters in other writing systems, including CJK, Arabic, Hebrew, Thai and symbols. Search for `Salve:` in [canvas_fallback.rs](gpui_platform_web/src/canvas_fallback.rs) and [run_replacements.rs](gpui_platform_web/src/run_replacements.rs) for the local changes.
 
-Limite: nas escritas ligadas (árabe, devanágari etc.) a palavra é um desenho só, então o cursor anda
-por palavra e ela não quebra no meio.
+In scripts with contextual shaping or reordering, including Arabic and Devanagari, the fallback renders an entire word as one unit. Cursor movement and wrapping can therefore operate on a whole word. Test text entry, selection and line breaking on the Web before adding a locale.
 
-Ao atualizar o GPUI, confira se a versão nova já faz isso e apague a cópia; senão, copie-a de novo e
-reaplique os trechos marcados.
+When upgrading GPUI, check whether upstream supports equivalent fallback and shaping. If so, remove the patch and the copy together. Otherwise reapply the documented changes to a clean upstream version and preserve the license and upstream notices.

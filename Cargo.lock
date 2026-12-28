@@ -239,21 +239,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alloc-no-stdlib"
-version = "2.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
-
-[[package]]
-name = "alloc-stdlib"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
-dependencies = [
- "alloc-no-stdlib",
-]
-
-[[package]]
 name = "alloca"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1120,27 +1105,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "brotli"
-version = "8.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
-dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
- "brotli-decompressor",
-]
-
-[[package]]
-name = "brotli-decompressor"
-version = "5.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
-dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
 ]
 
 [[package]]
@@ -4552,12 +4516,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "http-range-header"
-version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9171a2ea8a68358193d15dd5d70c1c10a2afc3e7e4c5bc92bc9f025cebd7359c"
-
-[[package]]
 name = "httparse"
 version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6415,16 +6373,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cbf6f36070878c42c5233846cd3de24cf9016828fd47bc22957a687298bb21fc"
 
 [[package]]
-name = "mime_guess"
-version = "2.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f7c44f8e672c00fe5308fa235f821cb4198414e1c77935c1ab6948d3fd78550e"
-dependencies = [
- "mime",
- "unicase",
-]
-
-[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8214,6 +8162,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-error"
 version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8683,7 +8637,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -8721,7 +8675,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tower",
- "tower-http 0.6.11",
+ "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
@@ -9285,16 +9239,17 @@ dependencies = [
 
 [[package]]
 name = "salve-api"
-version = "0.1.0"
+version = "2026.1228.1"
 dependencies = [
  "futures-channel",
  "serde",
  "thiserror 2.0.24",
+ "unicode-normalization",
 ]
 
 [[package]]
 name = "salve-calls"
-version = "0.1.0"
+version = "2026.1228.1"
 dependencies = [
  "futures-channel",
  "futures-executor",
@@ -9312,14 +9267,16 @@ dependencies = [
  "tokio",
  "wasapi",
  "wasm-bindgen",
+ "windows 0.62.2",
  "windows-capture 2.0.1",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "salve-core"
-version = "0.1.0"
+version = "2026.1228.1"
 dependencies = [
+ "blake3",
  "console_error_panic_hook",
  "futures-channel",
  "futures-util",
@@ -9334,12 +9291,13 @@ dependencies = [
  "matrix-sdk-common",
  "matrix-sdk-ui",
  "mime",
+ "pulldown-cmark",
  "salve-api",
  "salve-calls",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
- "unicode-normalization",
  "url",
  "uuid",
  "wasm-bindgen",
@@ -9350,7 +9308,7 @@ dependencies = [
 
 [[package]]
 name = "salve-desktop"
-version = "0.1.0"
+version = "2026.1228.1"
 dependencies = [
  "embed-resource",
  "futures-channel",
@@ -9365,6 +9323,7 @@ dependencies = [
  "salve-api",
  "salve-calls",
  "salve-core",
+ "salve-i18n",
  "salve-ui",
  "salve-update",
  "serde_json",
@@ -9376,32 +9335,31 @@ dependencies = [
 
 [[package]]
 name = "salve-i18n"
-version = "0.1.0"
-
-[[package]]
-name = "salve-site"
-version = "0.1.0"
+version = "2026.1228.1"
 dependencies = [
  "anyhow",
- "axum",
- "tokio",
- "tower",
- "tower-http 0.7.1",
+ "serde",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
 name = "salve-ui"
-version = "0.1.0"
+version = "2026.1228.1"
 dependencies = [
+ "chrono",
  "futures-channel",
  "futures-util",
  "gpui-kit",
  "image",
  "js-sys",
  "log",
+ "qrcodegen",
  "resvg",
+ "ruma-common",
  "salve-api",
  "salve-i18n",
+ "unicode-segmentation",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -9409,7 +9367,7 @@ dependencies = [
 
 [[package]]
 name = "salve-update"
-version = "0.1.0"
+version = "2026.1228.1"
 dependencies = [
  "log",
  "minisign",
@@ -9417,6 +9375,7 @@ dependencies = [
  "salve-api",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.24",
  "ureq",
  "url",
@@ -9425,7 +9384,7 @@ dependencies = [
 
 [[package]]
 name = "salve-web"
-version = "0.1.0"
+version = "2026.1228.1"
 dependencies = [
  "gpui-kit",
  "js-sys",
@@ -9434,6 +9393,7 @@ dependencies = [
  "salve-api",
  "salve-calls",
  "salve-core",
+ "salve-i18n",
  "salve-ui",
  "url",
  "wasm-bindgen",
@@ -10844,31 +10804,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "url",
-]
-
-[[package]]
-name = "tower-http"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08a05a66a4fdd61cbbe0a1d755ffe0ca6aba159dd4820936a0ff8a8278245b9c"
-dependencies = [
- "bitflags 2.13.2",
- "bytes",
- "futures-core",
- "futures-util",
- "http",
- "http-body",
- "http-body-util",
- "http-range-header",
- "httpdate",
- "mime",
- "mime_guess",
- "percent-encoding",
- "pin-project-lite",
- "tokio",
- "tokio-util",
- "tower-layer",
- "tower-service",
 ]
 
 [[package]]
@@ -12709,11 +12644,9 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "2026.1228.1"
 dependencies = [
  "anyhow",
- "brotli",
- "flate2",
  "minisign",
  "salve-update",
  "semver",

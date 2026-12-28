@@ -1,5 +1,4 @@
-//! Laço das chamadas: o único que muda o estado. O que depende de rede roda em tarefas próprias
-//! e volta como [`Done`].
+//! The call loop owns all state transitions. Network tasks report back via [`Done`].
 
 use super::devices::Selected;
 use super::{
@@ -43,19 +42,21 @@ use std::{
     time::Duration,
 };
 
+/// A lost release or stalled UI must not leave the microphone open indefinitely.
+const TALK_LIMIT_MS: i64 = 60_000;
 const TICK: Duration = Duration::from_secs(1);
-/// Limite de SFUs de uma chamada: a lista vem de outros participantes.
+/// Bound the number of SFUs per call because other participants supply the list.
 const MAX_LINKS: usize = 8;
-/// Quedas por identidade repetida antes de desistir: outra sessão insiste com este mesmo aparelho.
+/// Limit duplicate-identity disconnects if another session keeps using this device ID.
 const MAX_DUPLICATES: u32 = 3;
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEY_RETRY_MS: i64 = 3_000;
 const WRITE_RETRY_MS: i64 = 4_000;
 const MAX_VOLUME: u16 = 200;
-/// Quanto esperar pela chave antes de cada nova tentativa de troca.
+/// Time to wait for a key before each exchange retry.
 const MISSING_RETRY_MS: [i64; 2] = [5_000, 20_000];
 
-/// Resultado de uma tarefa. `generation` descarta o que é de uma chamada encerrada.
+/// Task result. Discard stale results by checking the call `generation`.
 pub(super) enum Done {
     Looked { generation: u64, result: Result<Box<Lookup>> },
     Prepared { generation: u64, result: Result<(String, Token)> },
@@ -73,21 +74,21 @@ struct Actor {
     session: Option<Rc<Session>>,
     call: Option<Active>,
     ringing: Option<Ring>,
-    /// Entrada que ainda consulta a sala. Fora de `call`: sair ou trocar de ideia não espera a rede.
+    /// Pending room lookup. Keep outside `call` so leaving or switching rooms can proceed immediately.
     pending: Option<Pending>,
     secrets: Arc<dyn SecretStore>,
     devices: Selected,
     cache: Cache,
-    /// Volumes escolhidos, mantidos entre chamadas.
+    /// Retain user volume settings across calls.
     volumes: HashMap<OwnedUserId, u16>,
     jobs: FuturesUnordered<Job>,
-    /// Salas em que esta abertura já entrou em chamada ou já limpou: nas outras, uma participação
-    /// deste aparelho é sobra de uma queda.
+    /// Rooms joined or cleaned up during this run. Any other membership for this device survived a previous
+    /// crash.
     entered: HashSet<OwnedRoomId>,
     sharing: Sharing,
-    /// Saídas em andamento. Ficam fora de `jobs` para encerrar a conta não as descartar.
+    /// Keep pending leaves separate from `jobs` so sign-out can finish them.
     departures: FuturesUnordered<LocalBoxFuture<'static, ()>>,
-    /// Serializa as escritas da participação: a saída nunca passa na frente da entrada.
+    /// Serialize membership writes so the leave never overtakes the join.
     writes: Rc<Mutex<()>>,
     generation: u64,
 }
@@ -98,11 +99,11 @@ struct Pending {
     ring: bool,
     microphone: bool,
     camera: bool,
-    /// Um clique repetido espera junto em vez de reiniciar a consulta.
+    /// Repeated clicks share the existing lookup.
     replies: Vec<Reply>,
 }
 
-/// O que se precisa saber da sala antes de criar a chamada.
+/// Room details needed to start a call.
 pub(super) struct Lookup {
     session: Rc<Session>,
     room: matrix_sdk::Room,
@@ -172,7 +173,7 @@ pub(super) async fn run(
 }
 
 fn not_in_call() -> Failure {
-    Failure::new(FailureKind::NotFound, "nenhuma chamada em curso")
+    Failure::new(FailureKind::NotFound, "No call in progress")
 }
 
 impl Actor {
@@ -180,17 +181,22 @@ impl Actor {
         let _ = self.events.unbounded_send(event);
     }
 
-    /// Na primeira vez em que há conexão e participação, abre o que a pessoa pediu.
+    /// Open the requested devices as soon as both the connection and membership are ready.
     fn settle(&mut self) {
         let now = now_ms();
         let Some(call) = &mut self.call else { return };
+        if let Some(until) = call.talk_until
+            && (until <= now || call.phase() != salve_api::CallPhase::Connected)
+        {
+            release_talk(call, &self.engine);
+        }
         if call.connected_at_ms.is_none() && call.connected(now) {
             call.connected_at_ms = Some(now);
             open_captures(call, &self.engine);
         }
     }
 
-    /// Publica o retrato da chamada quando ele muda.
+    /// Publish the call snapshot on change.
     fn publish(&mut self) {
         let (Some(call), Some(session)) = (&mut self.call, &self.session) else {
             return self.share_with_rooms(None);
@@ -238,13 +244,13 @@ impl Actor {
             Msg::Command(command, reply) => self.command(command, reply).await,
             Msg::Attach(session) => {
                 let rooms = session.client.joined_rooms();
-                // Já deixa à mão o que a primeira entrada perguntaria ao provedor.
+                // Prefetch provider details needed for the first call.
                 let (client, cache) = (session.client.clone(), Rc::clone(&self.cache));
                 self.jobs.push(Box::pin(async move {
                     if transport::discover(&client, &cache).await.is_ok()
                         && let Err(failure) = transport::openid(&client, &cache).await
                     {
-                        log::debug!("token antecipado: {failure}");
+                        log::debug!("Could not prefetch token: {failure}");
                     }
                     None
                 }));
@@ -258,7 +264,7 @@ impl Actor {
                 self.stop_ringing();
                 self.hang_up();
                 if timeout(self.drain_departures(), LEAVE_TIMEOUT).await.is_err() {
-                    log::warn!("a saída da chamada não terminou a tempo");
+                    log::warn!("Call shutdown timed out");
                 }
                 self.departures.clear();
                 self.jobs.clear();
@@ -270,8 +276,7 @@ impl Actor {
         }
     }
 
-    /// Termina as saídas pendentes. As demais tarefas continuam andando porque uma delas pode
-    /// estar com a vez de escrever a participação.
+    /// Drain pending leaves. Keep polling other tasks because one may hold the membership write lock.
     async fn drain_departures(&mut self) {
         while !self.departures.is_empty() {
             select! {
@@ -324,11 +329,47 @@ impl Actor {
                 self.decline(&room);
                 Ok(())
             }
-            // Antes de conectar só fica o desejo: o aparelho não é aberto sem onde publicar.
-            C::SetMicrophone(on) => self.in_call(|call, engine| {
-                call.problem = None;
-                set_microphone(call, engine, on);
-            }),
+            // Remember preferences until connected. Only open a device when it can publish.
+            C::SetMicrophoneProcessing(options) => {
+                self.engine.set_microphone_processing(options);
+                Ok(())
+            }
+            C::SetMicrophone(on) => {
+                // A join may still be waiting for its focus and access token.
+                // Apply mute there as well, before any device can be opened.
+                if let Some(pending) = &mut self.pending {
+                    pending.microphone = on;
+                    if !on && let Some(call) = &mut self.call {
+                        set_microphone(call, &self.engine, false);
+                    }
+                    Ok(())
+                } else {
+                    self.in_call(|call, engine| {
+                        call.problem = None;
+                        set_microphone(call, engine, on);
+                    })
+                }
+            }
+            C::PushToTalk { room, pressed } => {
+                // A delayed release for a closed room is harmless.
+                if let Some(call) = &mut self.call
+                    && call.room.room_id().as_str() == room.as_str()
+                {
+                    if !pressed {
+                        release_talk(call, &self.engine);
+                    } else if call.talk_until.is_none()
+                        && call.phase() == salve_api::CallPhase::Connected
+                        && !call.deafened
+                        && !call.microphone_wanted
+                        && call.microphone == Some(false)
+                    {
+                        call.problem = None;
+                        call.talk_until = Some(now_ms() + TALK_LIMIT_MS);
+                        self.engine.set_microphone(true);
+                    }
+                }
+                Ok(())
+            }
             C::SetCamera(on) => self.in_call(|call, engine| {
                 call.camera_wanted = on;
                 call.video |= on;
@@ -383,7 +424,7 @@ impl Actor {
                 self.devices.save(&*self.secrets);
                 Ok(())
             }
-            _ => Err(error::unexpected("pedido que não é de chamada")),
+            _ => Err(error::unexpected("Expected a call command")),
         };
         let _ = reply.send(result.map(|()| Outcome::Done));
     }
@@ -397,7 +438,7 @@ impl Actor {
     fn watch(&mut self, track: TrackId) -> Result<()> {
         let call = self.call.as_mut().ok_or_else(not_in_call)?;
         if call.tracks.get(&track).is_none_or(|found| found.source != TrackSource::Screen) {
-            return Err(Failure::new(FailureKind::NotFound, "a transmissão já acabou"));
+            return Err(Failure::new(FailureKind::NotFound, "The stream has ended"));
         }
         if let Some(previous) = call.watching.replace(track.clone())
             && previous != track
@@ -410,7 +451,7 @@ impl Actor {
 
     fn set_participant_volume(&mut self, user: &UserId, percent: u16) -> Result<()> {
         let user = crate::manage::parse_user(user)?;
-        // O teto do motor: o retrato mostra o que de fato se ouve.
+        // Clamp to the engine's maximum so the UI reflects actual volume.
         let percent = percent.min(MAX_VOLUME);
         if let Some(call) = &self.call {
             for member in call.members.iter().filter(|member| member.user == user) {
@@ -435,12 +476,12 @@ impl Actor {
         let session = match &self.session {
             Some(session) => Rc::clone(session),
             None => {
-                let failure = Failure::new(FailureKind::SessionExpired, "nenhuma conta conectada");
+                let failure = Failure::new(FailureKind::SessionExpired, "No account signed in");
                 let _ = reply.send(Err(failure));
                 return;
             }
         };
-        // Já está nesta chamada: só os desejos mudam.
+        // Already in this call. Update the requested settings.
         if let Some(call) = &mut self.call
             && call.room.room_id().as_str() == room.as_str()
         {
@@ -472,15 +513,15 @@ impl Actor {
         }));
     }
 
-    /// Desiste da entrada em preparação. Sair ou trocar de chamada é escolha de quem usa, então o
-    /// pedido de entrada termina sem erro.
+    /// Cancel the pending join. Treat leaving or switching calls as intentional cancellation and finish
+    /// successfully.
     fn cancel_pending(&mut self) {
         for reply in self.pending.take().into_iter().flat_map(|pending| pending.replies) {
             let _ = reply.send(Ok(Outcome::Done));
         }
     }
 
-    /// A sala respondeu: a chamada anterior acaba e a nova começa.
+    /// When the lookup succeeds, end the previous call and begin the new one.
     async fn looked(&mut self, generation: u64, result: Result<Box<Lookup>>) {
         let Some(pending) = self.pending.take_if(|pending| pending.generation == generation) else { return };
         let started = result.and_then(|found| self.start(&pending, *found));
@@ -489,7 +530,7 @@ impl Actor {
                 if let Some(call) = &mut self.call {
                     let mut replies = pending.replies.into_iter();
                     call.join_reply = replies.next();
-                    // Os cliques repetidos já estão atendidos pelo primeiro.
+                    // The initial request already covers repeated clicks.
                     for reply in replies {
                         let _ = reply.send(Ok(Outcome::Done));
                     }
@@ -557,6 +598,7 @@ impl Actor {
             keys_retry_at: 0,
             microphone: None,
             microphone_wanted: microphone,
+            talk_until: None,
             deafened: false,
             muted_by_deafen: false,
             camera: None,
@@ -564,6 +606,7 @@ impl Actor {
             share: ShareState::Off,
             watching: None,
             tracks: HashMap::new(),
+            local_activity: None,
             speaking: HashSet::new(),
             share_volumes: HashMap::new(),
             quality: CallQuality::Unknown,
@@ -573,7 +616,7 @@ impl Actor {
         let prepare = prepare(session.client.clone(), Rc::clone(&self.cache), room);
         let announced = Rc::clone(&call.announced);
         self.jobs.push(Box::pin(async move {
-            // A saída adiada não depende do token: já vai sendo marcada.
+            // Schedule the delayed leave now since it needs no media token.
             let (result, ()) = join(prepare, membership::arm(&announced)).await;
             Some(Done::Prepared { generation, result })
         }));
@@ -581,7 +624,7 @@ impl Actor {
         Ok(())
     }
 
-    /// Encerra a chamada na hora. O futuro devolvido envia a saída ao provedor.
+    /// End the call immediately. The returned future sends the leave to the provider.
     fn leave(&mut self) -> Option<impl Future<Output = ()> + 'static> {
         let mut call = self.call.take()?;
         call.announced.borrow_mut().left = true;
@@ -598,7 +641,7 @@ impl Actor {
         })
     }
 
-    /// Encerra a chamada, se houver, sem esperar a saída chegar ao provedor.
+    /// End the current call without waiting for the provider to receive the leave.
     fn hang_up(&mut self) {
         if let Some(leave) = self.leave() {
             self.departures.push(Box::pin(leave));
@@ -620,7 +663,7 @@ impl Actor {
         };
         let Some(call) = self.call.as_mut().filter(|call| call.generation == generation) else { return };
         match done {
-            // Tratada acima.
+            // Handled above.
             Done::Looked { .. } => {}
             Done::Prepared { result: Ok((service, token)), .. } => {
                 call.focus = Some(service.clone());
@@ -628,7 +671,7 @@ impl Actor {
                 call.started_ms = now_ms();
                 call.links.insert(service.clone(), (Link::Connecting, Retry::default()));
                 call.sfus.insert(service.clone(), transport::sfu_key(&token.url));
-                // O SFU e a participação não dependem um do outro.
+                // The SFU connection and the membership update can proceed independently.
                 connect(&self.engine, service, token, true, call.encrypted);
                 self.write(None);
                 self.reconcile().await;
@@ -653,7 +696,7 @@ impl Actor {
                             })
                             .collect();
                         call.sfus.insert(service.clone(), sfu);
-                        // Onde se publica fica; o outro endereço é que fecha.
+                        // Keep the publishing connection and close the other endpoint.
                         if !publish && !same.is_empty() {
                             alias(call, &self.engine, &service);
                             return;
@@ -668,7 +711,7 @@ impl Actor {
                     }
                     Err(failure) => {
                         let Some((link, retry)) = call.links.get_mut(&service) else { return };
-                        log::warn!("sem token para {service}: {failure}");
+                        log::warn!(error:? = failure; "Call authorization failed");
                         *link = Link::Waiting { at: now_ms() + retry.next_delay_ms() };
                         if publish {
                             call.link_failure = Some(failure.clone());
@@ -701,7 +744,7 @@ impl Actor {
         }
     }
 
-    /// Ajusta a chamada ao que o estado da sala diz agora.
+    /// Reconcile the call with the latest room state.
     async fn reconcile(&mut self) {
         let Some(session) = self.session.clone() else { return };
         let Some(room) = self.call.as_ref().map(|call| call.room.clone()) else { return };
@@ -710,9 +753,9 @@ impl Actor {
         }
         let mut members = match membership::read(&room).await {
             Ok(members) => members,
-            Err(failure) => return log::warn!("participantes ilegíveis: {failure}"),
+            Err(failure) => return log::warn!(error:? = failure; "Could not read call participants"),
         };
-        // Quem saiu da sala não está mais na chamada, mesmo que o estado ainda diga.
+        // Remove anyone who left the room even if their call membership has yet to expire.
         let mut joined = Vec::with_capacity(members.len());
         for member in members.drain(..) {
             let known = room.get_member_no_sync(&member.user).await.ok().flatten();
@@ -746,7 +789,7 @@ impl Actor {
         let left = before.difference(&after).next().is_some();
         let arrived: Vec<String> = after.difference(&before).map(|(identity, _)| identity.clone()).collect();
         call.members = joined;
-        // Antes de o SFU deste aparelho conectar, quem está na sala já estava.
+        // Treat members present before the local SFU connection as existing participants.
         if call.linked() {
             let until = now_ms() + ARRIVAL_MS;
             call.arriving.extend(arrived.iter().map(|identity| (identity.clone(), until)));
@@ -760,14 +803,14 @@ impl Actor {
                 let default = default_volume(&member.user, me);
                 let percent = self.volumes.get(&member.user).copied().unwrap_or(default);
                 let participant = ParticipantId(identity.as_str().into());
-                // Sempre: o motor pode guardar o volume de uma entrada anterior desta chamada.
+                // Always set the volume. The engine may retain a value from an earlier join.
                 self.engine.set_participant_volume(&participant, percent);
                 if default != 100 && !call.share_volumes.contains_key(&identity) {
                     self.engine.set_share_volume(&participant, default);
                 }
             }
         }
-        // Só quem saiu: a falta de chave pode ser avisada antes de a participação chegar.
+        // Forget only departed members. A missing key may be reported before its membership arrives.
         for (identity, _) in before.difference(&after) {
             if !after.iter().any(|(present, _)| present == identity) {
                 call.missing.remove(identity);
@@ -786,7 +829,7 @@ impl Actor {
             self.reassert();
         }
         let Some(call) = self.call.as_ref() else { return };
-        // Numa conversa privada, a chamada acaba quando o outro sai.
+        // End a direct call when the other person leaves.
         if call.direct && call.had_peers && call.members.is_empty() {
             return self.hang_up();
         }
@@ -856,12 +899,12 @@ impl Actor {
         }
     }
 
-    /// Abre as conexões que faltam e fecha as que sobraram.
+    /// Open missing connections and close unused ones.
     fn sync_links(&mut self) {
         let (Some(call), Some(session)) = (self.call.as_mut(), &self.session) else { return };
         let Some(focus) = call.focus.clone() else { return };
-        // Outro participante só aponta para esta máquina se o nosso serviço também estiver nela:
-        // senão ele faria o aparelho enviar um token a um serviço local qualquer.
+        // Only accept a participant's loopback URL when our own service is also local. Otherwise an
+        // untrusted room member could redirect a token to an arbitrary local service.
         let local = transport::is_local(&focus);
         let mut wanted = vec![focus];
         for member in &call.members {
@@ -876,7 +919,7 @@ impl Actor {
         }
         let gone: Vec<String> =
             call.links.keys().filter(|service| !wanted.contains(service)).cloned().collect();
-        // Sem o endereço que ficava, um apelido dele pode ser o que resta: confere de novo.
+        // Recheck aliases when the preferred address disappears.
         if !gone.is_empty() {
             for (link, _) in call.links.values_mut().filter(|(link, _)| *link == Link::Alias) {
                 *link = Link::Waiting { at: 0 };
@@ -911,7 +954,7 @@ impl Actor {
         }
     }
 
-    /// Escreve a participação, uma escrita de cada vez. `false` se já há uma em curso.
+    /// Serialize membership writes. Return `false` if a write is already in progress.
     fn write(&mut self, joined_ts: Option<i64>) -> bool {
         let Some(call) = self.call.as_mut().filter(|call| call.focus.is_some() && !call.writing) else {
             return false;
@@ -932,7 +975,7 @@ impl Actor {
         call.writing = false;
         match result {
             Ok(()) => {
-                // A saída adiada disparou no caminho: a próxima passagem publica de novo.
+                // The delayed leave fired in transit. Publish again on the next pass.
                 if call.announced.borrow().published.is_none() {
                     return;
                 }
@@ -945,12 +988,12 @@ impl Actor {
                 }
                 self.send_ring();
             }
-            // Sem a primeira publicação não há chamada.
+            // A call requires the initial membership announcement.
             Err(failure) if call.join_reply.is_some() => self.fail(failure),
             Err(failure) => {
-                log::warn!("participação não publicada: {failure}");
+                log::warn!(error:? = failure; "Could not publish call membership");
                 call.write_at = now_ms() + WRITE_RETRY_MS;
-                // Enquanto a anterior vale, uma renovação que falha não é problema de quem usa.
+                // Suppress renewal errors while the previous membership remains valid.
                 if call.announced.borrow().published.is_none() {
                     call.write_failure = Some(failure.clone());
                     call.problem = Some(failure);
@@ -959,8 +1002,8 @@ impl Actor {
         }
     }
 
-    /// A participação deixou de valer no servidor (a saída adiada disparou, por exemplo): anuncia de
-    /// novo, com outra entrada.
+    /// If the server no longer recognizes this membership, publish a fresh join. A delayed leave may have
+    /// fired.
     fn reassert(&mut self) {
         let Some(call) = self.call.as_mut() else { return };
         let (own, lease) = {
@@ -970,7 +1013,7 @@ impl Actor {
         };
         call.joined_ts = None;
         call.write_at = 0;
-        // A saída antiga, se ainda existir, tiraria a participação nova.
+        // An outstanding leave could remove the new membership.
         if let Some(lease) = lease {
             self.jobs.push(Box::pin(async move {
                 own.cancel(lease.id).await;
@@ -980,7 +1023,7 @@ impl Actor {
         self.write(None);
     }
 
-    /// Empurra a saída adiada. Os reinícios não esperam uns pelos outros nem pelas escritas.
+    /// Postpone the delayed leave. Restarts are independent of one another and of membership writes.
     fn restart_leave(&mut self, now: i64) {
         let Some(call) = &self.call else { return };
         let (own, id) = {
@@ -1010,7 +1053,7 @@ impl Actor {
         if call.gave_up(now) {
             let failure =
                 call.link_failure.take().or_else(|| call.write_failure.take()).unwrap_or_else(|| {
-                    Failure::new(FailureKind::ConnectionLost, "não foi possível conectar à chamada")
+                    Failure::new(FailureKind::ConnectionLost, "Could not connect to the call")
                 });
             return self.fail(failure);
         }
@@ -1024,19 +1067,19 @@ impl Actor {
         }
         if call.ringing_until.is_some_and(|until| until <= now) {
             call.ringing_until = None;
-            // Ninguém atendeu a conversa privada.
+            // No one answered the direct call.
             if call.direct && call.members.is_empty() {
                 return self.not_answered(NotAnswered::TimedOut);
             }
         }
-        // Falta publicar, ou a validade está para vencer.
+        // Publish a missing membership or renew one near expiration.
         let due =
             call.announced.borrow().published.as_ref().is_none_or(|published| published.renew_at <= now);
         if due && call.write_at <= now {
             let joined_ts = call.joined_ts;
             self.write(joined_ts);
         }
-        // Participações vencem sem evento algum.
+        // Memberships can expire without a corresponding event.
         self.reconcile().await;
     }
 
@@ -1060,7 +1103,7 @@ impl Actor {
                     if call.problem.as_ref().is_some_and(|problem| lost.contains(&problem.kind)) {
                         call.problem = None;
                     }
-                    // O motor para as capturas quando a conexão cai.
+                    // The engine stops capture when the connection drops.
                     if call.connected_at_ms.is_some() {
                         open_captures(call, &self.engine);
                     }
@@ -1081,16 +1124,16 @@ impl Actor {
                 if call.watching.as_ref().is_some_and(|track| !call.tracks.contains_key(track)) {
                     call.watching = None;
                 }
-                // Sem falha foi pedido daqui.
+                // A clean disconnect was requested locally.
                 let Some(failure) = failure else { return };
-                // Quem estava lá avisa de novo quando este aparelho voltar.
+                // The participants will announce themselves again when this device returns.
                 forget_present(call, |other, _| other == &*connection.0);
                 let publishing = call.focus.as_deref() == Some(&*connection.0);
                 if let Some((link, retry)) = call.links.get_mut(&*connection.0) {
                     *link = Link::Waiting { at: now_ms() + retry.next_delay_ms() };
                 }
-                // Endereços diferentes podem levar ao mesmo SFU sem que o token mostre. Quem não
-                // publica fecha; quem publica volta, o outro é derrubado e então fecha.
+                // Different URLs can lead to the same SFU even when the tokens give no indication. Close a
+                // duplicate subscriber. Reconnecting the publisher will evict the other connection.
                 if duplicate && !publishing {
                     alias(call, &self.engine, &connection.0);
                 } else if duplicate {
@@ -1100,28 +1143,32 @@ impl Actor {
                             && matches!(link, Link::Connecting | Link::Connected | Link::Reconnecting)
                     });
                     if alone || call.duplicates >= MAX_DUPLICATES {
-                        // A participação agora é da outra janela: apagá-la a derrubaria.
+                        // Another window now owns the membership. Removing it would end that call.
                         call.announced.borrow_mut().sent = false;
-                        return self
-                            .fail(Failure::new(FailureKind::OpenedElsewhere, "identidade repetida no SFU"));
+                        return self.fail(Failure::new(
+                            FailureKind::OpenedElsewhere,
+                            "Duplicate identity at the SFU",
+                        ));
                     }
                 }
                 if publishing {
-                    // O motor parou o microfone e a câmera; a tela ele publica de novo sozinho.
-                    log::warn!("a conexão da chamada caiu: {failure}");
+                    // The engine stopped the microphone and camera and handles republishing the screen
+                    // itself.
+                    log::warn!(error:? = failure; "Call connection lost");
                     call.camera_wanted = false;
                     call.microphone = None;
+                    call.local_activity = None;
                     call.link_failure = Some(failure.clone());
                     call.problem = Some(failure);
                 }
             }
             EngineEvent::TrackPublished { connection, participant, track, source, muted, encrypted } => {
-                // Anúncio atrasado de uma conexão que já não faz parte da chamada.
+                // Ignore a late announcement from a connection no longer in this call.
                 if !call.links.contains_key(&*connection.0) {
                     return;
                 }
                 if source == TrackSource::Screen && call.watching.as_ref() != Some(&track) {
-                    // Assistir é escolha: uma transmissão nova não é recebida sozinha.
+                    // Subscribe to a new stream only when the user chooses to watch it.
                     self.engine.set_watching(&track, false);
                 }
                 let identity = participant.0.to_string();
@@ -1130,7 +1177,7 @@ impl Actor {
                 {
                     self.engine.set_share_volume(&participant, *percent);
                 }
-                // A faixa pode chegar antes de a participação do outro aparelho desta conta.
+                // A track from another device on this account may precede its membership.
                 let me = self.session.as_ref().and_then(|session| session.client.user_id());
                 if let Some(me) = me
                     && identity.strip_prefix(me.as_str()).is_some_and(|rest| rest.starts_with(':'))
@@ -1142,10 +1189,11 @@ impl Actor {
                     self.engine.set_share_volume(&participant, percent);
                 }
                 if call.encrypted && !encrypted {
-                    log::warn!("{identity} envia sem cifra em uma sala cifrada");
+                    log::warn!("A participant is sending unencrypted media in an encrypted room");
                 }
                 let connection = connection.0.to_string();
-                call.tracks.insert(track, Track { connection, identity, source, muted, encrypted });
+                call.tracks
+                    .insert(track, Track { connection, identity, source, muted, activity: None, encrypted });
             }
             EngineEvent::TrackUnpublished { track, .. } => {
                 call.tracks.remove(&track);
@@ -1160,19 +1208,32 @@ impl Actor {
                 }
             }
             EngineEvent::Speaking(speaking) => {
-                call.speaking = speaking.iter().map(|one| one.0.to_string()).collect();
+                call.speaking.clear();
+                call.speaking.extend(speaking.iter().map(|one| Arc::clone(&one.0)));
+            }
+            EngineEvent::VoiceActivity { track: None, active } => {
+                if call.microphone == Some(true) && (call.microphone_wanted || call.talk_until.is_some()) {
+                    call.local_activity = active;
+                }
+            }
+            EngineEvent::VoiceActivity { track: Some(id), active } => {
+                if let Some(track) = call.tracks.get_mut(&id)
+                    && track.source == TrackSource::Microphone
+                {
+                    track.activity = active;
+                }
             }
             EngineEvent::Quality(quality) => call.quality = quality,
             EngineEvent::MissingKey(participant) => {
                 let identity = participant.0.to_string();
                 call.missing.entry(identity).or_default().since.get_or_insert_with(|| {
-                    log::info!("sem a chave de {}", participant.0);
+                    log::info!("Waiting for a participant media key");
                     now_ms()
                 });
             }
             EngineEvent::KeyRecovered(participant) => {
-                // As tentativas já feitas ficam: na Web uma chave errada também "chega", e sem o limite
-                // a participação seria renovada sem parar.
+                // Keep the retry count. On the Web even a wrong key triggers a receipt. Without a bound
+                // this would renew membership indefinitely.
                 if let Some(missing) = call.missing.get_mut(&*participant.0) {
                     missing.since = None;
                 }
@@ -1184,15 +1245,21 @@ impl Actor {
                     call.deaf_peers.remove(&*participant.0);
                 }
             }
-            EngineEvent::Microphone(on) => call.microphone = Some(on),
+            EngineEvent::Microphone(on) => {
+                if !on || call.microphone != Some(true) {
+                    call.local_activity = None;
+                }
+                call.microphone = Some(on);
+            }
             EngineEvent::Camera(track) => call.camera = track,
             EngineEvent::Share(share) => call.share = share,
             EngineEvent::Problem(failure) => {
-                // Uma captura recusada não é tentada de novo sozinha.
+                // Require explicit action before retrying denied capture.
                 match failure.kind {
                     FailureKind::CameraDenied => call.camera_wanted = false,
                     FailureKind::MicrophoneDenied => {
                         call.microphone_wanted = false;
+                        release_talk(call, &self.engine);
                         call.muted_by_deafen = false;
                     }
                     _ => {}
@@ -1200,14 +1267,14 @@ impl Actor {
                 call.problem = Some(failure);
             }
             EngineEvent::ParticipantJoined { connection, participant } => {
-                // Aviso atrasado de uma conexão que já não faz parte da chamada.
+                // Ignore a late update from a connection that already left this call.
                 if call.links.contains_key(&*connection.0) {
                     let who = (connection.0.to_string(), participant.0.to_string());
                     call.present.entry(who).or_insert_with(now_ms);
                 }
             }
             EngineEvent::ParticipantLeft { connection, participant } => {
-                // Depois de reconectar, o SDK tira e devolve quem continua lá.
+                // On reconnect, the SDK removes and re-adds participants who are still connected.
                 call.arriving.insert(participant.0.to_string(), now_ms() + ARRIVAL_MS);
                 forget_present(call, |other, who| other == &*connection.0 && who == &*participant.0);
             }
@@ -1242,7 +1309,7 @@ impl Actor {
             return;
         }
         if let Some(current) = &mut self.ringing {
-            // O mesmo toque nos dois formatos: fica o que aceita recusa.
+            // For duplicate ring formats, prefer the one that supports declining.
             if current.room.room_id() == room && current.notification.is_none() {
                 current.notification = ring.notification;
             }
@@ -1255,12 +1322,12 @@ impl Actor {
         self.check_ringing().await;
     }
 
-    /// Para o toque vencido, atendido em outro aparelho ou de uma chamada que acabou.
+    /// Stop ringing after expiry, a pickup on another device or the end of the call.
     async fn check_ringing(&mut self) {
         let Some(ring) = &self.ringing else { return };
         let me = ring.room.own_user_id().to_owned();
         let expired = ring.expires_ms <= now_ms();
-        // Os primeiros segundos cobrem o toque que chega antes da participação.
+        // Allow a brief interval for membership events that arrive after the ring.
         let settled = now_ms() - ring.received_ms >= 5_000;
         let members = membership::read(&ring.room).await.unwrap_or_default();
         let answered = members.iter().any(|member| member.user == me);
@@ -1289,11 +1356,11 @@ impl Actor {
         }
     }
 
-    /// Só vale a recusa do toque em curso: uma antiga, que chegue com o histórico, não derruba nada.
+    /// Only a rejection of the current ring can end the call. Ignore older events from history.
     fn declined(&mut self, room: &OwnedRoomId, sender: &OwnedUserId, notification: Option<&OwnedEventId>) {
         let Some(notification) = notification else { return };
         let mine = self.session.as_ref().is_some_and(|session| session.client.user_id() == Some(sender));
-        // Recusado em outro aparelho desta conta.
+        // A different device on this account declined.
         if mine {
             if self.ringing.as_ref().is_some_and(|ring| {
                 ring.room.room_id() == *room && ring.notification.as_ref() == Some(notification)
@@ -1313,21 +1380,21 @@ impl Actor {
         }
     }
 
-    /// Desiste da chamada: sai dela e avisa o motivo.
+    /// Leave the call and report why.
     fn fail(&mut self, failure: Failure) {
         let Some(call) = &mut self.call else { return };
         let room = RoomId::new(call.room.room_id().as_str());
-        // Uma entrada que ainda não terminou falha junto.
+        // Fail any pending join as well.
         if let Some(reply) = call.join_reply.take() {
             let _ = reply.send(Err(failure.clone()));
         }
-        log::warn!("chamada encerrada: {failure}");
+        log::warn!(error:? = failure; "Call ended with an error");
         self.hang_up();
         self.emit(Event::CallFailed { room, failure });
     }
 
-    /// Envia de novo a própria chave a quem não mandou a dele e renova a participação com outra
-    /// entrada: é o que faz os outros clientes, inclusive o Element Call, reenviarem as chaves.
+    /// Resend our key to participants whose keys are missing and publish a fresh membership. This prompts
+    /// clients including Element Call to resend their keys.
     fn retry_keys(&mut self, now: i64) {
         let Some(call) = self.call.as_mut() else { return };
         let mut due = false;
@@ -1349,7 +1416,7 @@ impl Actor {
         }
     }
 
-    /// Remove a participação que este aparelho deixou em uma sala antes de uma queda.
+    /// Remove a stale membership left by this device after a crash.
     async fn sweep(&mut self, room: &matrix_sdk::Room) {
         let Some(session) = &self.session else { return };
         let id = room.room_id();
@@ -1368,9 +1435,9 @@ impl Actor {
         self.entered.insert(id.to_owned());
         let own = match Own::new(client, room.clone(), false) {
             Ok(own) => own,
-            Err(failure) => return log::warn!("sobra de chamada não removida: {failure}"),
+            Err(failure) => return log::warn!(error:? = failure; "Could not remove stale call membership"),
         };
-        log::info!("removendo a participação que sobrou em {id}");
+        log::info!("Removing stale call membership");
         let writes = Rc::clone(&self.writes);
         self.departures.push(Box::pin(async move {
             let _order = writes.lock().await;
@@ -1387,7 +1454,7 @@ impl Actor {
     }
 }
 
-/// Tira da presença parte de quem estava nas salas e esquece o fone de quem não ficou em nenhuma.
+/// Drop departed members from presence and forget the audio state of participants who left every room.
 fn forget_present(call: &mut Active, gone: impl Fn(&str, &str) -> bool) {
     let left: Vec<_> = call.present.extract_if(|(connection, who), _| gone(connection, who)).collect();
     for ((_, who), _) in left {
@@ -1397,10 +1464,10 @@ fn forget_present(call: &mut Active, gone: impl Fn(&str, &str) -> bool) {
     }
 }
 
-/// Fecha a conexão com um endereço que leva a um SFU já em uso.
+/// Close a connection that resolves to an SFU already in use.
 fn alias(call: &mut Active, engine: &CallEngineHandle, service: &str) {
     if let Some((link, _)) = call.links.get_mut(service) {
-        log::info!("{service} é outro endereço de um SFU já em uso");
+        log::info!("Reusing an existing media service under a different address");
         *link = Link::Alias;
     }
     call.tracks.retain(|_, track| track.connection != service);
@@ -1412,7 +1479,8 @@ fn alias(call: &mut Active, engine: &CallEngineHandle, service: &str) {
 }
 
 fn open_captures(call: &mut Active, engine: &CallEngineHandle) {
-    // Pedido ao motor, o microfone só é conhecido na resposta dele.
+    // The engine confirms microphone state in its response.
+    call.local_activity = None;
     call.microphone = (!call.microphone_wanted).then_some(false);
     if call.microphone_wanted {
         engine.set_microphone(true);
@@ -1422,33 +1490,45 @@ fn open_captures(call: &mut Active, engine: &CallEngineHandle) {
     }
 }
 
-/// Ligar o microfone volta a ouvir; desligá-lo vale mesmo depois de voltar a ouvir.
+/// Enabling the mic also undeafens. An explicit mute persists after undeafening.
+fn release_talk(call: &mut Active, engine: &CallEngineHandle) {
+    if call.talk_until.take().is_some() {
+        call.local_activity = Some(false);
+        engine.set_microphone(false);
+    }
+}
+
 fn set_microphone(call: &mut Active, engine: &CallEngineHandle, on: bool) {
+    call.talk_until = None;
     if on && call.deafened {
         call.deafened = false;
         engine.set_deafened(false);
     }
     call.muted_by_deafen = false;
     call.microphone_wanted = on;
-    // Antes de conectar só fica o desejo: o aparelho não é aberto sem onde publicar.
+    if !on {
+        call.local_activity = Some(false);
+    }
+    // Record preferences until a connection can publish the requested device.
     if !on || call.live() {
         engine.set_microphone(on);
     }
 }
 
-/// Deixar de ouvir também para de enviar o microfone; voltar desfaz só isso.
+/// Deafening temporarily mutes the mic. Restore only that temporary mute when undeafening.
 fn set_deafened(call: &mut Active, engine: &CallEngineHandle, deafened: bool) {
     if call.deafened == deafened {
         return;
     }
     if deafened {
+        release_talk(call, engine);
         let muted = call.microphone_wanted;
         if muted {
             set_microphone(call, engine, false);
         }
         call.muted_by_deafen = muted;
     } else if call.muted_by_deafen {
-        // `set_microphone` já volta a ouvir.
+        // `set_microphone` already undeafens.
         return set_microphone(call, engine, true);
     }
     call.deafened = deafened;
@@ -1465,26 +1545,29 @@ fn connect(engine: &CallEngineHandle, service: String, token: Token, publish: bo
     });
 }
 
-/// Confere se dá para entrar na chamada desta sala e reúne o que ela precisa saber.
+/// Check whether this user can join and gather the room details needed for the call.
 async fn lookup(session: Rc<Session>, room: RoomId) -> Result<Lookup> {
     let room = session.room(&room)?;
-    if room.state() != RoomState::Joined {
-        return Err(Failure::new(FailureKind::PermissionDenied, "entre na sala antes da chamada"));
+    if room.state() != RoomState::Joined || crate::notes::owned(&room) {
+        return Err(Failure::new(FailureKind::PermissionDenied, "Calling is unavailable in this room"));
     }
     let user = session.own_user()?.to_owned();
-    let device = session.client.device_id().ok_or_else(|| error::unexpected("conta sem aparelho"))?;
+    let device = session.client.device_id().ok_or_else(|| error::unexpected("Missing account device"))?;
     let device = device.to_owned();
     if !rooms::power_levels(&room).await.user_can_send_state(&user, StateEventType::CallMember) {
-        return Err(Failure::new(FailureKind::PermissionDenied, "esta conta não pode entrar em chamadas"));
+        return Err(Failure::new(
+            FailureKind::PermissionDenied,
+            "This account lacks permission to join calls",
+        ));
     }
     let encrypted = room.latest_encryption_state().await.map_err(error::sdk)?.is_encrypted();
-    let direct = room.is_direct().await.unwrap_or_default();
+    let direct = rooms::direct_room(&session, &room);
     let me = rooms::person(&session, &room, &user).await;
     Ok(Lookup { session, room, user, device, encrypted, direct, me })
 }
 
-/// Escolhe o SFU e obtém o token. Só então a participação é anunciada: uma falha no serviço de
-/// chamadas não deixa uma participação fantasma na sala.
+/// Choose an SFU and obtain a token before announcing membership. A media service failure should never
+/// leave a phantom participant.
 async fn prepare(
     client: matrix_sdk::Client,
     cache: Cache,
@@ -1495,7 +1578,7 @@ async fn prepare(
         Some(service) => service.to_owned(),
         None => match transport::discover(&client, &cache).await {
             Ok(service) => service,
-            // O provedor desta conta não tem serviço: usa o de quem já está na chamada.
+            // This account's provider has no service. Try one advertised by a participant.
             Err(failure) => members
                 .first()
                 .and_then(|oldest| membership::publishing_focus(oldest, &members))

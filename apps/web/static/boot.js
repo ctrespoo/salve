@@ -1,8 +1,10 @@
-// Carrega o aplicativo, com mensagens claras quando o navegador não dá conta.
+// Load the app and explain any missing browser requirements.
+import { setupInstallation } from './install.js';
 
 const TEXT = {
   'pt-BR': {
     loading: 'Carregando o Salve…',
+    opening: 'Abrindo o Salve…',
     download: 'Baixar para Windows',
     retry: 'Tentar de novo',
     otherTab: 'O Salve já está aberto em outra aba. Feche a outra aba e tente de novo.',
@@ -14,6 +16,7 @@ const TEXT = {
   },
   en: {
     loading: 'Loading Salve…',
+    opening: 'Opening Salve…',
     download: 'Download for Windows',
     retry: 'Try again',
     otherTab: 'Salve is already open in another tab. Close that tab and try again.',
@@ -33,18 +36,24 @@ function setting(key) {
   }
 }
 
-// Português é o padrão, como no aplicativo.
-const language = setting('language') === 'en' ? 'en' : 'pt-BR';
-const text = TEXT[language];
+// Match the page and UI on a first visit, before loading the WebAssembly bundle.
+const language = setting('language') || navigator.language || 'pt-BR';
+const pt = /^pt(?:-|$)/i.test(language);
+const text = pt ? TEXT['pt-BR'] : TEXT.en;
 const theme = setting('theme') ?? 'dark';
 const light = theme === 'light' || (theme === 'system' && matchMedia('(prefers-color-scheme: light)').matches);
-document.documentElement.lang = language;
+document.documentElement.lang = pt ? 'pt-BR' : 'en';
+if (!pt) {
+  document.querySelector('link[rel=manifest]').href = './manifest.en.webmanifest';
+  document.querySelector('meta[name=description]').content = 'Chats, communities and screen sharing with friends.';
+}
 document.documentElement.dataset.theme = light ? 'light' : 'dark';
 document.querySelector('meta[name=theme-color]').content = light ? '#FFFFFF' : '#22232C';
 
 const boot = document.getElementById('boot');
 const message = document.getElementById('boot-message');
 const progress = document.getElementById('boot-progress');
+const percent = document.getElementById('boot-percent');
 const retry = document.getElementById('boot-retry');
 message.textContent = text.loading;
 document.getElementById('boot-download').textContent = text.download;
@@ -55,17 +64,18 @@ function fail(reason, canRetry) {
   message.textContent = reason;
   boot.setAttribute('role', 'alert');
   progress.hidden = true;
+  percent.hidden = true;
   retry.hidden = !canRetry;
 }
 
 let ready = false;
 addEventListener('salve-ready', () => {
   ready = true;
-  // Dois quadros: o primeiro desenho do aplicativo já está na tela.
+  // Wait two frames for the first application paint to reach the screen.
   requestAnimationFrame(() => requestAnimationFrame(() => boot.remove()));
 });
 
-// Um pânico no WebAssembly encerra o aplicativo: sem este aviso a tela só congelaria.
+// A WebAssembly panic stops the app. Show the failure instead of leaving a frozen screen.
 function crashed(error) {
   if (!(error instanceof WebAssembly.RuntimeError) || document.getElementById('crash')) return;
   if (!ready) return fail(text.failed, true);
@@ -88,26 +98,73 @@ async function canDraw() {
   try {
     if (await navigator.gpu?.requestAdapter()) return true;
   } catch {
-    // Sem WebGPU ainda há o WebGL2.
+    // Fall back to WebGL2 when WebGPU is unavailable.
   }
   return !!document.createElement('canvas').getContext('webgl2');
 }
 
-// A conta só abre em uma aba por vez. A trava é a de `salve-core`, cujo nome é
-// `salve-account-` seguido do `data_dir` de `apps/web/src/start.rs`.
+// Only one tab may open the account. Match the `salve-core` lock name built from `salve-account-` and the
+// `data_dir` in `apps/web/src/start.rs`.
 async function openElsewhere() {
   const locks = await navigator.locks?.query();
   return !!locks?.held?.some((lock) => lock.name === 'salve-account-salve');
 }
 
+// Start downloading in parallel with the JS glue. Count decoded bytes so progress
+// also works when the HTTP server adds its own content encoding.
+async function download(bundle, total) {
+  const url = new URL('salve_web_bg.wasm', new URL(bundle, location.href));
+  let stream;
+  if (total && typeof DecompressionStream === 'function') {
+    const response = await fetch(url.href + '.gz').catch(() => null);
+    if (response?.ok && response.body) {
+      stream = response.body.pipeThrough(new DecompressionStream('gzip'));
+    }
+  }
+  if (!stream) {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('WebAssembly download failed: HTTP ' + response.status);
+    if (!response.body || !total) return response;
+    stream = response.body;
+  }
+  if (typeof TransformStream === 'function') {
+    let received = 0;
+    let previous = -1;
+    stream = stream.pipeThrough(new TransformStream({
+      transform(chunk, controller) {
+        received += chunk.byteLength;
+        const value = Math.min(100, Math.floor(received * 100 / total));
+        if (value !== previous) {
+          previous = value;
+          progress.style.setProperty('--loaded', value + '%');
+          progress.setAttribute('aria-valuenow', String(value));
+          percent.textContent = value + '%';
+          percent.hidden = false;
+        }
+        controller.enqueue(chunk);
+      },
+      flush() {
+        percent.hidden = true;
+        progress.removeAttribute('aria-valuenow');
+        message.textContent = text.opening;
+      },
+    }));
+  }
+  return new Response(stream, {headers:{'Content-Type':'application/wasm'}});
+}
+
 async function start() {
+  if (window.top !== window.self) return fail(text.insecure, false);
   if (!isSecureContext) return fail(text.insecure, false);
   if (!(await canDraw())) return fail(text.graphics, true);
   try {
     if (await openElsewhere()) return fail(text.otherTab, true);
-    const bundle = document.querySelector('meta[name=salve-bundle]').content;
-    const { default: init } = await import(bundle);
-    await init();
+    setupInstallation();
+    const bundle = document.querySelector('meta[name=salve-bundle]');
+    const [{default:init}, module] = await Promise.all([
+      import(bundle.content), download(bundle.content, Number(bundle.dataset.bytes)),
+    ]);
+    await init({module_or_path: module});
   } catch (error) {
     console.error(error);
     if (!ready) fail(text.failed, true);

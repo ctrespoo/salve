@@ -1,0 +1,68 @@
+name: Checks
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  translations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: cargo test --locked -p salve-i18n
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup default stable
+      - run: cargo fmt --all --check
+      - run: ./scripts/setup.ps1 -Package
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: cargo test --locked -p salve-ui --example demo --features driver
+      - run: node scripts/test-update.mjs
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown
+      - run: rustup default stable
+      - run: cargo clippy --locked -p salve-web --target wasm32-unknown-unknown -- -D warnings
+      - run: cargo clippy --locked -p salve-web --target wasm32-unknown-unknown --features pages -- -D warnings
+      - run: ./scripts/web.ps1 -Pages
+        shell: pwsh
+      - run: npm ci --prefix crates/salve-calls/tests/interop --ignore-scripts --no-audit --no-fund
+      - run: node --test crates/salve-calls/js/microphone.test.js crates/salve-calls/js/activity.test.js apps/web/js/navigation.test.mjs
+      - run: node scripts/test-voice.mjs
+        env:
+          BROWSER_CHANNEL: chrome
+      - run: node scripts/test-site.mjs
+        env:
+          BROWSER_CHANNEL: chrome
+      - run: node scripts/test-offline.mjs
+        env:
+          BROWSER_CHANNEL: chrome

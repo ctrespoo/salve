@@ -1,29 +1,29 @@
 use crate::{Failure, MediaDeviceId, Person, RoomId, ShareSourceId, TrackId};
 use std::sync::Arc;
 
-/// Chamada da qual este aparelho participa. Há no máximo uma.
+/// The single call this device is participating in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Call {
     pub room: RoomId,
     pub phase: CallPhase,
     pub connected_at_ms: Option<i64>,
-    /// Este aparelho é o primeiro da lista.
+    /// This device comes first.
     pub participants: Arc<[Participant]>,
     pub quality: CallQuality,
     pub encrypted: bool,
-    /// O que a pessoa escolheu. Vale também enquanto a chamada conecta.
+    /// The user's choices also apply while the call is connecting.
     pub microphone: bool,
     pub deafened: bool,
     pub share: ShareState,
-    /// Transmissão que esta pessoa escolheu assistir.
+    /// Screen share the user chose to watch.
     pub watching: Option<TrackId>,
-    /// Quem falha ao capturar continua na chamada. A interface mostra o motivo.
+    /// Capture failures leave the user in the call. The interface displays the reason.
     pub problem: Option<Failure>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CallPhase {
-    /// Chamando alguém que ainda não atendeu.
+    /// The other person has not picked up yet.
     Ringing,
     Connecting,
     Connected,
@@ -41,22 +41,22 @@ pub enum CallQuality {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Participant {
     pub person: Person,
-    /// A mesma pessoa pode entrar com mais de um aparelho.
+    /// One person can join from multiple devices.
     pub device: crate::DeviceId,
     pub me: bool,
     pub speaking: bool,
-    /// `None` enquanto não se sabe, como quando este aparelho ainda conecta.
+    /// `None` while unknown, including when this device is still connecting.
     pub microphone: Option<bool>,
     pub camera: Option<TrackId>,
     pub share: Option<RemoteShare>,
-    /// Não está ouvindo a chamada. Só se sabe de quem usa o Salve.
+    /// The participant has stopped listening to the call. Only Salve advertises this state.
     pub deafened: bool,
-    /// `false` enquanto entra e depois que a conexão dela cai.
+    /// `false` while joining and after losing the connection.
     pub connected: bool,
-    /// Falta a chave para decifrar o que esta pessoa envia.
+    /// Missing decryption key for this participant's media.
     pub undecryptable: bool,
-    /// 100 é o volume original, até 200. Só vale neste aparelho. Outro aparelho desta conta começa em 0,
-    /// para não haver eco.
+    /// Local volume, from 0 to 200, with 100 as the original volume. Other devices on the same account
+    /// start muted to prevent echo.
     pub volume_percent: u16,
 }
 
@@ -71,7 +71,7 @@ pub struct RemoteShare {
 pub enum ShareState {
     Off,
     Starting,
-    /// A conexão caiu e ninguém vê a transmissão. Ela volta junto com a conexão.
+    /// No one can see the screen share until the connection recovers.
     Interrupted,
     On {
         title: Option<Arc<str>>,
@@ -83,19 +83,19 @@ pub enum ShareState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShareAudio {
     None,
-    /// Só o programa transmitido.
+    /// Capture only the shared application's audio.
     Application,
-    /// Todo o som do computador, menos o do próprio Salve.
+    /// Capture system audio except Salve's own output.
     System,
 }
 
-/// Como este aparelho escolhe o que transmitir.
+/// How this device selects the source to share.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SharePicker {
     Loading,
-    /// O Salve mostra as opções.
+    /// Salve lists the available sources.
     Sources(Arc<[ShareSource]>),
-    /// O navegador ou o sistema mostra o próprio seletor depois de confirmar.
+    /// The browser or OS opens its own picker after confirmation.
     System {
         audio_may_be_available: bool,
     },
@@ -108,7 +108,7 @@ pub struct ShareSource {
     pub kind: ShareSourceKind,
     pub title: Arc<str>,
     pub thumbnail: Option<Frame>,
-    /// Áudios possíveis para esta fonte, do mais indicado ao menos indicado.
+    /// Audio options for this source, in order of preference.
     pub audio: Arc<[ShareAudio]>,
 }
 
@@ -131,6 +131,19 @@ pub struct IncomingCall {
     pub video: bool,
 }
 
+/// Device-local input processing. Never applied to program or screen audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MicrophoneProcessing {
+    pub echo_cancellation: bool,
+    pub noise_suppression: bool,
+}
+
+impl Default for MicrophoneProcessing {
+    fn default() -> Self {
+        Self { echo_cancellation: true, noise_suppression: true }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MediaDevices {
     pub microphones: Arc<[MediaDevice]>,
@@ -147,13 +160,13 @@ pub struct MediaDevice {
     pub name: Arc<str>,
 }
 
-/// Quadro BGRA, sem espaço entre linhas. Clonar compartilha os pixels.
+/// Packed BGRA frame. Clones share the pixel data.
 #[derive(Clone, PartialEq)]
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub bgra: Arc<[u8]>,
-    /// Cresce a cada quadro. Permite saber se há algo novo a desenhar.
+    /// Increments on each frame so the renderer can skip unchanged content.
     pub sequence: u64,
 }
 
@@ -163,7 +176,7 @@ impl std::fmt::Debug for Frame {
     }
 }
 
-/// Área em pixels lógicos da janela.
+/// Rectangle in logical window pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rect {
     pub x: f32,
@@ -172,27 +185,26 @@ pub struct Rect {
     pub height: f32,
 }
 
-/// Vídeos das chamadas, fora do fluxo de eventos para não copiar quadros.
+/// Call video stays outside the event stream to avoid copying frames.
 pub trait VideoOutput {
     fn method(&self) -> VideoMethod;
 
-    /// Quadro mais recente. Só em [`VideoMethod::Frames`].
+    /// Most recent frame, only for [`VideoMethod::Frames`].
     fn latest_frame(&self, track: &TrackId) -> Option<Frame>;
 
-    /// Largura e altura originais, quando conhecidas.
+    /// Original width and height, if known.
     fn size(&self, track: &TrackId) -> Option<(u32, u32)>;
 
-    /// Posiciona o vídeo sobre a interface. Só em [`VideoMethod::Overlay`]. `None` esconde.
-    ///
-    /// O vídeo fica acima de tudo que o GPUI desenha. `covers` são os menus e diálogos abertos: ali o
-    /// vídeo não aparece. `clip` limita a área visível e `corner_radius` arredonda os cantos.
+    /// Place a video above the interface in [`VideoMethod::Overlay`] mode. `None` hides it.
+    /// The video sits above everything GPUI draws. `covers` cuts out open menus and dialogs, `clip` limits
+    /// the visible area and `corner_radius` rounds the corners.
     fn place(&self, track: &TrackId, area: Option<Rect>, clip: Rect, corner_radius: f32, covers: &[Rect]);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoMethod {
-    /// A interface desenha os quadros.
+    /// The interface draws the frames.
     Frames,
-    /// A plataforma desenha o vídeo na área informada.
+    /// The platform draws the video in the requested rectangle.
     Overlay,
 }

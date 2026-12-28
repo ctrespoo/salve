@@ -1,7 +1,5 @@
-// Roda o núcleo (exemplo web_smoke) no Edge headless contra o ambiente de infra/dev.
-//   cargo build -p salve-core --example web_smoke --target wasm32-unknown-unknown
-//   wasm-bindgen --target web --out-dir <pkg> <target>/wasm32-unknown-unknown/debug/examples/web_smoke.wasm
-//   node smoke.mjs <pasta que contém pkg/> [--oauth]        (SALVE_PUPPETEER como no teste OAuth)
+// Real IndexedDB, Matrix sync and OAuth in two isolated browser contexts.
+// Run scripts/test-web.ps1 after starting infra/dev with -Mas.
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -9,26 +7,25 @@ import { driveMas, launch } from '../../../../infra/dev/mas-login.mjs';
 
 const root = path.resolve(process.argv[2]);
 const server = 'localhost:18008';
-const types = { '.js': 'text/javascript', '.wasm': 'application/wasm' };
+const types = { '.html': 'text/html', '.svg': 'image/svg+xml', '.css': 'text/css', '.js': 'text/javascript', '.wasm': 'application/wasm' };
 const index = `<!doctype html><meta charset="utf-8"><script type="module">
   import init, { run } from './pkg/web_smoke.js';
   await init();
   window.run = run;
 </script>`;
-// A página de retorno de verdade é da casca Web; esta faz o mesmo no teste.
-const callback = `<!doctype html><meta charset="utf-8"><script>
-  new BroadcastChannel('salve-oauth').postMessage(location.href);
-</script>`;
+// Use the same callback files and CSP as the shipped app.
+const assets = new URL('../../../../apps/web/static/', import.meta.url);
+const allowed = new Set(['/oauth.html','/oauth.js','/style.css','/favicon.svg']);
 
 const web = http.createServer(async (request, response) => {
   const file = new URL(request.url, 'http://x').pathname;
-  const page = file === '/' ? index : file === '/oauth.html' ? callback : null;
-  if (page) return response.writeHead(200, { 'content-type': 'text/html' }).end(page);
-  const full = path.join(root, decodeURIComponent(file));
+  if (file === '/') return response.writeHead(200, { 'content-type': 'text/html' }).end(index);
   try {
-    if (!full.startsWith(root)) throw new Error('fora');
-    const data = await readFile(full);
-    response.writeHead(200, { 'content-type': types[path.extname(full)] ?? 'text/plain' }).end(data);
+    const full = path.resolve(root, '.' + decodeURIComponent(file));
+    const app = allowed.has(file);
+    if (!app && !full.startsWith(path.join(root, 'pkg') + path.sep)) throw new Error('outside pkg');
+    const data = await readFile(app ? new URL(file.slice(1), assets) : full);
+    response.writeHead(200, { 'content-type': types[path.extname(file)] ?? 'text/plain' }).end(data);
   } catch {
     response.writeHead(404).end();
   }
@@ -44,62 +41,59 @@ async function open(context, who, onConsole) {
   page.on('console', (message) => {
     const text = message.text();
     onConsole?.(text);
-    if (/^(GUEST|AUTH-URL)|panicked/.test(text)) say(who, text.slice(0, 200));
+    if (/^GUEST|panicked/.test(text)) say(who, text.slice(0, 200));
   });
-  page.on('pageerror', (error) => say(who, `ERRO ${error.message}`));
+  page.on('pageerror', (error) => say(who, `ERROR ${error.message}`));
   await page.goto(base);
-  await page.waitForFunction('window.run', { timeout: 120000 });
+  await page.waitForFunction(() => !!window.run, undefined, { timeout: 120000 });
   return page;
 }
-const run = (page, role, arg, on = server) => page.evaluate((r, s, a) => window.run(r, s, a), role, on, arg);
+const run = (page, role, arg, on = server) => page.evaluate(([r, s, a]) => window.run(r, s, a), [role, on, arg]);
 
 let failed = false;
 try {
   const tag = Date.now() % 10_000_000;
-  const first = await browser.createBrowserContext();
-  const second = await browser.createBrowserContext();
+  const first = await browser.newContext();
+  const second = await browser.newContext();
   let guestId;
   const known = new Promise((done) => (guestId = done));
-  const guest = await open(second, 'convidado', (text) => {
+  const guest = await open(second, 'guest', (text) => {
     if (text.startsWith('GUEST ')) guestId(text.slice(6));
   });
   const guestDone = run(guest, 'guest', `webb${tag}`);
-  const host = await open(first, 'anfitrião');
+  const host = await open(first, 'host');
   const hostDone = run(host, 'host', `weba${tag},${await known}`);
   for (const result of await Promise.all([hostDone, guestDone])) say('ok', result);
 
-  const other = await open(first, 'segunda aba');
+  const other = await open(first, 'second tab');
   say('ok', await run(other, 'locked', ''));
   await other.close();
 
   await host.reload();
-  await host.waitForFunction('window.run');
+  await host.waitForFunction(() => !!window.run);
   say('ok', await run(host, 'restore', ''));
 
   await guest.reload();
-  await guest.waitForFunction('window.run');
+  await guest.waitForFunction(() => !!window.run);
   say('ok', await run(guest, 'members', ''));
 
-  // Entrada recusada: o convite tem de continuar depois de recarregar.
+  // After a rejected join request, the invitation must survive a reload.
   say('ok', await run(host, 'other', await known));
-  await guest.setRequestInterception(true);
+
   const cors = Object.fromEntries(['origin', 'headers', 'methods'].map((k) => [`access-control-allow-${k}`, '*']));
-  const block = (r) => {
-    if (!r.url().includes('/join/')) return r.continue();
-    const status = r.method() === 'OPTIONS' ? 204 : 403;
-    const body = '{"errcode":"M_FORBIDDEN","error":"teste"}';
-    return r.respond({ status, headers: cors, contentType: 'application/json', body });
-  };
-  guest.on('request', block);
+  const block = (route) => route.fulfill({
+    status: 403, headers: cors, contentType: 'application/json',
+    body: JSON.stringify({errcode:'M_FORBIDDEN', error:'test'}),
+  });
+  await guest.route('**/join/**', block);
   say('ok', await run(guest, 'refused', ''));
-  guest.off('request', block);
-  await guest.setRequestInterception(false);
+  await guest.unroute('**/join/**', block);
   await guest.reload();
-  await guest.waitForFunction('window.run');
+  await guest.waitForFunction(() => !!window.run);
   say('ok', await run(guest, 'kept', ''));
 
   if (process.argv.includes('--oauth')) {
-    const third = await browser.createBrowserContext();
+    const third = await browser.newContext();
     let gotUrl;
     const url = new Promise((done) => (gotUrl = done));
     const page = await open(third, 'oauth', (text) => {
@@ -107,14 +101,16 @@ try {
     });
     const done = run(page, 'oauth', '', 'localhost:18009');
     const popup = await third.newPage();
-    await popup.goto(await url);
+    const target = await url;
+    if (new URL(target).origin !== 'http://localhost:18090') throw new Error('Expected a local MAS URL');
+    await popup.goto(target);
     await driveMas(popup, `webo${tag}`);
     say('ok', await done);
   }
   console.log('WEB OK');
 } catch (error) {
   failed = true;
-  console.log('WEB FALHOU', error.message);
+  console.log('WEB FAILED', error?.message ?? String(error));
 } finally {
   await Promise.race([browser.close(), new Promise((done) => setTimeout(done, 5000))]);
   web.close();

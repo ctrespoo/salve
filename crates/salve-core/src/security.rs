@@ -1,4 +1,4 @@
-//! Aparelhos, verificação por comparação de símbolos (SAS) e chave de recuperação.
+//! Devices, short authentication string (SAS) verification and recovery keys.
 
 use crate::{
     actor::Ctx,
@@ -33,7 +33,7 @@ struct Flow {
     sas: Option<SasVerification>,
 }
 
-/// Verificações em andamento. Uma removida daqui não publica mais nada.
+/// Active verifications. Removing an entry stops it from publishing updates.
 #[derive(Default)]
 pub(crate) struct Verifications {
     flows: RefCell<HashMap<String, Flow>>,
@@ -47,7 +47,7 @@ impl Verifications {
 
     fn follow(&self, request: VerificationRequest) -> Result<()> {
         let sender = self.incoming.borrow();
-        let sender = sender.as_ref().ok_or_else(|| error::unexpected("verificação indisponível"))?;
+        let sender = sender.as_ref().ok_or_else(|| error::unexpected("Verification unavailable"))?;
         sender.unbounded_send(request).map_err(error::unexpected)
     }
 }
@@ -76,7 +76,7 @@ pub(crate) fn watch(ctx: &Ctx, session: &Rc<Session>, changes: UnboundedReceiver
     session.spawn(ctx, publish_security(Rc::clone(session), changes));
 }
 
-/// Dono das verificações em andamento: as recebidas e as iniciadas aqui.
+/// Owns both incoming and outgoing verifications.
 async fn follow_requests(
     session: Rc<Session>,
     mut received: UnboundedReceiver<(OwnedUserId, String)>,
@@ -90,7 +90,7 @@ async fn follow_requests(
                 let own = session.client.user_id() == Some(&*user);
                 let encryption = session.client.encryption();
                 let request = encryption.get_verification_request(&user, &flow);
-                // Um pedido próprio enviado a uma sala também passa pelo handler.
+                // The handler can receive our own room verification requests.
                 request.await.filter(|request| !(own && request.we_started()))
             }
             request = started.next() => request,
@@ -155,11 +155,11 @@ async fn follow(session: &Session, request: VerificationRequest) {
             VerificationRequestState::Ready { other_device_data, .. } => {
                 progress.device_name = other_device_data.display_name().map(Into::into);
                 progress.publish(VerificationStep::WaitingOther);
-                // Só quem pediu começa a comparação, para os dois lados não se atropelarem.
+                // Only the requester starts the comparison to prevent simultaneous starts.
                 if progress.request.we_started()
                     && let Err(error) = progress.request.start_sas().await
                 {
-                    log::warn!("comparação não iniciada: {error}");
+                    log::warn!(error:? = error; "Could not start verification");
                 }
             }
             VerificationRequestState::Transitioned { verification } => {
@@ -194,7 +194,7 @@ async fn compare(progress: &Progress<'_>, sas: SasVerification) {
                 if !sas.we_started()
                     && let Err(error) = sas.accept().await
                 {
-                    log::warn!("comparação não aceita: {error}");
+                    log::warn!(error:? = error; "Could not accept verification");
                 }
             }
             SasState::Created { .. } | SasState::Accepted { .. } => {
@@ -239,8 +239,7 @@ pub(crate) async fn start(session: &Session, target: VerificationTarget) -> Resu
     if identity.is_none() {
         identity = encryption.request_user_identity(&user).await.map_err(error::unexpected)?;
     }
-    let identity =
-        identity.ok_or_else(|| error::not_found("a conta ainda não tem identidade de criptografia"))?;
+    let identity = identity.ok_or_else(|| error::not_found("This account has no encryption identity yet"))?;
     let request = identity.request_verification().await.map_err(error::unexpected)?;
     session.verifications.follow(request)?;
     Ok(Outcome::Done)
@@ -267,7 +266,7 @@ pub(crate) async fn confirm(session: &Session, id: &VerificationId, matches: boo
     Ok(Outcome::Done)
 }
 
-/// Cancela, se ainda em andamento, e tira a verificação da tela.
+/// Cancel an active verification and dismiss the prompt.
 pub(crate) async fn cancel(ctx: &Ctx, session: &Session, id: &VerificationId) -> Result<Outcome> {
     let flow = session.verifications.flows.borrow_mut().remove(id.as_str());
     ctx.emit(Event::Verification(None));
@@ -300,10 +299,10 @@ pub(crate) async fn recover(session: &Session, key: Secret) -> Result<Outcome> {
         };
         Failure::new(kind, error.to_string())
     })?;
-    // As conversas já abertas pedem de novo as chaves que faltavam.
+    // Ask for missing keys again in open conversations.
     for room in session.timelines.rooms() {
         if let Err(error) = encryption.backups().download_room_keys_for_room(&room).await {
-            log::warn!("chaves de {room} não baixadas: {error}");
+            log::warn!(error:? = error; "Could not download room keys");
         }
     }
     let _ = session.security_dirty.unbounded_send(());
@@ -318,7 +317,7 @@ async fn publish_security(session: Rc<Session>, mut changes: UnboundedReceiver<(
     let devices = match devices {
         Ok(devices) => devices.left_stream(),
         Err(error) => {
-            log::warn!("sem avisos de aparelhos: {error}");
+            log::warn!(error:? = error; "Device notifications unavailable");
             futures_util::stream::pending().right_stream()
         }
     }
@@ -336,7 +335,7 @@ async fn publish_security(session: Rc<Session>, mut changes: UnboundedReceiver<(
             state = states.next() => if state.is_none() { return },
             state = recovery.next() => if state.is_none() { return },
             update = devices.next() => {
-                // Só interessa o que muda nesta conta.
+                // Observe only changes to this account.
                 if let Some(update) = update
                     && !session.client.user_id().is_some_and(|me| {
                         update.new.contains_key(me) || update.changed.contains_key(me)
@@ -377,9 +376,9 @@ async fn snapshot(session: &Session, previous: Arc<[Device]>) -> Security {
             list.sort_by(|a, b| b.current.cmp(&a.current).then_with(|| a.id.cmp(&b.id)));
             list.into()
         }
-        // Sem rede a última lista continua valendo.
+        // Keep the last known list while offline.
         Err(error) => {
-            log::debug!("aparelhos indisponíveis: {error}");
+            log::debug!("Devices unavailable: {error}");
             previous
         }
     };

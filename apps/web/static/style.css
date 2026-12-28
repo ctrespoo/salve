@@ -1,4 +1,4 @@
-/* Cores de design/tokens.json. */
+/* Colors from design/tokens.json. */
 :root {
   --bg: #22232c;
   --fg: #f7f7fa;
@@ -85,6 +85,19 @@ body {
   }
 }
 
+#boot-progress[aria-valuenow]::after {
+  animation: none;
+  width: var(--loaded);
+  opacity: 1;
+}
+
+#boot-percent {
+  margin-top: -8px;
+  font-size: 13px;
+  color: var(--sub);
+  font-variant-numeric: tabular-nums;
+}
+
 #boot button,
 #crash button {
   border: 0;
@@ -115,7 +128,7 @@ body {
   text-align: center;
 }
 
-/* Vídeo recebido, aberto sobre o aplicativo. */
+/* Received video opens above the client canvas. */
 #salve-video {
   box-sizing: border-box;
   width: min(960px, 92vw);

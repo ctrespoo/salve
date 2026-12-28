@@ -9,13 +9,13 @@ window.start = (identity) => {
     for (const line of (window.harness?.poll() ?? '').split('\n')) if (line) console.log(line);
   }, 100);
 };
-// O clique dá o gesto que microfone, áudio e compartilhamento exigem.
+// The click provides the user gesture needed for microphone, audio and sharing.
 document.getElementById('go').addEventListener('click', () => {
   if (window.pending) window.harness.command(window.pending);
   window.pending = null;
 });
 
-// Tom que a aba toca para o som transmitido junto com a tela.
+// Play a tone from the tab to exercise screen audio capture.
 window.tone = async (frequency) => {
   const context = new AudioContext();
   await context.resume();
@@ -24,7 +24,7 @@ window.tone = async (frequency) => {
   oscillator.start();
 };
 
-// Pixels e quadros entregues de um vídeo, lidos do próprio elemento.
+// Read pixels and frame counts directly from the video element.
 window.sample = async (label, milliseconds = 1000) => {
   const track = window.harness.track(label);
   const video = track && document.querySelector(`video[data-salve="${track}"]`);
@@ -39,7 +39,7 @@ window.sample = async (label, milliseconds = 1000) => {
   return { size: `${video.videoWidth}x${video.videoHeight}`, fps: (frames * 1000) / milliseconds, rgb };
 };
 
-// Nível do que chega em áudio, por faixa.
+// Track incoming audio levels per track.
 window.levels = async () => {
   const context = new AudioContext({ sampleRate: 48000 });
   const results = {};

@@ -1,8 +1,18 @@
-//! Avisos (toasts) do Windows. Clicar em um deles pede a janela à frente.
+//! Windows toast notifications. Clicking a toast requests the window in the foreground.
 
 use crate::system::set_user_string;
 use futures_channel::mpsc::UnboundedSender;
-use std::{cell::RefCell, collections::VecDeque, fs, path::Path};
+use salve_api::NotificationId;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::VecDeque,
+    fs,
+    path::{Path, PathBuf},
+};
 use windows::{
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
@@ -14,19 +24,32 @@ use windows::{
     core::{HSTRING, IInspectable},
 };
 
-/// Identidade usada quando o instalador não definiu uma.
+/// Fallback identity when the installer has not registered one.
 const DEFAULT_AUMID: &str = "Salve.Desktop";
-/// Avisos antigos guardados para que o clique neles ainda funcione.
+/// Keep earlier toasts alive to handle clicks on them.
 const KEPT: usize = 20;
 
 pub struct Notifier {
-    aumid: HSTRING,
+    directory: PathBuf,
+    aumid: OnceCell<HSTRING>,
     activate: UnboundedSender<()>,
-    shown: RefCell<VecDeque<ToastNotification>>,
+    selected: Arc<AtomicU32>,
+    shown: RefCell<VecDeque<Toast>>,
+}
+
+struct Toast {
+    notification: ToastNotification,
+    handler: i64,
+}
+
+impl Drop for Toast {
+    fn drop(&mut self) {
+        let _ = self.notification.RemoveActivated(self.handler);
+    }
 }
 
 fn explicit_aumid() -> Option<HSTRING> {
-    // SAFETY: a API devolve um texto alocado que é copiado e liberado uma vez.
+    // SAFETY: The API returns an allocated string. Copy it and free it exactly once.
     unsafe {
         let raw = GetCurrentProcessExplicitAppUserModelID().ok()?;
         let text = raw.to_hstring();
@@ -35,23 +58,23 @@ fn explicit_aumid() -> Option<HSTRING> {
     }
 }
 
-/// Cadastra o nome e o ícone mostrados nos avisos de um aplicativo sem atalho no menu Iniciar.
+/// Register the notification name and icon for an app without a Start menu shortcut.
 fn register(aumid: &str, directory: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let icon = directory.join("salve.png");
     fs::create_dir_all(directory)?;
-    fs::write(&icon, include_bytes!("../../../design/marca/icone-64.png"))?;
+    fs::write(&icon, include_bytes!("../../../design/brand/icon-64.png"))?;
     let key = format!("Software\\Classes\\AppUserModelId\\{aumid}");
     set_user_string(&key, "DisplayName", "Salve")?;
     set_user_string(&key, "IconUri", &icon.to_string_lossy())?;
-    // SAFETY: o texto vive durante a chamada.
+    // SAFETY: The string lives for the duration of the call.
     unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(aumid))? };
     Ok(())
 }
 
 fn escape(text: &str) -> String {
     text.chars()
-        // Caracteres de controle são inválidos em XML.
-        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        // Drop invalid XML scalars and control characters except line breaks and tabs.
+        .filter(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !matches!(c, '\u{fffe}' | '\u{ffff}'))
         .fold(String::with_capacity(text.len()), |mut out, c| {
             match c {
                 '&' => out.push_str("&amp;"),
@@ -64,50 +87,90 @@ fn escape(text: &str) -> String {
         })
 }
 
-/// O som fica por conta do próprio Salve.
+/// Salve plays its own notification sound.
 fn toast_xml(title: &str, body: &str) -> String {
+    let title: String = title.chars().take(100).collect();
     let body: String = body.chars().take(240).collect();
     format!(
         "<toast><visual><binding template=\"ToastGeneric\"><text>{}</text><text>{}</text></binding></visual>\
          <audio silent=\"true\"/></toast>",
-        escape(title),
+        escape(&title),
         escape(&body)
     )
 }
 
 impl Notifier {
     pub fn new(directory: &Path, activate: UnboundedSender<()>) -> Self {
-        // O instalador (Velopack) já define a identidade, ligada ao atalho.
-        let aumid = explicit_aumid().unwrap_or_else(|| {
-            if let Err(error) = register(DEFAULT_AUMID, directory) {
-                log::warn!("avisos podem não aparecer: {error}");
-            }
-            HSTRING::from(DEFAULT_AUMID)
-        });
-        Self { aumid, activate, shown: RefCell::default() }
-    }
-
-    pub fn show(&self, title: &str, body: &str) {
-        if let Err(error) = self.try_show(title, body) {
-            log::warn!("não foi possível mostrar o aviso: {error}");
+        Self {
+            directory: directory.to_owned(),
+            aumid: OnceCell::new(),
+            activate,
+            selected: Arc::default(),
+            shown: RefCell::default(),
         }
     }
 
-    fn try_show(&self, title: &str, body: &str) -> windows::core::Result<()> {
+    // A disabled notification preference or a quiet session should leave the
+    // user's registry and icon files alone. Reuse the installer identity first.
+    fn identity(&self) -> &HSTRING {
+        self.aumid.get_or_init(|| {
+            explicit_aumid().unwrap_or_else(|| {
+                if let Err(error) = register(DEFAULT_AUMID, &self.directory) {
+                    log::warn!(error:? = error; "System notifications may be unavailable");
+                }
+                HSTRING::from(DEFAULT_AUMID)
+            })
+        })
+    }
+
+    pub fn take_selection(&self) -> Option<NotificationId> {
+        NotificationId::new(self.selected.swap(0, Ordering::AcqRel))
+    }
+
+    pub fn clear(&self) {
+        self.selected.store(0, Ordering::Release);
+        let Some(identity) = self.aumid.get() else { return };
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(identity);
+        for toast in self.shown.borrow_mut().drain(..) {
+            if let Ok(handle) = &notifier {
+                let _ = handle.Hide(&toast.notification);
+            }
+        }
+    }
+
+    pub fn show(&self, id: NotificationId, title: &str, body: &str) {
+        if let Err(error) = self.try_show(id, title, body) {
+            log::warn!(error:? = error; "Could not show system notification");
+        }
+    }
+
+    fn activation(&self, id: NotificationId) -> TypedEventHandler<ToastNotification, IInspectable> {
+        let activate = self.activate.clone();
+        let selected = Arc::clone(&self.selected);
+        TypedEventHandler::new(move |_, _| {
+            // Never put room identifiers or access tokens into the toast XML.
+            selected.store(id.get(), Ordering::Release);
+            // A missing receiver means the app is closing.
+            let _ = activate.unbounded_send(());
+            Ok(())
+        })
+    }
+
+    fn try_show(&self, id: NotificationId, title: &str, body: &str) -> windows::core::Result<()> {
         let xml = XmlDocument::new()?;
         xml.LoadXml(&HSTRING::from(toast_xml(title, body)))?;
         let toast = ToastNotification::CreateToastNotification(&xml)?;
-        let activate = self.activate.clone();
-        toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
-            // Sem leitor o aplicativo já está fechando.
-            let _ = activate.unbounded_send(());
-            Ok(())
-        }))?;
-        ToastNotificationManager::CreateToastNotifierWithId(&self.aumid)?.Show(&toast)?;
+        let _ = toast.SetExpiresOnReboot(true);
+        let handler = toast.Activated(&self.activation(id))?;
+        let toast = Toast { notification: toast, handler };
+        let notifier = ToastNotificationManager::CreateToastNotifierWithId(self.identity())?;
+        notifier.Show(&toast.notification)?;
         let mut shown = self.shown.borrow_mut();
         shown.push_back(toast);
-        if shown.len() > KEPT {
-            shown.pop_front();
+        if shown.len() > KEPT
+            && let Some(old) = shown.pop_front()
+        {
+            let _ = notifier.Hide(&old.notification);
         }
         Ok(())
     }
@@ -116,6 +179,30 @@ impl Notifier {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_activation_wakes_the_window_and_exposes_the_clicked_id_once() -> windows::core::Result<()> {
+        let (activate, mut activated) = futures_channel::mpsc::unbounded();
+        // Deliberately skip user registration and OS delivery in this test.
+        let notifier = Notifier::new(Path::new(""), activate);
+        notifier.clear();
+        assert!(notifier.aumid.get().is_none());
+        let xml = XmlDocument::new()?;
+        xml.LoadXml(&HSTRING::from(toast_xml("Bia <3", "Olá \u{fffe}\u{ffff} & ☕")))?;
+        let notification = ToastNotification::CreateToastNotification(&xml)?;
+        let id = NotificationId::new(71).unwrap();
+        let callback = notifier.activation(id);
+        let token = notification.Activated(&callback)?;
+        assert_eq!(notifier.take_selection(), None);
+        callback.Invoke(&notification, None)?;
+        assert_eq!(activated.try_recv(), Ok(()));
+        assert_eq!(notifier.take_selection(), Some(id));
+        assert_eq!(notifier.take_selection(), None);
+        notification.RemoveActivated(token)?;
+        drop(activated);
+        callback.Invoke(&notification, None)?;
+        Ok(())
+    }
 
     #[test]
     fn message_text_cannot_break_the_toast() {

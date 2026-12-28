@@ -27,28 +27,44 @@ macro_rules! text_id {
 }
 
 text_id!(
-    /// Pessoa, no formato `@nome:servidor`.
+    /// Matrix user ID in `@name:server` form.
     UserId,
-    /// Sala Matrix. Comunidades (Spaces) também são salas.
+    /// Matrix room ID. Communities are Matrix Spaces and use room IDs too.
     RoomId,
-    /// Aparelho conectado à conta.
+    /// Device signed in to an account.
     DeviceId,
-    /// Item da linha do tempo. Continua o mesmo entre o envio local e a confirmação.
+    /// Timeline item ID, stable from local echo through server acknowledgement.
     MessageId,
-    /// Mensagem já aceita pelo servidor. Vale em qualquer aparelho e em links.
+    /// ID of an event accepted by the homeserver. Valid across devices and in permalinks.
     EventId,
-    /// Mídia que o núcleo sabe baixar e, se preciso, decifrar. Opaco para a interface.
+    /// Opaque handle for media the core can download and decrypt if needed.
     MediaId,
-    /// Vídeo de câmera ou de tela em uma chamada.
+    /// Camera or screen video track in a call.
     TrackId,
-    /// Tela ou janela oferecida para transmissão.
+    /// Available screen or window for sharing.
     ShareSourceId,
-    /// Microfone, saída de som ou câmera.
+    /// Microphone, playback device or camera.
     MediaDeviceId,
-    /// Verificação de aparelho em andamento.
+    /// Ongoing device verification.
     VerificationId,
 );
 
-/// Liga um pedido à sua resposta em [`crate::Event::Finished`].
+/// Correlates a request with its [`crate::Event::Finished`] reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RequestId(pub u64);
+
+/// A short-lived local notification handle. Zero indicates no activation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NotificationId(std::num::NonZeroU32);
+
+impl NotificationId {
+    pub const FIRST: Self = Self(std::num::NonZeroU32::MIN);
+
+    pub fn new(value: u32) -> Option<Self> {
+        std::num::NonZeroU32::new(value).map(Self)
+    }
+
+    pub fn get(self) -> u32 {
+        self.0.get()
+    }
+}

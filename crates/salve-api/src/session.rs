@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionState {
-    /// Abrindo a sessão salva neste aparelho.
+    /// Restoring a session saved on this device.
     Restoring,
     SignedOut {
         reason: Option<Failure>,
     },
     SigningIn,
-    /// O login continua no navegador. `url` permite reabrir a página.
+    /// Continue in the browser. Use `url` to reopen the sign-in page.
     WaitingBrowser {
         url: Arc<str>,
     },
@@ -22,8 +22,15 @@ pub struct Account {
     pub device_id: DeviceId,
     pub display_name: Arc<str>,
     pub avatar: Option<MediaId>,
-    /// Página do provedor para gerenciar senha e conta, quando existe.
-    pub manage_url: Option<Arc<str>>,
+    pub management: AccountManagement,
+}
+
+/// The provider controls device removal for browser-based sessions, even
+/// if it does not advertise an account management page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountManagement {
+    InApp,
+    Provider { url: Option<Arc<str>> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,13 +44,13 @@ pub struct Provider {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Registration {
     Unavailable,
-    /// O cadastro acontece na página do provedor.
+    /// Registration happens on the provider's website.
     Browser,
-    /// O cadastro pode ser feito no próprio Salve.
+    /// The user can register inside Salve.
     Form {
         needs_token: bool,
     },
-    /// O provedor exige etapas (e-mail, captcha) que só a página dele oferece.
+    /// The provider requires extra steps such as email confirmation or a CAPTCHA.
     ExternalPage {
         url: Arc<str>,
     },
@@ -52,13 +59,13 @@ pub enum Registration {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Connection {
     Connecting,
-    /// Primeira sincronização da conta neste aparelho.
+    /// Initial sync of this account on this device.
     Syncing,
     Online,
     Offline,
 }
 
-/// Estado da proteção desta conta neste aparelho.
+/// Security state of this account on the current device.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Security {
     pub this_device_verified: bool,
@@ -71,7 +78,7 @@ pub enum RecoveryState {
     Unknown,
     Disabled,
     Enabled,
-    /// Há backup no servidor, mas este aparelho ainda não tem a chave.
+    /// The provider has a backup, but this device lacks the recovery key.
     Incomplete,
 }
 
@@ -89,17 +96,17 @@ pub struct Verification {
     pub id: VerificationId,
     pub user: UserId,
     pub device_name: Option<Arc<str>>,
-    /// Verificação entre aparelhos da mesma conta.
+    /// Verification between two devices of the same account.
     pub own_device: bool,
     pub step: VerificationStep,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum VerificationStep {
-    /// Outra pessoa ou aparelho pediu a verificação.
+    /// Another user or device requested verification.
     Requested,
     WaitingOther,
-    /// Comparar na ordem recebida.
+    /// Compare the values in the original order.
     Compare(VerificationCode),
     Confirming,
     Done,
@@ -108,7 +115,7 @@ pub enum VerificationStep {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum VerificationCode {
-    /// Símbolo e nome do símbolo em inglês, conforme a especificação Matrix.
+    /// Emoji and its English name as defined by Matrix.
     Emoji(Arc<[(Arc<str>, Arc<str>)]>),
     Numbers([u16; 3]),
 }

@@ -1,4 +1,4 @@
-# Synapse com login OAuth pelo MAS, só para testar a entrada pelo navegador.
+# Synapse with MAS authentication for local browser OAuth tests only.
 server_name: "localhost:18009"
 public_baseurl: "http://localhost:18009/"
 pid_file: /tmp/hs.pid

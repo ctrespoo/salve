@@ -2,29 +2,32 @@
 <html lang="pt-BR" data-theme="dark">
 <head>
   <meta charset="utf-8">
-  <!-- interactive-widget: o teclado virtual reduz a área da página em vez de cobrir a interface. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; connect-src 'self' https: wss: blob: data: http://localhost:* ws://localhost:* http://127.0.0.1:* ws://127.0.0.1:* ws://salve-livekit.localhost:*; img-src 'self' data: blob:; media-src 'self' blob: data: mediastream:; font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <!-- Ask mobile browsers to resize the layout above the keyboard. -->
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="dark light">
   <meta name="theme-color" content="#22232C">
   <meta name="description" content="Conversas, comunidades e tela compartilhada com os amigos.">
-  <!-- Caminho do pacote gerado pelo wasm-bindgen; a publicação pode trocar por um versionado. -->
-  <meta name="salve-bundle" content="/pkg/salve_web.js">
+  <!-- The Web build replaces this path with a content-addressed bundle. -->
+  <meta name="salve-bundle" content="./pkg/salve_web.js">
+  <meta name="referrer" content="no-referrer">
   <title>Salve</title>
-  <link rel="icon" href="/favicon.ico" sizes="48x48">
-  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="apple-touch-icon" href="/icons/icon-180.png">
-  <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="./favicon.ico" sizes="48x48">
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icons/icon-180.png">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="./style.css">
 </head>
 <body>
   <div id="boot" role="status" aria-live="polite">
-    <img src="/favicon.svg" alt="Salve" width="88" height="88">
+    <img src="./favicon.svg" alt="Salve" width="88" height="88">
     <p id="boot-message">Carregando o Salve…</p>
-    <div id="boot-progress" aria-hidden="true"></div>
+    <div id="boot-progress" role="progressbar" aria-labelledby="boot-message"></div>
+    <span id="boot-percent" aria-hidden="true" hidden></span>
     <button id="boot-retry" type="button" hidden>Tentar de novo</button>
-    <a id="boot-download" href="/download/windows">Baixar para Windows</a>
+    <a id="boot-download" href="https://github.com/ctrespoo/salve/releases/latest/download/Salve-win-Setup.exe">Baixar para Windows</a>
   </div>
-  <noscript><p class="noscript">O Salve precisa de JavaScript. Ative-o ou <a href="/download/windows">baixe o aplicativo para Windows</a>.</p></noscript>
-  <script type="module" src="/boot.js"></script>
+  <noscript><p class="noscript">Salve requires JavaScript.<br>O Salve precisa de JavaScript. Ative-o ou <a href="https://github.com/ctrespoo/salve/releases/latest/download/Salve-win-Setup.exe">baixe o aplicativo para Windows</a>.</p></noscript>
+  <script type="module" src="./boot.js"></script>
 </body>
 </html>

@@ -3,8 +3,12 @@ use gpui_kit::{MouseButton, MouseDownEvent, WindowControlArea};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Pane {
+    Thread,
+    Threads,
     Search,
     Pins,
+    Bookmarks,
+    Shared(SharedFilter),
     Members,
 }
 
@@ -14,20 +18,42 @@ pub(super) enum Jump {
     Shown(EventId, i64),
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum ActionNotice {
+    Copied,
+    Forwarded,
+    ContactQueued,
+}
+
 #[derive(Default)]
 pub(super) struct Desk {
+    // Resetting the desk invalidates callbacks even on a new login to the same account.
+    session: Rc<()>,
+    pub web_app: Option<WebApp>,
     pub width: f32,
     pub resizing: bool,
+    pub formatting: bool,
+    pub selected_messages: Vec<EventId>,
+    pub revealed: Option<(MessageId, std::sync::Weak<str>)>,
+    pub forward_reports: std::collections::VecDeque<Arc<[ForwardFailure]>>,
+    pub reply_swipe: gestures::ReplySwipe,
+    pub unsaved_preferences: HashMap<String, String>,
     pub maximized: bool,
     pub text_menu: Option<Option<Field>>,
     pub hide_tip_at: i64,
     pub tip: Option<(SharedString, f32, f32, i64)>,
-    pub selector: [Rc<Cell<Option<Bounds<gpui_kit::Pixels>>>>; 2],
+    pub language_anchor: Rc<Cell<Option<Bounds<gpui_kit::Pixels>>>>,
     pub text_anchor: (f32, f32),
     pub anchor: (f32, f32),
+    pub contacts: Arc<[UserId]>,
     pub ignored: Arc<[Person]>,
     pub profile: Option<Profile>,
+    pub presence: Option<OwnPresence>,
+    pub profile_editor: profile::Editor,
     pub pane: Option<Pane>,
+    pub discussion: Option<threads::Discussion>,
+    pub thread_list: thread_list::Index,
+    pub thread_drafts: HashMap<ThreadId, SharedString>,
     pub member_room: Option<RoomId>,
     pub results: Vec<FoundMessage>,
     pub next: Option<Arc<str>>,
@@ -45,25 +71,29 @@ pub(super) struct Desk {
     pub network_until: i64,
     pub rejected: Option<(Mutation, FailureKind, i64)>,
     pub partial: Option<events::PartialSpace>,
-    pub failed_voice: Vec<(RoomId, Recording, Option<MessageId>)>,
+    pub failed_voice: Vec<(RoomId, Recording, Option<EventId>)>,
     pub preview_seq: u64,
     pub recording: Option<RoomId>,
     pub speed: usize,
+    pub clip: Option<playback::Clip>,
     pub preparing: Option<RoomId>,
     pub levels: Vec<f32>,
     pub tone: usize,
     pub recent: Vec<String>,
     pub group: usize,
     pub suggestion: usize,
+    pub suggestion_scroll: gpui_kit::ScrollHandle,
+    pub inbox_scroll: gpui_kit::UniformListScrollHandle,
+    pub channel_scroll: gpui_kit::ScrollHandle,
+    pub reveal_chat: Cell<bool>,
     pub tagged: Vec<Person>,
     pub extra: Vec<Upload>,
     pub below: usize,
     pub scrolled: bool,
     pub banned: bool,
     pub zoom: f32,
-    pub copied_until: i64,
+    pub notice: Option<(ActionNotice, i64)>,
     pub saved_until: i64,
-    pub forwarded: bool,
     pub stream_end_until: i64,
     pub paging: Option<(RoomId, bool)>,
     pub center_event: Option<EventId>,
@@ -86,6 +116,10 @@ pub(super) struct Desk {
     pub quiet_modes: HashMap<RoomId, NotifyMode>,
 }
 impl Desk {
+    pub fn session(&self) -> std::rc::Weak<()> {
+        Rc::downgrade(&self.session)
+    }
+
     pub fn new(p: &dyn Platform) -> Self {
         let recent: Vec<_> = p
             .read_setting("recent")
@@ -100,6 +134,11 @@ impl Desk {
                 .and_then(|s| s.parse::<f32>().ok())
                 .filter(|v| (240.0..=430.0).contains(v))
                 .unwrap_or(318.),
+            speed: p
+                .read_setting("voice_speed")
+                .and_then(|s| s.parse().ok())
+                .filter(|&i| i < audio::SPEEDS.len())
+                .unwrap_or_default(),
             tone: p.read_setting("tone").and_then(|s| s.parse().ok()).unwrap_or(0).min(5),
             group: if recent.is_empty() { 0 } else { 10 },
             recent,
@@ -107,7 +146,13 @@ impl Desk {
         }
     }
 }
-pub(super) fn caption(p: Palette, t: &'static Texts, max: Option<bool>, status: Option<Div>) -> Div {
+pub(super) fn caption(
+    p: Palette,
+    t: &'static Texts,
+    max: Option<bool>,
+    status: Option<Div>,
+    platform: Option<Rc<dyn Platform>>,
+) -> Div {
     use WindowControlArea::*;
     row()
         .w_full()
@@ -138,6 +183,7 @@ pub(super) fn caption(p: Palette, t: &'static Texts, max: Option<bool>, status: 
             .into_iter()
             .filter(move |(area, _, _)| max.is_some() || !matches!(area, Max))
             .map(move |(area, ic, title)| {
+                let close = if ic == "x" { platform.clone() } else { None };
                 center()
                     .id(ic)
                     .aria_label(title)
@@ -147,13 +193,61 @@ pub(super) fn caption(p: Palette, t: &'static Texts, max: Option<bool>, status: 
                     .hover(move |d| d.bg(rgb(if ic == "x" { RED } else { p.hover })))
                     .on_click(move |_, w, _| match ic {
                         "minus" => w.minimize_window(),
-                        "x" => w.remove_window(),
+                        "x" => {
+                            if !close.as_ref().is_some_and(|p| p.hide_to_tray()) {
+                                w.remove_window()
+                            }
+                        }
                         _ => w.zoom_window(),
                     })
                     .child(icon(ic, 15., p.fg))
             }),
         )
 }
+
+/// The same menu is available by mouse or by a deliberate touch long press.
+/// GPUI's recognizer cancels the press on a pan. The ordinary click handler
+/// must not run when lifting the finger after a long press.
+pub(super) trait ContextActions: InteractiveElement + Styled + ParentElement + Sized {
+    fn context_actions(self, view: &Salve, dialog: Dialog) -> Self {
+        let mut element = self;
+        if view.platform.kind() == PlatformKind::Web && view.dialog.is_none() {
+            let weak = view.weak.clone();
+            let menu = dialog.clone();
+            element = element.child(
+                canvas(
+                    |bounds, w, _| w.insert_hitbox(bounds, gpui_kit::HitboxBehavior::Normal),
+                    move |_, hitbox, w, _| {
+                        w.on_mouse_event(move |event: &gpui_kit::LongPressEvent, phase, w, cx| {
+                            if !phase.bubble()
+                                || event.phase != gpui_kit::TouchPhase::Started
+                                || !hitbox.bounds.contains(&event.start_position)
+                                || !hitbox.is_hovered_at(event.start_position, w)
+                            {
+                                return;
+                            }
+                            let _ = weak.update(cx, |view, cx| {
+                                if view.dialog.is_none() && !view.saving() {
+                                    w.prevent_default();
+                                    cx.stop_propagation();
+                                    view.show(menu.clone(), w, cx);
+                                    cx.notify();
+                                }
+                            });
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            );
+        }
+        element.on_mouse_down(MouseButton::Right, context_menu(view.weak.clone(), dialog))
+    }
+}
+
+impl<T: InteractiveElement + Styled + ParentElement> ContextActions for T {}
 
 pub(super) fn context_menu(
     weak: WeakEntity<Salve>,
@@ -215,15 +309,13 @@ impl Salve {
             y = self.height - if self.platform.kind() == PlatformKind::Windows { 133. } else { 99. };
         }
 
-        if matches!(self.dialog, Some(Dialog::Provider | Dialog::Language))
+        if matches!(self.dialog, Some(Dialog::Language))
             && self.account().is_none()
             && !editing
-            && let Some(b) =
-                self.desk.selector[usize::from(matches!(self.dialog, Some(Dialog::Provider)))].get()
+            && let Some(b) = self.desk.language_anchor.get()
         {
             x = b.origin.x.into();
-            y = f32::from(if matches!(self.dialog, Some(Dialog::Language)) { b.top() } else { b.bottom() })
-                - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
+            y = f32::from(b.top()) - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
         }
         let left = x.min(self.width - width - 8.).max(8.);
         let available = self.height - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
@@ -294,13 +386,19 @@ impl Salve {
             )
     }
     pub(super) fn languages(&self) -> Div {
-        col().children([Language::Portuguese, Language::English].into_iter().map(|l| {
-            self.menu(if l == self.lang { "check" } else { "globe" }, l.name(), move |s, w, cx| {
+        col().children(Language::ALL.iter().copied().map(|l| {
+            let name = if l.coverage() == 100 {
+                SharedString::from(l.name())
+            } else {
+                SharedString::from(format!("{} · {}%", l.name(), l.coverage()))
+            };
+            self.menu(if l == self.lang { "check" } else { "globe" }, name, move |s, w, cx| {
                 s.close(w, cx);
                 if s.lang != l {
-                    s.switch_lang(w, cx)
+                    s.switch_lang(l, w, cx)
                 }
             })
+            .id(l.tag())
         }))
     }
 }

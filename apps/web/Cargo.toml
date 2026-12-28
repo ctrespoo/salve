@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Let the homeserver handle all credentials on the shared GitHub Pages origin.
+pages = []
 
 [lib]
 crate-type = ["cdylib", "rlib"]
@@ -13,6 +19,7 @@ ogg.workspace = true
 
 [target.'cfg(target_family = "wasm")'.dependencies]
 salve-api.workspace = true
+salve-i18n.workspace = true
 salve-calls.workspace = true
 salve-core.workspace = true
 salve-ui.workspace = true

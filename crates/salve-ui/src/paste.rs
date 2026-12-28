@@ -7,19 +7,12 @@ impl Salve {
             && !matches!(self.compose, Compose::Edit(..))
             && self.composer.focus_handle(cx).is_focused(w)
     }
-    fn paste_link(&mut self, text: &str, w: &mut Window, cx: &mut Cx) -> bool {
-        self.paste_target(w, cx)
-            && matches!(self.compose, Compose::New)
-            && self.attachment.is_none()
-            && self.composer.read(cx).value().is_empty()
-            && self.visit_link(text, w, cx)
-    }
     pub(super) fn paste_image(&mut self, _: &gpui_kit::component::input::Paste, w: &mut Window, cx: &mut Cx) {
         if !cfg!(target_arch = "wasm32")
             && self.paste_target(w, cx)
             && let Some(item) = cx.read_from_clipboard()
         {
-            let mut handled = item.text().is_some_and(|text| self.paste_link(&text, w, cx));
+            let mut handled = false;
             for entry in item.into_entries() {
                 match entry {
                     gpui_kit::ClipboardEntry::Image(image) => {
@@ -52,8 +45,7 @@ impl Salve {
         )
     }
 }
-// O componente de edição consome apenas texto. Obtenha o arquivo antes que
-// o navegador invalide o conteúdo do evento de colagem.
+// The editor only consumes text. Read the file before the browser invalidates the paste event data.
 #[cfg(target_arch = "wasm32")]
 pub(super) fn listen(w: &Window, cx: &mut Cx) {
     use wasm_bindgen::{JsCast, closure::Closure};
@@ -86,28 +78,6 @@ pub(super) fn listen(w: &Window, cx: &mut Cx) {
                 return;
             }
         }
-        if paste
-            && let Some(text) = data.as_ref().and_then(|d| d.get_data("text/plain").ok())
-            && links::message_link(&text).is_some()
-            && app.update(|cx| {
-                window
-                    .update(cx, |_, w, cx| {
-                        view.update(cx, |s, cx| {
-                            let handled = s.paste_link(&text, w, cx);
-                            if handled {
-                                cx.notify()
-                            }
-                            handled
-                        })
-                        .unwrap_or(false)
-                    })
-                    .unwrap_or(false)
-            })
-        {
-            event.prevent_default();
-            event.stop_immediate_propagation();
-            return;
-        }
         let Some(files) = data.and_then(|d| d.files()).filter(|v| v.length() > 0) else { return };
         let target = app.update(|cx| {
             window
@@ -117,7 +87,7 @@ pub(super) fn listen(w: &Window, cx: &mut Cx) {
                     if (paste && s.paste_target(w, cx))
                         || (!paste && s.chat_visible() && s.current().is_some_and(|r| r.permissions.send))
                     {
-                        s.chat.clone()
+                        Some((s.chat.clone()?, s.desk.session()))
                     } else {
                         None
                     }
@@ -125,31 +95,54 @@ pub(super) fn listen(w: &Window, cx: &mut Cx) {
                 .ok()
                 .flatten()
         });
-        let Some(room) = target else { return };
-        let files: Vec<_> = (0..files.length()).filter_map(|i| files.get(i)).collect();
+        let Some((room, session)) = target else { return };
         event.prevent_default();
         event.stop_immediate_propagation();
+        // FileList is cleared when the event handler returns. Keep only the
+        // handles and validate the entire selection before reading any data.
+        let mut budget = AttachmentBudget::new(PlatformKind::Web);
+        let selected = if files.length() as usize > AttachmentBudget::MAX_FILES {
+            Err(budget.exceeded())
+        } else {
+            (0..files.length())
+                .map(|i| {
+                    let file = files.get(i).ok_or(FailureKind::Storage)?;
+                    budget.include(file.size() as u64)?;
+                    Ok(file)
+                })
+                .collect::<Result<Vec<_>, _>>()
+        };
         let app = app.clone();
         let view = view.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let mut uploads = Vec::new();
-            let mut failed = false;
-            for file in files {
-                match wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await {
-                    Ok(data) => uploads.push(Upload {
+            let result = async {
+                let files = selected?;
+                let mut uploads = Vec::with_capacity(files.len());
+                for file in files {
+                    if session.strong_count() == 0 {
+                        return Err(FailureKind::Storage);
+                    }
+                    let data = wasm_bindgen_futures::JsFuture::from(file.array_buffer())
+                        .await
+                        .map_err(|_| FailureKind::Storage)?;
+                    uploads.push(Upload {
                         file_name: file.name().into(),
                         mime: file.type_().into(),
                         bytes: js_sys::Uint8Array::new(&data).to_vec().into(),
-                    }),
-                    Err(_) => failed = true,
+                    });
                 }
+                Ok(uploads)
+            }
+            .await;
+            if session.strong_count() == 0 {
+                return;
             }
             app.update(|cx| {
                 let _ = view.update(cx, |s, cx| {
                     if s.room(&room).is_some() {
-                        s.attach_files(Some(room), uploads, cx);
-                        if failed {
-                            s.error = Some(FailureKind::Unexpected)
+                        match result {
+                            Ok(uploads) => s.attach_files(Some(room), uploads, cx),
+                            Err(error) => s.error = Some(error),
                         }
                         cx.notify()
                     }

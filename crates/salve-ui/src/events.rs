@@ -18,8 +18,7 @@ pub(super) fn active(w: &Window) -> bool {
         w.is_window_active()
     }
 }
-// Cada linha do tempo tem seus próprios MessageId. O EventId sobrevive à troca.
-// O item zero da lista é o cabeçalho.
+// MessageId is scoped to a timeline. EventId survives switching timelines. The first list item is a header.
 pub(super) fn restore_anchor(
     old: &Timeline,
     new: &Timeline,
@@ -124,15 +123,34 @@ impl Salve {
         ))
     }
 }
-impl Salve {
-    // Depois do layout, inclusive ao voltar de um diálogo ou rolar até o fim.
-    pub(super) fn read_visible(&mut self, w: &Window) {
-        let Some(r) = self.current() else { return };
-        if r.unread == 0 && r.mentions == 0 {
-            self.read_marker = None;
-            return;
+#[derive(PartialEq)]
+pub(super) enum ReadTarget {
+    Message(EventId),
+    Activity(i64),
+}
+
+// An open or muted chat may have a zero unread count. IDs distinguish messages that arrive in the same
+// millisecond.
+pub(super) fn read_target(last: &TimelineItem, pending: bool) -> Option<ReadTarget> {
+    match last {
+        TimelineItem::Message(m) if m.body == Body::Undecryptable => None,
+        TimelineItem::Message(m) if !m.mine => m.event.clone().map(ReadTarget::Message),
+        TimelineItem::Message(m) if pending && m.event.is_some() => {
+            Some(ReadTarget::Activity(m.timestamp_ms))
         }
-        if !self.chat_visible()
+        TimelineItem::Notice { timestamp_ms, .. } if pending => Some(ReadTarget::Activity(*timestamp_ms)),
+        _ => None,
+    }
+}
+
+impl Salve {
+    // Run after layout, including when returning from a dialog or scrolling to the bottom.
+    pub(super) fn read_visible(&mut self, w: &Window) {
+        self.read_discussion(w);
+        let Some(r) = self.current() else { return };
+        if self.connection != Connection::Online
+            || self.read_retry_at > self.platform.now_ms()
+            || !self.chat_visible()
             || self.open_error.is_some()
             || !active(w)
             || r.membership != Membership::Joined
@@ -140,20 +158,18 @@ impl Salve {
             return;
         }
         let Some(t) = &self.timeline else { return };
-        if t.focus.is_some() {
+        if t.focus.is_some() || t.room != r.id {
             return;
         }
         let Some(last) = t.items.last() else { return };
-        let stamp = match last {
-            TimelineItem::Message(m) => m.timestamp_ms,
-            TimelineItem::Notice { timestamp_ms, .. } | TimelineItem::Day { timestamp_ms } => *timestamp_ms,
-            TimelineItem::NewMessages => return,
-        };
-        if r.latest.as_ref().is_some_and(|v| v.timestamp_ms > stamp) {
+        let Some(target) = read_target(last, r.unread > 0 || r.mentions > 0) else { return };
+        if let ReadTarget::Activity(stamp) = target
+            && r.latest.as_ref().is_some_and(|v| v.timestamp_ms > stamp)
+        {
             return;
         }
         let bounds = self.history.viewport_bounds();
-        // Sem âncora explícita, ListAlignment::Bottom posiciona o cursor após o último item.
+        // Without an explicit anchor, ListAlignment::Bottom places the cursor after the last item.
         let bottom = self.history.logical_scroll_top().item_ix == self.history.item_count();
         let visible = self
             .history
@@ -162,11 +178,22 @@ impl Salve {
         if bounds.size.height <= px(0.) || !(bottom || visible) {
             return;
         }
-        let key = (r.id.clone(), r.unread.max(r.mentions), stamp);
-        if self.read_marker.as_ref() != Some(&key) {
-            self.send(Command::MarkRead(r.id.clone()));
-            self.read_marker = Some(key)
+        if self.read_marker.as_ref().is_some_and(|(id, old)| *id == r.id && *old == target)
+            || self
+                .requests
+                .pending
+                .borrow()
+                .values()
+                .any(|op| matches!(op, Pending::Reading(id) if *id == r.id))
+        {
+            return;
         }
+        let cmd = match &target {
+            ReadTarget::Message(event) => Command::ReadThrough { room: r.id.clone(), event: event.clone() },
+            ReadTarget::Activity(_) => Command::MarkRead(r.id.clone()),
+        };
+        self.request(cmd, Pending::Reading(r.id.clone()));
+        self.read_marker = Some((r.id.clone(), target))
     }
 }
 impl Salve {
@@ -212,6 +239,7 @@ impl Salve {
                     SessionState::SignedIn(_) => {
                         if !was_signed_in {
                             self.close(w, cx);
+                            self.load_local_drafts();
                         }
                         self.set(Field::Password, "", w, cx);
                         self.set(Field::Token, "", w, cx);
@@ -219,6 +247,7 @@ impl Salve {
                     SessionState::Restoring | SessionState::SigningIn => {}
                 }
             }
+            Event::OwnPresence(own) => self.desk.presence = Some(own),
             Event::Connection(v) => {
                 if matches!(v, Connection::Online | Connection::Offline) {
                     self.desk.network_until = 0;
@@ -230,6 +259,9 @@ impl Salve {
                     && matches!(self.error, Some(FailureKind::Offline | FailureKind::ConnectionLost))
                 {
                     self.error = None
+                }
+                if v == Connection::Offline {
+                    self.writing = Default::default();
                 }
                 self.connection = v
             }
@@ -243,7 +275,7 @@ impl Salve {
                 }
             }
             Event::Rooms(mut rooms) => {
-                // Durante a aceitação, o vínculo m.direct pode vir em outro sync.
+                // The m.direct link may arrive in a later sync after accepting the invitation.
                 for old in self.rooms.iter().filter(|r| {
                     matches!(r.kind, RoomKind::Direct { .. })
                         && (matches!(r.membership, Membership::Invited { .. })
@@ -258,10 +290,8 @@ impl Salve {
                         room.name = old.name.clone();
                     }
                 }
-                if self
-                    .chat
-                    .as_ref()
-                    .is_some_and(|id| !rooms.iter().any(|r| &r.id == id && (r.unread > 0 || r.mentions > 0)))
+                if let Some((id, ReadTarget::Activity(_))) = &self.read_marker
+                    && !rooms.iter().any(|r| r.id == *id && (r.unread > 0 || r.mentions > 0))
                 {
                     self.read_marker = None;
                 }
@@ -270,6 +300,12 @@ impl Salve {
                     && rooms.iter().any(|r| r.id == current.id && r.pinned != current.pinned)
                 {
                     self.load_pins(current.id.clone())
+                }
+                if self.desk.pane == Some(Pane::Bookmarks)
+                    && let Some(current) = self.current()
+                    && rooms.iter().any(|r| r.id == current.id && r.bookmarks != current.bookmarks)
+                {
+                    self.load_bookmarks(current.id.clone(), false);
                 }
                 let old = self.current().map(|r| (r.id.clone(), r.membership.clone()));
                 if self.rooms.is_empty()
@@ -280,7 +316,12 @@ impl Salve {
                 {
                     self.drawer = true;
                 }
+                self.alerts.update_unread(&rooms);
                 self.rooms = rooms;
+                self.refresh_badge(w);
+                self.form.finder.retain_visible(&self.rooms, &self.desk.ignored);
+                self.validate_playback(None);
+                self.refresh_contacts();
                 if let Some((id, member)) = old {
                     if self.room(&id).is_none() {
                         self.select_chat(None, w, cx)
@@ -290,16 +331,8 @@ impl Salve {
                         self.send(Command::OpenTimeline(id))
                     }
                 }
-                if self.chat.is_none()
-                    && self.form.previous_rooms.is_none()
-                    && self.joining().is_none()
-                    && self.desk.arriving.is_none()
-                    && self.community.is_none()
-                    && !self.narrow()
-                    && let Some(room) = self.rooms.iter().find(|r| self.list_chat(r))
-                {
-                    self.select_chat(Some(room.id.clone()), w, cx)
-                }
+                // Inbox updates never select a chat. Opening a room while the
+                // window is focused can publish a read receipt.
             }
             Event::Communities(v) => {
                 let pending = self
@@ -349,15 +382,30 @@ impl Salve {
                     self.members = Some(members)
                 }
             }
+            Event::Thread { root, timeline } => self.update_thread(&root, &timeline, w, cx),
+            Event::Typing { room, people } => {
+                self.writing.update(room, people, self.platform.now_ms());
+            }
             Event::Timeline(t) => {
+                self.validate_playback(Some(&t));
                 if self.chat.as_ref() == Some(&t.room) {
+                    let t = match (self.current().map(|r| &r.kind), self.account()) {
+                        (Some(RoomKind::Direct { with, .. }), Some(account)) => {
+                            messages::direct_history(t, &account.user_id, &with.id)
+                        }
+                        (Some(RoomKind::Notes { .. }), Some(account)) => {
+                            messages::direct_history(t, &account.user_id, &account.user_id)
+                        }
+                        _ => t,
+                    };
                     self.requests.reconcile(self.raw_history.as_deref(), &t);
                     self.raw_history = Some(t.clone());
                     let t = messages::project(t);
+                    self.resolve_reply(&t);
                     self.open_error = None;
                     if self.timeline.as_ref().is_some_and(|old| old.focus != t.focus) {
                         let anchor = if t.focus.is_none() && !self.desk.to_live {
-                            // A lista alinhada ao fim guarda um índice depois do último item.
+                            // A bottom-aligned list stores an index just past the last item.
                             if self.history.logical_scroll_top().item_ix == self.history.item_count() {
                                 self.history.scroll_by(-self.history.viewport_bounds().size.height);
                             }
@@ -429,7 +477,12 @@ impl Salve {
                             };
                             self.receipts.insert(
                                 t.room.clone(),
-                                LastDelivery { at: m.timestamp_ms, delivery: m.delivery.clone(), voice_ms },
+                                LastDelivery {
+                                    event: m.event.clone(),
+                                    at: m.timestamp_ms,
+                                    delivery: m.delivery.clone(),
+                                    voice_ms,
+                                },
                             );
                         } else {
                             self.receipts.remove(&t.room);
@@ -447,7 +500,8 @@ impl Salve {
                     if let Some(queue) = self.failed_posts.get_mut(&t.room) {
                         queue.retain(|draft| !matches!(&draft.mode,Compose::Edit(m,_) if deleted(m)));
                     }
-                    if let Some(Dialog::Message(m) | Dialog::Info(m, _)) = &mut self.dialog
+                    if let Some(Dialog::Message(m) | Dialog::Info(m, InfoKind::Message | InfoKind::Reactions)) =
+                        &mut self.dialog
                         && let Some(updated) = t.items.iter().find_map(|item| match item {
                             TimelineItem::Message(next) if messages::same_message(m, next) => Some(next),
                             _ => None,
@@ -459,19 +513,34 @@ impl Salve {
                             *m = updated.clone();
                         }
                     }
+                    if self.desk.pane.is_some() {
+                        messages::sync_results(&mut self.desk.results, &t.items);
+                        if self.desk.pane == Some(Pane::Threads) {
+                            self.desk.thread_list.sync(&t.items);
+                        }
+                    }
+                    if matches!(self.dialog, Some(Dialog::Finder)) {
+                        self.form.finder.sync(&t);
+                    }
                     self.last_locked = t.items.iter().rposition(messages::locked);
+                    self.reconcile_selection(&t, w, cx);
                     self.timeline = Some(t);
                     self.after_timeline();
                 }
             }
             Event::Notify(n) => {
+                if matches!(self.dialog, Some(Dialog::Activity)) {
+                    self.form.activity.newer = true;
+                }
+                if self.alerts_paused() {
+                    return;
+                }
                 if self.room(&n.room).is_some_and(|r| {
                     r.notify == NotifyMode::Muted || (r.notify == NotifyMode::MentionsOnly && !n.mention)
                 }) {
                     return;
                 }
                 if active(w) && self.chat.as_ref() == Some(&n.room) && self.chat_visible() {
-                    self.read_marker = None;
                     return;
                 }
                 let now = self.platform.now_ms();
@@ -480,16 +549,35 @@ impl Salve {
                     self.last_message = now;
                 }
                 if self.notify && !active(w) {
-                    self.platform.notify(
-                        &n.room_name,
-                        &format!("{} · {}", n.sender.name, self.preview_text(&n.content)),
-                    )
+                    let token = self.alerts.remember(alerts::Target {
+                        room: n.room,
+                        event: Some(n.event),
+                        thread: n.thread,
+                    });
+                    if self.notify_preview {
+                        self.platform.notify(
+                            token,
+                            &n.room_name,
+                            &format!("{} · {}", n.sender.name, self.preview_text(&n.content)),
+                        )
+                    } else {
+                        self.platform.notify(token, "Salve", self.t.notify_generic)
+                    }
                 }
             }
             Event::CallNotAnswered { room, reason } => {
                 self.unanswered = Some((room, reason, self.platform.now_ms() + 5000))
             }
-            Event::Ignored(list) => self.desk.ignored = list,
+            Event::Contacts(users) => {
+                self.desk.contacts = users;
+                self.refresh_contacts()
+            }
+            Event::Ignored(list) => {
+                self.desk.ignored = list;
+                self.form.finder.retain_visible(&self.rooms, &self.desk.ignored);
+                self.validate_playback(None);
+                self.refresh_contacts()
+            }
             Event::CallFailed { room, failure } => {
                 self.requests
                     .pending
@@ -528,22 +616,35 @@ impl Salve {
             Event::IncomingCall(v) => {
                 if let Some(call) = &v
                     && self.incoming.as_ref() != Some(call)
+                    && !self.alerts_paused()
                     && self.notify
                     && !active(w)
                 {
-                    self.platform.notify(
-                        if self.room(&call.room).is_some_and(|r| r.kind == RoomKind::Group) {
-                            self.name(&call.room)
-                        } else {
-                            self.t.incoming
-                        },
-                        &call.from.name,
-                    )
+                    let token = self.alerts.remember(alerts::Target {
+                        room: call.room.clone(),
+                        event: None,
+                        thread: None,
+                    });
+                    if self.notify_preview {
+                        self.platform.notify(
+                            token,
+                            if self.room(&call.room).is_some_and(|r| r.kind == RoomKind::Group) {
+                                self.name(&call.room)
+                            } else {
+                                self.t.incoming
+                            },
+                            &call.from.name,
+                        )
+                    } else {
+                        self.platform.notify(token, "Salve", self.t.incoming)
+                    }
                 }
                 self.incoming = v;
-                if self.incoming.is_some() {
+                // Avoid losing in-progress forms. The tick opens the dialog
+                // once the current interaction is finished, if still ringing.
+                if self.incoming.is_some() && self.dialog.is_none() && !self.alerts_paused() {
                     self.show(Dialog::Incoming, w, cx)
-                } else if matches!(self.dialog, Some(Dialog::Incoming)) {
+                } else if self.incoming.is_none() && matches!(self.dialog, Some(Dialog::Incoming)) {
                     self.close(w, cx)
                 }
                 self.ringing()
@@ -578,6 +679,10 @@ impl Salve {
                 }
                 self.complete_job(request, result.is_ok());
                 let Some(pending) = self.requests.finish(request) else { return };
+                if let Pending::Thread(id, task) = pending {
+                    self.thread_finished(id, task, result.err().map(|error| error.kind), w, cx);
+                    return;
+                }
                 let form = self.form.pending.contains(&request);
                 if form && result.is_err() {
                     self.form.failed = true;
@@ -589,7 +694,16 @@ impl Salve {
                     self.focus_dialog(w, cx)
                 }
                 if form && !self.saving() && !self.form.failed && matches!(result, Ok(Outcome::Done)) {
-                    self.close(w, cx)
+                    if let Pending::EnablePack(pack, enabled) = &pending {
+                        self.form.stickers.updated(pack, *enabled);
+                    } else if matches!(self.dialog, Some(Dialog::EditList { .. })) {
+                        self.chat_list_saved(w, cx);
+                    } else if matches!(self.dialog, Some(Dialog::Organize(_))) {
+                        self.form.moving = None;
+                        self.focus_dialog(w, cx);
+                    } else {
+                        self.close(w, cx)
+                    }
                 }
                 if form
                     && let Pending::Navigate(Some(parent)) = &pending
@@ -604,6 +718,12 @@ impl Salve {
                 match result {
                     Ok(v) => self.outcome(pending, v, w, cx),
                     Err(f) => match pending {
+                        Pending::Reading(room) => {
+                            if self.chat.as_ref() == Some(&room) {
+                                self.read_marker = None;
+                                self.read_retry_at = self.platform.now_ms() + 5_000;
+                            }
+                        }
                         Pending::Change(change) => {
                             self.desk.rejected = Some((change, f.kind, self.platform.now_ms() + 6500))
                         }
@@ -625,8 +745,21 @@ impl Salve {
                                 *status = History::Failed(f);
                             }
                         }
+                        Pending::ReadDrafts => {
+                            self.receive_drafts(Vec::new(), w, cx);
+                            self.error = Some(f.kind);
+                        }
+                        Pending::WriteDraft if f.kind == FailureKind::NotFound => {}
+                        Pending::Date => self.calendar_result(Err(f.kind), w, cx),
+                        Pending::RoomDirectory => {
+                            self.directory_failed(f.kind, w, cx);
+                        }
                         Pending::Media(id) => self.media.fail(id),
-                        Pending::Results(room, n) => {
+                        Pending::Listen => {
+                            self.stop_playback();
+                            self.error = Some(f.kind);
+                        }
+                        Pending::Results(room, n) | Pending::Threads(room, n, _) => {
                             if self.desk.query_id == n && self.chat.as_ref() == Some(&room) {
                                 self.desk.busy = false;
                                 self.desk.result_error = Some(f.kind)
@@ -704,7 +837,7 @@ impl Salve {
                         _ => self.error = Some(f.kind),
                     },
                 }
-                // Um pedido pode falhar antes do sync, ou sem que a conexão toda caia.
+                // A request can fail before sync or while the rest of the connection is healthy.
                 if self.account().is_some()
                     && self.dialog.is_none()
                     && matches!(self.error, Some(FailureKind::Offline | FailureKind::ConnectionLost))
@@ -717,6 +850,8 @@ impl Salve {
     }
 
     fn reset(&mut self, w: &mut Window, cx: &mut Cx) {
+        self.alerts.clear();
+        self.platform.clear_notifications();
         self.close(w, cx);
         self.requests.pending.borrow_mut().clear();
         self.requests.jobs.get_mut().clear();
@@ -726,14 +861,19 @@ impl Salve {
         }
         self.unanswered = None;
         self.stream_ended = false;
+        self.filter = Filter::All;
+        self.set(Field::Search, "", w, cx);
         self.chat = None;
         self.community = None;
         self.page = Page::Chat;
         self.drafts.clear();
+        self.local_drafts = Default::default();
+        self.writing = Default::default();
         self.failed_posts.clear();
         self.read_marker = None;
         self.receipts.clear();
         self.rooms = Arc::default();
+        self.refresh_badge(w);
         self.communities = Arc::default();
         self.members = None;
         self.security = None;
@@ -743,7 +883,7 @@ impl Salve {
         self.call = None;
         self.incoming = None;
         self.ringing();
-        self.platform.player().pause();
+        self.stop_playback();
         self.cancel_recorder();
         self.desk = Desk::new(&*self.platform);
         self.media.clear(cx);
@@ -755,7 +895,7 @@ impl Salve {
         }
     }
 
-    // O vínculo com a comunidade pode chegar um sync depois da sala.
+    // The community link may arrive one sync after the room.
     pub(super) fn destination_ready(&self, id: &RoomId, parent: Option<&RoomId>) -> bool {
         if let Some(parent) = parent {
             return self.room(id).is_some_and(|r| {
@@ -769,12 +909,19 @@ impl Salve {
     }
     pub(super) fn outcome(&mut self, op: Pending, v: Outcome, w: &mut Window, cx: &mut Cx) {
         match v {
+            Outcome::DevicePasswordRequired(id) => {
+                if matches!(&self.dialog, Some(Dialog::Revoke(current, DeviceStep::Review)) if current == &id)
+                    && self.can_revoke(&id)
+                {
+                    self.show(Dialog::Revoke(id, DeviceStep::Password), w, cx);
+                }
+            }
             Outcome::Community { id, missing } => {
                 if !matches!(op, Pending::Navigate(_)) {
                     return;
                 }
-                // A resposta da criação pode preceder os vínculos dos canais no sync.
-                // Os três canais iniciais são geral, avisos e voz.
+                // The creation response may arrive before channel links sync. The default channels are
+                // general, announcements and voice.
                 if self.form.defaults
                     && missing.len() < 3
                     && self.space(&id).is_none_or(|s| s.categories.iter().all(|cat| cat.channels.is_empty()))
@@ -789,21 +936,66 @@ impl Salve {
                     .map(|name| PartialSpace { name, missing: missing.join(", ") });
                 self.outcome(op, Outcome::Room(id), w, cx)
             }
+            Outcome::TextDrafts(drafts) => {
+                if matches!(op, Pending::ReadDrafts) {
+                    self.receive_drafts(drafts, w, cx);
+                }
+            }
+            Outcome::Matches(page) => {
+                if matches!(op, Pending::Find) && matches!(self.dialog, Some(Dialog::Finder)) {
+                    self.form.finder.merge(page);
+                    self.form.finder.retain_visible(&self.rooms, &self.desk.ignored);
+                    if let Some(t) = &self.timeline {
+                        self.form.finder.sync(t);
+                    }
+                }
+            }
+            Outcome::Threads(page) => {
+                if let Pending::Threads(room, n, step) = op
+                    && self.chat.as_ref() == Some(&room)
+                    && self.desk.pane == Some(Pane::Threads)
+                    && n == self.desk.query_id
+                {
+                    self.desk.thread_list.pages.update(step, page.items, page.next);
+                    self.desk.busy = false;
+                    if let Some(t) = &self.timeline {
+                        self.desk.thread_list.sync(&t.items);
+                    }
+                }
+            }
+            Outcome::MessageAt(event) => {
+                if matches!(op, Pending::Date) {
+                    self.calendar_result(Ok(event), w, cx);
+                }
+            }
             Outcome::Messages(found) => {
                 if let Pending::Results(room, n) = op
                     && self.chat.as_ref() == Some(&room)
                     && n == self.desk.query_id
                 {
-                    let scan = found.items.is_empty()
-                        && self.desk.pane == Some(Pane::Search)
-                        && found.next.is_some()
-                        && found.next != self.desk.next;
+                    let start = self.desk.results.len();
                     self.desk.results.extend(found.items.iter().cloned());
+                    if let Some(t) = self.timeline.as_ref().filter(|t| t.room == room) {
+                        messages::sync_results(&mut self.desk.results[start..], &t.items);
+                    }
                     self.desk.next = found.next;
                     self.desk.busy = false;
-                    if scan {
-                        self.search_page(true, cx)
+                }
+            }
+            Outcome::ProfileStyle(style) => {
+                match (&mut self.desk.profile_editor, style) {
+                    (profile::Editor::Editing { original, .. }, Some(saved))
+                        if matches!(op, Pending::SaveStyle) =>
+                    {
+                        // Do not replace text typed while the save was in flight.
+                        *original = saved;
                     }
+                    (_, Some(original)) => {
+                        self.set(Field::Bio, &original.bio, w, cx);
+                        self.desk.profile_editor =
+                            profile::Editor::Editing { cover: original.cover, original };
+                    }
+                    (_, None) => self.desk.profile_editor = profile::Editor::Unavailable,
                 }
             }
             Outcome::Profile(p) => {
@@ -814,16 +1006,45 @@ impl Salve {
                 }
             }
             Outcome::Link(url) if matches!(op, Pending::CopyLink) => self.copy_text(url.to_string(), cx),
+            Outcome::KeywordAlerts(items) => {
+                if matches!(self.dialog, Some(Dialog::Keywords)) {
+                    self.form.keywords = Some(items);
+                    if matches!(op, Pending::AddedKeyword) {
+                        self.set(Field::Keyword, "", w, cx);
+                    }
+                    if !self.small() {
+                        self.focus_field(Field::Keyword, w, cx);
+                    }
+                }
+            }
+            Outcome::StickerPacks(packs) => {
+                if matches!(op, Pending::StickerPacks) && matches!(self.dialog, Some(Dialog::Stickers(_))) {
+                    self.form.stickers.packs = packs;
+                }
+            }
             Outcome::Done => match op {
-                // Uma página pode ter só eventos filtrados. O tamanho da lista não revela se terminou.
+                Pending::InlineMessage(room) if self.chat.as_ref() == Some(&room) => {
+                    if matches!(self.compose, Compose::Reply(_) | Compose::RestoredReply(_)) {
+                        self.cancel_compose(w, cx);
+                    }
+                    self.focus_chat(w, cx)
+                }
+                Pending::InviteRequest(id, requested) => self.form.directory.set_requested(&id, requested),
+                // A page may contain only filtered events. The list length cannot tell us whether we
+                // reached the end.
                 Pending::Page(room, forward)
                     if self.desk.paging.as_ref().is_some_and(|(r, f)| r == &room && *f == forward) =>
                 {
                     self.desk.paging = None
                 }
                 Pending::Forward => {
-                    self.desk.forwarded = true;
-                    self.desk.copied_until = self.platform.now_ms() + 2200;
+                    self.desk.notice = Some((ActionNotice::Forwarded, self.platform.now_ms() + 2200));
+                }
+                Pending::SendContact(room) => {
+                    if self.chat.as_ref() == Some(&room) {
+                        self.follow_send();
+                    }
+                    self.desk.notice = Some((ActionNotice::ContactQueued, self.platform.now_ms() + 2000));
                 }
                 Pending::Recovery if matches!(self.dialog, Some(Dialog::Recover)) => self.close(w, cx),
                 Pending::Pin(id) if self.chat.as_ref() == Some(&id) && self.desk.pane == Some(Pane::Pins) => {
@@ -832,14 +1053,22 @@ impl Salve {
 
                 _ => {}
             },
-            Outcome::Provider(p) => {
+            Outcome::Provider(mut p) => {
+                if self.platform.external_login_only() {
+                    p.password = false;
+                    if matches!(p.registration, Registration::Form { .. }) {
+                        p.registration = Registration::Unavailable;
+                    }
+                }
                 self.server = p.server.clone();
                 self.user_hint(w, cx);
                 if p.password
                     && self.dialog.is_none()
                     && matches!(self.session, SessionState::SignedOut { .. })
                 {
-                    self.focus_field(Field::User, w, cx);
+                    let next =
+                        if self.text(Field::User, cx).is_empty() { Field::User } else { Field::Password };
+                    self.focus_field(next, w, cx);
                 }
                 self.provider = Some(p);
                 if matches!(self.dialog, Some(Dialog::Register)) {
@@ -847,7 +1076,11 @@ impl Salve {
                 }
                 if matches!(
                     self.error,
-                    Some(FailureKind::ProviderNotFound | FailureKind::ProviderUnsupported)
+                    Some(
+                        FailureKind::ProviderNotFound
+                            | FailureKind::ProviderUnsupported
+                            | FailureKind::InvalidProviderUrl
+                    )
                 ) {
                     self.error = None;
                 }
@@ -861,7 +1094,7 @@ impl Salve {
                     && !self.destination_ready(&id, parent.as_ref())
                 {
                     self.page(Page::Chat, w, cx);
-                    self.desk.pane = None;
+                    self.close_panel();
                     self.desk.arriving = Some((id, parent.clone()));
                     return;
                 }
@@ -891,6 +1124,25 @@ impl Salve {
                     }
                 }
             }
+            Outcome::RoomDirectory(info) => {
+                if matches!(op, Pending::RoomDirectory) {
+                    self.form.directory_admin = directory_admin::Editor::Ready(info);
+                    self.set(Field::RoomAlias, "", w, cx);
+                }
+            }
+            Outcome::PartialForward(report) => self.desk.forward_reports.push_back(report),
+            Outcome::Activity(page) => {
+                if let Pending::Activity(step) = op
+                    && matches!(self.dialog, Some(Dialog::Activity))
+                {
+                    self.form.activity.pages.update(step, page.items, page.next);
+                }
+            }
+            Outcome::Directory(page) => {
+                if let Pending::Directory(step) = op {
+                    self.form.directory.update(step, page.items, page.next);
+                }
+            }
             Outcome::People(v) => {
                 self.form.people = v;
                 self.form.searched = true;
@@ -917,25 +1169,9 @@ impl Salve {
                     })
                     .detach()
                 }
-                Pending::Seek(m, pos) => {
-                    let player = self.platform.player();
-                    player.play_audio(m.id.as_str(), &m.mime, bytes, pos);
-                    player.set_speed(audio::SPEEDS[self.desk.speed])
-                }
-                Pending::Play(media, video) => {
-                    let player = self.platform.player();
-                    if video {
-                        player.open_video(media.id.as_str(), &media.mime, bytes)
-                    } else {
-                        let position = player
-                            .status()
-                            .filter(|s| {
-                                s.id.as_ref() == media.id.as_str() && Some(s.position_ms) < media.duration_ms
-                            })
-                            .map_or(0, |s| s.position_ms);
-                        player.play_audio(media.id.as_str(), &media.mime, bytes, position);
-                        player.set_speed(audio::SPEEDS[self.desk.speed])
-                    }
+                Pending::Listen => self.start_playback(bytes),
+                Pending::Video(media) => {
+                    self.platform.player().open_video(media.id.as_str(), &media.mime, bytes)
                 }
                 _ => {}
             },
@@ -957,10 +1193,14 @@ impl Salve {
         match e {
             Offline => t.offline,
             ProviderNotFound => t.provider_missing,
+            InvalidProviderUrl => t.provider_address_invalid,
             ProviderUnsupported => t.provider_old,
             WrongCredentials => t.wrong_login,
+            ManageAtProvider => t.provider_session_help,
             AccountDisabled => t.disabled,
             UserNameTaken => t.taken,
+            AliasTaken => t.alias_taken,
+            InvalidAlias => t.alias_invalid,
             InvalidUserName => t.invalid,
             WeakPassword => t.weak,
             RegistrationClosed => t.closed,
@@ -969,8 +1209,20 @@ impl Salve {
             Cancelled => t.cancelled,
             RateLimited { retry_after_secs: Some(n) } => return t.wait_seconds.replace("{}", &n.to_string()),
             RateLimited { retry_after_secs: None } => t.wait,
+            PresenceUnconfirmed => t.presence_unconfirmed,
+            InvalidSticker => t.sticker_unavailable,
             PermissionDenied => t.denied,
+            SpaceChanged => t.space_changed,
+            SpaceMoveIncomplete => t.space_move_incomplete,
             NotFound => t.missing,
+            ContactLimit { limit } => return t.contact_limit.replace("{}", &limit.to_string()),
+            BookmarkLimit { limit } => return t.bookmark_limit.replace("{}", &limit.to_string()),
+            AttachmentLimit { max_files, max_bytes } => {
+                return t
+                    .attachment_limit
+                    .replace("{count}", &max_files.to_string())
+                    .replace("{size}", &chat::file_size(max_bytes));
+            }
             FileTooLarge { limit_bytes: Some(n) } => {
                 return format!("{} {:.1} MB", t.too_large, n as f64 / 1e6);
             }
@@ -978,7 +1230,10 @@ impl Salve {
             WrongRecoveryKey => t.wrong_key,
             VerificationMismatch => t.mismatch,
             CallsUnavailable => t.no_calls,
+            PlaybackFailed => t.playback_failed,
+            KeywordLimit => return t.keyword_limit.replace("{}", &AlertWord::LIMIT.to_string()),
             MicrophoneDenied => t.no_mic,
+            MicrophoneProcessingUnavailable => t.processing_unavailable,
             CameraDenied => t.no_camera,
             CaptureDenied => t.no_capture,
             DeviceNotFound => t.no_device,
@@ -1008,7 +1263,7 @@ impl Salve {
         }
     }
     pub(super) fn ringing(&mut self) {
-        let next = if self.incoming.is_some() {
+        let next = if self.incoming.is_some() && !self.alerts_paused() {
             Some(Sound::IncomingCall)
         } else if self.call.as_ref().is_some_and(|c| c.phase == CallPhase::Ringing) {
             Some(Sound::Calling)

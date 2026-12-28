@@ -1,4 +1,4 @@
-//! Estado da chamada em curso e o retrato publicado à interface.
+//! Current call state and the snapshot sent to the UI.
 
 use super::{
     keys::MediaKey,
@@ -23,18 +23,18 @@ use std::{
 
 pub(super) type Reply = oneshot::Sender<Result<Outcome, Failure>>;
 
-/// Conexão com um SFU, identificada pelo endereço do serviço de tokens.
+/// SFU connection identified by the token service URL.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Link {
     Fetching,
     Connecting,
     Connected,
     Reconnecting,
-    /// Caiu; tenta de novo neste instante.
+    /// Disconnected. Retry at this time.
     Waiting {
         at: i64,
     },
-    /// É o mesmo SFU de outra conexão, por outro endereço: fica fechada para uma não derrubar a outra.
+    /// Keep this alias closed to prevent two connections to the same SFU from evicting one another.
     Alias,
 }
 
@@ -44,7 +44,7 @@ pub(super) struct Retry {
 }
 
 impl Retry {
-    /// Espera crescente, até 30 s.
+    /// Increase the retry delay up to 30 seconds.
     pub(super) fn next_delay_ms(&mut self) -> i64 {
         self.attempts = self.attempts.saturating_add(1);
         (1_000_i64 << self.attempts.min(5)).min(30_000)
@@ -56,29 +56,31 @@ pub(super) struct Track {
     pub(super) identity: String,
     pub(super) source: TrackSource,
     pub(super) muted: bool,
+    pub(super) activity: Option<bool>,
     pub(super) encrypted: bool,
 }
 
-/// Desde quando falta a chave de um aparelho e quantas vezes a troca foi tentada de novo.
+/// Time since a device key went missing and number of exchange retries.
 #[derive(Default)]
 pub(super) struct Missing {
-    /// `None` depois de a chave chegar.
+    /// `None` once the key arrives.
     pub(super) since: Option<i64>,
     pub(super) retries: usize,
 }
 
-/// Prazo e tentativas para a primeira conexão.
+/// Deadline and retry count for initial connection.
 const CONNECT_LIMIT_MS: i64 = 30_000;
 const CONNECT_ATTEMPTS: u32 = 3;
-/// Uma chamada que já conectou insiste por mais tempo.
+/// Allow more time to recover an established call.
 const RECONNECT_LIMIT_MS: i64 = 2 * 60_000;
-/// Quanto a mídia pode faltar sem que a pessoa apareça caída: quem chega publica a participação antes
-/// de conectar, e uma reconexão tira e devolve quem estava lá.
+/// Grace period before displaying missing media as a disconnect. Membership may precede the SFU connection,
+/// and reconnects can temporarily remove existing participants.
 pub(super) const ARRIVAL_MS: i64 = 5_000;
-/// A falta de chave logo depois de uma entrada é normal: só é mostrada se durar.
+/// Only show a missing key when it persists beyond the normal initial exchange.
 const MISSING_AFTER_MS: i64 = 2_000;
 
-/// Volume de quem a pessoa nunca ajustou. Outro aparelho desta conta começa mudo, para não haver eco.
+/// Default volume for a participant without a preference. Mute other devices on this account initially to
+/// avoid echo.
 pub(super) fn default_volume(user: &OwnedUserId, me: &OwnedUserId) -> u16 {
     if user == me { 0 } else { 100 }
 }
@@ -90,75 +92,83 @@ pub(super) struct Active {
     pub(super) encrypted: bool,
     pub(super) video: bool,
     pub(super) identity: String,
-    /// A pessoa pediu o toque e ele ainda não foi enviado.
+    /// Requested ring awaiting dispatch.
     pub(super) ring: bool,
     pub(super) ringing_until: Option<i64>,
-    /// Toque enviado por este aparelho, que uma recusa precisa referenciar.
+    /// A rejection must reference the notification this device sent.
     pub(super) notification: Rc<RefCell<Option<OwnedEventId>>>,
     pub(super) join_reply: Option<Reply>,
     pub(super) announced: Announced,
-    /// Há uma escrita da participação em curso.
+    /// A membership write is in progress.
     pub(super) writing: bool,
-    /// Antes deste instante uma escrita que falhou não é repetida.
+    /// Earliest retry time after a failed write.
     pub(super) write_at: i64,
-    /// Por que a participação não está publicada.
+    /// Why membership is unpublished.
     pub(super) write_failure: Option<Failure>,
-    /// Momento da própria entrada, visto no estado da sala.
+    /// Local join time from room state.
     pub(super) joined_ts: Option<i64>,
-    /// Quando a entrada começou, para desistir de uma primeira conexão que não vem.
+    /// Start time for the initial connection deadline.
     pub(super) started_ms: i64,
-    /// Desde quando uma chamada que já conectou está sem conexão.
+    /// Start of the current interruption to an established call.
     pub(super) lost_since: Option<i64>,
-    /// Último motivo de a conexão não vir.
+    /// Most recent connection error.
     pub(super) link_failure: Option<Failure>,
-    /// Aparelhos cuja mídia chega sem que haja a chave.
+    /// Devices sending media for which a key is missing.
     pub(super) missing: HashMap<String, Missing>,
 
-    /// Serviço do SFU em que este aparelho publica.
+    /// Token service for the local publishing SFU.
     pub(super) focus: Option<String>,
     pub(super) links: BTreeMap<String, (Link, Retry)>,
-    /// SFU que cada serviço indicou, para reconhecer dois endereços do mesmo.
+    /// Map each service to its SFU to recognize URL aliases.
     pub(super) sfus: HashMap<String, String>,
-    /// Vezes que o SFU derrubou uma conexão por identidade repetida.
+    /// Number of duplicate identity disconnects by the SFU.
     pub(super) duplicates: u32,
-    /// Conexão e identidade de quem o SFU diz estar lá, e desde quando.
+    /// Connection, identity and arrival time of participants reported by the SFU.
     pub(super) present: HashMap<(String, String), i64>,
-    /// Quem falta no SFU por um motivo passageiro (acabou de chegar ou de sumir de lá), e até
-    /// quando isso é normal.
+    /// Participants temporarily absent from the SFU, with a grace period after joining or disconnecting.
     pub(super) arriving: HashMap<String, i64>,
-    /// Aparelhos que avisaram não estar ouvindo.
+    /// Devices reporting that they are deafened.
     pub(super) deaf_peers: HashSet<String>,
     pub(super) connected_at_ms: Option<i64>,
 
-    /// Os demais aparelhos, em ordem de entrada.
+    /// Other devices in join order.
     pub(super) members: Vec<Member>,
     pub(super) people: HashMap<OwnedUserId, Person>,
     pub(super) had_peers: bool,
 
     pub(super) key: Option<MediaKey>,
     pub(super) activate_key_at: Option<i64>,
-    /// Entrada e índice da chave que cada aparelho já recebeu.
+    /// Membership and key index already sent to each device.
     pub(super) delivered: HashMap<String, (i64, u8)>,
     pub(super) sending_keys: bool,
     pub(super) keys_retry_at: i64,
 
-    /// Estado real do microfone, ou `None` enquanto o motor não responde; o desejo fica em
-    /// `microphone_wanted`.
+    /// Actual mic state or `None` pending the engine response. `microphone_wanted` holds the user's
+    /// request.
     pub(super) microphone: Option<bool>,
     pub(super) microphone_wanted: bool,
+    /// Separate from the permanent microphone preference so a reconnect can
+    /// never promote a momentary press to an open microphone.
+    pub(super) talk_until: Option<i64>,
     pub(super) deafened: bool,
-    /// O microfone foi desligado por deixar de ouvir, e volta junto.
+    /// Restore a mic that was muted by deafening when audio is restored.
     pub(super) muted_by_deafen: bool,
     pub(super) camera: Option<TrackId>,
     pub(super) camera_wanted: bool,
     pub(super) share: ShareState,
     pub(super) watching: Option<TrackId>,
     pub(super) tracks: HashMap<TrackId, Track>,
-    pub(super) speaking: HashSet<String>,
+    pub(super) local_activity: Option<bool>,
+    pub(super) speaking: HashSet<Arc<str>>,
     pub(super) share_volumes: HashMap<String, u16>,
     pub(super) quality: CallQuality,
     pub(super) problem: Option<Failure>,
     pub(super) published: Option<Arc<Call>>,
+}
+
+/// A local observation, including silence, takes precedence over a delayed SFU update.
+fn speaking(microphone: Option<bool>, measured: Option<bool>, server: bool) -> bool {
+    microphone == Some(true) && measured.unwrap_or(server)
 }
 
 impl Active {
@@ -170,38 +180,37 @@ impl Active {
         self.focus.as_ref().and_then(|focus| self.links.get(focus))
     }
 
-    /// Há onde publicar: o SFU deste aparelho está conectado.
+    /// The local publishing SFU is connected.
     pub(super) fn linked(&self) -> bool {
         self.focus_link().is_some_and(|(link, _)| *link == Link::Connected)
     }
 
-    /// Há onde publicar e os outros veem a participação deste aparelho.
+    /// The device can publish and other participants can see its membership.
     pub(super) fn connected(&self, now: i64) -> bool {
         self.linked() && self.announced.borrow().holds(now)
     }
 
-    /// A mídia já foi aberta nesta conexão. Uma participação que falha por um instante não a fecha.
+    /// Media has opened on this connection. A transient membership failure keeps it open.
     pub(super) fn live(&self) -> bool {
         self.linked() && self.connected_at_ms.is_some()
     }
 
-    /// Se o SFU pode dizer que o dono desta participação está lá. Sem a conexão deste aparelho não
-    /// há como saber.
+    /// Whether the SFU can report this participant's presence. A local connection is required.
     fn reaches(&self, member: &Member) -> bool {
         let service = membership::publishing_focus(member, &self.members);
         let link = service.and_then(|service| self.links.get(service));
         self.linked() && link.is_some_and(|(link, _)| matches!(link, Link::Connected | Link::Alias))
     }
 
-    /// Passou do tempo de esperar pela conexão em que este aparelho publica.
+    /// Deadline for the local publishing connection has passed.
     pub(super) fn gave_up(&mut self, now: i64) -> bool {
         if self.connected(now) {
             self.lost_since = None;
             return false;
         }
-        // Com o SFU no ar, a participação que não se confirma tem o prazo de uma reconexão.
+        // Once the SFU is connected, allow the reconnect timeout to confirm membership.
         if self.connected_at_ms.is_none() && !self.linked() {
-            // Até o token chegar valem os limites dos pedidos.
+            // Request timeouts apply until a token arrives.
             if self.focus.is_none() {
                 return false;
             }
@@ -211,21 +220,21 @@ impl Active {
         now - *self.lost_since.get_or_insert(now) >= RECONNECT_LIMIT_MS
     }
 
-    /// Se a mídia desta conexão está chegando.
+    /// Whether this connection is receiving media.
     fn flows(&self, connection: &str) -> bool {
         self.linked() && self.links.get(connection).is_some_and(|(link, _)| *link == Link::Connected)
     }
 
-    /// `None` enquanto não se sabe. Sem faixa só se diz mudo quem está no SFU há algum tempo: quem
-    /// acabou de chegar ainda não publicou.
-    fn remote_microphone(&self, identity: &str, now: i64) -> Option<bool> {
+    /// Return `None` while uncertain. After an SFU grace period, treat a missing track as muted. New
+    /// participants need time to publish.
+    fn remote_microphone(&self, identity: &str, now: i64) -> (Option<bool>, Option<bool>) {
         match self.track_of(identity, TrackSource::Microphone) {
-            Some((_, track)) => self.flows(&track.connection).then_some(!track.muted),
+            Some((_, track)) => (self.flows(&track.connection).then_some(!track.muted), track.activity),
             None => {
                 let settled = self.present.iter().any(|((connection, who), since)| {
                     who == identity && now - since >= ARRIVAL_MS && self.flows(connection)
                 });
-                settled.then_some(false)
+                (settled.then_some(false), None)
             }
         }
     }
@@ -237,9 +246,9 @@ impl Active {
         self.encrypted && (missing || in_clear())
     }
 
-    fn phase(&self) -> CallPhase {
+    pub(super) fn phase(&self) -> CallPhase {
         match self.focus_link().map(|(link, _)| *link) {
-            // Antes da primeira conexão não há o que reconectar.
+            // A reconnect requires a previously established connection.
             _ if self.connected_at_ms.is_none() => CallPhase::Connecting,
             Some(Link::Connected) if !self.connected(now_ms()) => CallPhase::Reconnecting,
             Some(Link::Connected) if self.ringing_until.is_some() && self.members.is_empty() => {
@@ -247,7 +256,7 @@ impl Active {
             }
             Some(Link::Connected) => CallPhase::Connected,
             Some(Link::Reconnecting | Link::Waiting { .. } | Link::Fetching) => CallPhase::Reconnecting,
-            // O endereço em que se publica nunca é um apelido.
+            // The publishing address always takes priority over its aliases.
             Some(Link::Connecting | Link::Alias) | None => CallPhase::Connecting,
         }
     }
@@ -266,8 +275,12 @@ impl Active {
         known: bool,
     ) -> Participant {
         let me = identity == self.identity;
-        let microphone = if me {
-            self.microphone.filter(|_| self.connected(now_ms()))
+        let (microphone, measured) = if me {
+            let requested = self.microphone_wanted || self.talk_until.is_some();
+            (
+                self.microphone.filter(|_| self.connected(now_ms())),
+                if requested { self.local_activity } else { Some(false) },
+            )
         } else {
             self.remote_microphone(identity, now_ms())
         };
@@ -279,7 +292,7 @@ impl Active {
                 .map(|(id, _)| id.clone())
         };
         let default = default_volume(user, own_user);
-        // A de outra pessoa só vale enquanto chega.
+        // Show another person's share while its track is arriving.
         let share = (!me)
             .then(|| self.track_of(identity, TrackSource::Screen))
             .flatten()
@@ -293,7 +306,7 @@ impl Active {
             person,
             device: DeviceId::new(device),
             me,
-            speaking: self.speaking.contains(identity),
+            speaking: speaking(microphone, measured, self.speaking.contains(identity)),
             microphone,
             camera,
             share,
@@ -306,7 +319,7 @@ impl Active {
                     || self.arriving.get(identity).is_some_and(|until| now_ms() < *until)
             },
             undecryptable: !me && self.undecryptable(identity, now_ms()),
-            // Este aparelho não se ouve: o volume dele não muda com o dos outros da conta.
+            // Exclude the local device from volume changes for this account's other devices.
             volume_percent: if me { 100 } else { volumes.get(user).copied().unwrap_or(default) },
         }
     }
@@ -333,10 +346,10 @@ impl Active {
             participants: std::iter::once(own).chain(others).collect(),
             quality: self.quality,
             encrypted: self.encrypted,
-            microphone: self.microphone_wanted,
+            microphone: self.microphone_wanted || self.talk_until.is_some(),
             deafened: self.deafened,
             share: match &self.share {
-                // Sem conexão ninguém vê.
+                // Nobody can watch without a connection.
                 ShareState::On { .. } if !self.connected(now_ms()) => ShareState::Interrupted,
                 share => share.clone(),
             },
@@ -346,5 +359,17 @@ impl Active {
                 .filter(|id| self.tracks.get(id).is_some_and(|track| self.flows(&track.connection))),
             problem: self.problem.clone(),
         }
+    }
+}
+
+#[test]
+fn a_live_meter_has_priority_and_a_muted_or_pending_mic_never_lights_up() {
+    assert!(speaking(Some(true), Some(true), false));
+    assert!(!speaking(Some(true), Some(false), true));
+    assert!(speaking(Some(true), None, true));
+    assert!(!speaking(Some(true), None, false));
+    for microphone in [None, Some(false)] {
+        assert!(!speaking(microphone, Some(true), true));
+        assert!(!speaking(microphone, None, true));
     }
 }

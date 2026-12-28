@@ -14,27 +14,11 @@ impl Emoji {
         self.skins.get(tone.wrapping_sub(1)).copied().unwrap_or(self.glyph)
     }
     fn label(&self, l: Language) -> &'static str {
-        if l == Language::English { self.en } else { self.pt }
+        if l == Language::PT_BR { self.pt } else { self.en }
     }
 }
-pub(super) fn folded(c: char) -> impl Iterator<Item = char> {
-    c.to_lowercase().filter_map(|c| {
-        Some(match c {
-            'á' | 'à' | 'ã' | 'â' | 'ä' => 'a',
-            'é' | 'ê' | 'è' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ô' | 'õ' | 'ö' | 'ò' => 'o',
-            'ú' | 'ù' | 'ü' | 'û' => 'u',
-            'ç' => 'c',
-            '\u{0300}'..='\u{036f}' => return None,
-            _ => c,
-        })
-    })
-}
-pub(super) fn fold(q: &str) -> String {
-    q.chars().flat_map(folded).collect()
-}
-// Também na Web sobre Windows, onde não há consulta confiável à fonte de fallback.
+pub(super) use salve_api::text::search_key as fold;
+// This also applies to browsers on Windows, where querying the fallback font is unreliable.
 pub(super) fn missing_face(s: &str) -> bool {
     s.contains(['🫩', '🫫'])
 }
@@ -134,10 +118,16 @@ fn has_tag(text: &str, tag: &str) -> bool {
             && text[i + tag.len()..].chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')
     })
 }
+enum Choice {
+    Emoji,
+    Everyone,
+    Member(Person),
+    Shortcut(shortcuts::Shortcut),
+}
 struct Suggestion {
-    value: String,
-    label: String,
-    person: Option<Person>,
+    value: SharedString,
+    label: SharedString,
+    choice: Choice,
 }
 impl Salve {
     pub(super) fn mentions(&self, text: &str) -> Mentions {
@@ -163,7 +153,7 @@ impl Salve {
         self.desk.recent.retain(|s| s != key);
         self.desk.recent.insert(0, key.to_string());
         self.desk.recent.truncate(32);
-        self.platform.write_setting("recent", &self.desk.recent.join(" "))
+        self.save_preference("recent", &self.desk.recent.join(" "))
     }
     fn use_emoji(&mut self, value: &str, id: Option<&MessageId>, w: &mut Window, cx: &mut Cx) {
         self.remember(value);
@@ -334,7 +324,7 @@ impl Salve {
                         s.desk.tone = i;
                         s.desk.tone_open = false;
                         s.focus_palette(w, cx);
-                        s.platform.write_setting("tone", &i.to_string())
+                        s.save_preference("tone", &i.to_string())
                     })
                     .size(px(36.))
                     .text_size(px(20.))
@@ -346,23 +336,38 @@ impl Salve {
         } else {
             d = d.child(tabs)
         }
-        d.child(bold(name, 13., p.sub).ml_2())
-            .child(
-                div()
-                    .id(format!("glyphs-{}-{q}", self.desk.group))
-                    .overflow_y_scroll()
-                    .h(px((self.height - 325.).clamp(112., 236.)))
-                    .child(grid),
-            )
-            .child(line(p.line))
-            .child(
-                row().px_2().gap_2().h(px(30.)).when_some(
-                    self.desk.emoji_hover.or_else(|| entries.first().copied()),
-                    |d, (key, title)| {
-                        d.child(label(key, 21., p.fg)).child(bold(title, 14., p.sub).truncate())
-                    },
-                ),
-            )
+        d.child(row().justify_between().child(bold(name, 13., p.sub).ml_2()).when(
+            msg.is_none() && !matches!(self.compose, Compose::Edit(..)),
+            |d| {
+                d.when_some(self.chat.as_ref(), |d, room| {
+                    d.child(
+                        self.hit("open-stickers", t.stickers, show(Dialog::Stickers(room.clone())))
+                            .gap_1()
+                            .px_2()
+                            .h(px(28.))
+                            .child(img("small/stickers/love.png").size(px(21.)))
+                            .child(bold(t.stickers, 13., p.accent)),
+                    )
+                })
+            },
+        ))
+        .child(
+            div()
+                .id(format!("glyphs-{}-{q}", self.desk.group))
+                .overflow_y_scroll()
+                .h(px((self.height - 325.).clamp(112., 236.)))
+                .child(grid),
+        )
+        .child(line(p.line))
+        .child(
+            row()
+                .px_2()
+                .gap_2()
+                .h(px(30.))
+                .when_some(self.desk.emoji_hover.or_else(|| entries.first().copied()), |d, (key, title)| {
+                    d.child(label(key, 21., p.fg)).child(bold(title, 14., p.sub).truncate())
+                }),
+        )
     }
     pub(super) fn expand_shortcode(&mut self, w: &mut Window, cx: &mut Cx) {
         let state = self.composer.read(cx);
@@ -396,12 +401,31 @@ impl Salve {
         if !prefix.ends_with(token) {
             return None;
         }
+        if token.starts_with('/') && token == text.as_str() {
+            let prefix = fold(token);
+            let list: Vec<_> = shortcuts::choices(&prefix)
+                .filter(|item| self.offers(*item))
+                .map(|item| Suggestion {
+                    value: item.name(self.lang, &prefix).into(),
+                    label: item.label(self.t).into(),
+                    choice: Choice::Shortcut(item),
+                })
+                .collect();
+            return (!list.is_empty()).then_some((0, list));
+        }
+        if !token.starts_with(['@', ':']) {
+            return None;
+        }
         let q = fold(token.get(1..)?);
         let mut list = Vec::new();
         if token.starts_with('@') {
-            let everyone = if self.lang == Language::English { "@room" } else { "@sala" };
+            let everyone = self.t.mention_room;
             if self.current()?.permissions.mention_everyone && !q.is_empty() && everyone.contains(&q) {
-                list.push(Suggestion { value: everyone.into(), label: self.t.everyone.into(), person: None })
+                list.push(Suggestion {
+                    value: everyone.into(),
+                    label: self.t.everyone.into(),
+                    choice: Choice::Everyone,
+                })
             }
             if let Some(members) = &self.members {
                 for m in members
@@ -413,9 +437,9 @@ impl Salve {
                     .take(5)
                 {
                     list.push(Suggestion {
-                        value: format!("@{}", m.person.name),
-                        label: m.person.id.to_string(),
-                        person: Some(m.person.clone()),
+                        value: format!("@{}", m.person.name).into(),
+                        label: m.person.id.to_string().into(),
+                        choice: Choice::Member(m.person.clone()),
                     })
                 }
             }
@@ -424,18 +448,28 @@ impl Salve {
                 list.push(Suggestion {
                     value: e.value(self.desk.tone).into(),
                     label: e.label(self.lang).into(),
-                    person: None,
+                    choice: Choice::Emoji,
                 })
             }
         }
         (!list.is_empty()).then_some((prefix.len() - token.len(), list))
     }
     fn insert_suggestion(&mut self, start: usize, item: &Suggestion, w: &mut Window, cx: &mut Cx) {
-        if let Some(v) = &item.person {
-            self.desk.tagged.retain(|p| p.name != v.name);
-            self.desk.tagged.push(v.clone())
-        } else if !item.value.starts_with('@') {
-            self.remember(&item.value)
+        match &item.choice {
+            Choice::Member(v) => {
+                self.desk.tagged.retain(|p| p.name != v.name);
+                self.desk.tagged.push(v.clone())
+            }
+            Choice::Emoji => self.remember(&item.value),
+            Choice::Everyone => {}
+            Choice::Shortcut(cmd) => {
+                // A delayed click must not clear a new draft.
+                let value = self.composer.read(cx).value();
+                if value.starts_with('/') && shortcuts::choices(&fold(&value)).any(|c| c == *cmd) {
+                    self.use_shortcut(*cmd, w, cx);
+                }
+                return;
+            }
         }
         self.composer.update(cx, |i, cx| {
             i.focus(w, cx);
@@ -452,8 +486,10 @@ impl Salve {
             }
             return true;
         }
-        if matches!(self.dialog, Some(Dialog::Jump | Dialog::Forward(_))) && matches!(key, "up" | "down") {
-            let n = self.jump_rooms(cx, matches!(self.dialog, Some(Dialog::Forward(_)))).len().max(1);
+        if matches!(self.dialog, Some(Dialog::Jump | Dialog::Forward(_) | Dialog::ShareContact(_)))
+            && matches!(key, "up" | "down")
+        {
+            let n = self.jump_rooms(cx).len().max(1);
             self.desk.destination = (self.desk.destination + if key == "up" { n - 1 } else { 1 }) % n;
             return true;
         }
@@ -467,29 +503,45 @@ impl Salve {
             "enter" | "tab" => self.insert_suggestion(start, &list[i], w, cx),
             _ => return false,
         }
+        if matches!(key, "up" | "down") {
+            self.desk.suggestion_scroll.scroll_to_item(self.desk.suggestion);
+        }
         true
     }
     pub(super) fn suggestion_view(&self, cx: &App) -> Option<Div> {
         let (start, list) = self.suggestions(cx)?;
         let selected = self.desk.suggestion % list.len();
         let p = self.p;
-        Some(col().rounded(px(14.)).bg(rgb(p.panel)).p_2().children(list.into_iter().enumerate().map(
-            |(i, item)| {
+        let rows = col()
+            .id("composer-suggestions")
+            .overflow_y_scroll()
+            .track_scroll(&self.desk.suggestion_scroll)
+            .max_h(px((self.height * 0.32).clamp(78., 234.)))
+            .children(list.into_iter().enumerate().map(|(i, item)| {
                 let value = item.value.clone();
                 let name = item.label.clone();
-                let person = item.person.clone();
+                let face = match &item.choice {
+                    Choice::Member(person) => Some(self.face(person, 28.)),
+                    _ => None,
+                };
+                let shortcut = matches!(item.choice, Choice::Shortcut(_));
                 self.hit(format!("suggest-{i}"), name.clone(), move |s, w, cx| {
                     s.insert_suggestion(start, &item, w, cx)
                 })
                 .px_3()
                 .h(px(39.))
+                .flex_none()
                 .gap_2()
                 .when(i == selected, |d| d.bg(rgb(p.tint)))
-                .when_some(person, |d, v| d.child(self.face(&v, 28.)))
-                .child(bold(value, 16., p.fg).truncate())
-                .child(self.hint(name).truncate())
-            },
-        )))
+                .children(face)
+                .child(
+                    bold(value, 16., if shortcut { p.accent } else { p.fg })
+                        .truncate()
+                        .when(shortcut, |d| d.flex_none()),
+                )
+                .child(self.hint(name).min_w_0().truncate())
+            }));
+        Some(col().rounded(px(14.)).bg(rgb(p.panel)).p_2().child(rows))
     }
 }
 #[cfg(test)]
@@ -497,8 +549,8 @@ mod tests {
     use super::*;
     #[test]
     fn missing_faces_have_readable_names() {
-        assert_eq!(display_faces("🫩 🫫", Language::Portuguese), "(rosto com olheiras) (rosto rachando)");
-        assert_eq!(display_faces("🫫 😄", Language::English), "(cracking face) 😄");
+        assert_eq!(display_faces("🫩 🫫", Language::PT_BR), "(rosto com olheiras) (rosto rachando)");
+        assert_eq!(display_faces("🫫 😄", Language::EN), "(cracking face) 😄");
         assert!(!missing_face("🤗"));
     }
     #[test]

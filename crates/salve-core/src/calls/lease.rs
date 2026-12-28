@@ -1,32 +1,31 @@
-//! A saída adiada (MSC4140) vista daqui: quando empurrá-la e até quando ela com certeza não
-//! disparou. O servidor recomeça o prazo quando o reinício chega, o que só acontece depois de ele
-//! sair daqui; por isso o prazo conta do envio.
+//! Track the local restart schedule and guaranteed validity of a delayed leave (MSC4140). The server
+//! restarts its timer on receipt. Measuring from the send time gives a conservative deadline.
 
-/// Prazo após o qual o servidor remove a participação de quem sumiu. A folga sobre o intervalo dos
-/// reinícios cobre um provedor que leva 10 s para responder, com a demora variando.
+/// Delay before the server removes an unresponsive participant. The margin over the restart interval
+/// accommodates variable provider delays up to ten seconds.
 pub(super) const LEAVE_DELAY_MS: i64 = 16_000;
 const RESTART_EVERY_MS: i64 = 4_000;
-/// Reinícios sem resposta ao mesmo tempo: o bastante para cobrir o prazo sem acumular pedidos.
+/// Limit concurrent restarts to cover the deadline without accumulating requests.
 const MAX_IN_FLIGHT: u8 = 4;
 
 #[derive(Debug)]
 pub(super) struct Lease {
-    /// Identificador do evento adiado.
+    /// Delayed event identifier.
     pub(super) id: String,
-    /// Envio do último pedido que o servidor aceitou.
+    /// Send time of the most recent request accepted by the server.
     confirmed_ms: i64,
     next_ms: i64,
     in_flight: u8,
 }
 
 impl Lease {
-    /// `asked_ms`: quando a saída foi pedida.
+    /// `asked_ms` is the time we requested the delayed leave.
     pub(super) fn new(id: String, asked_ms: i64) -> Self {
         Self { id, confirmed_ms: asked_ms, next_ms: asked_ms, in_flight: 0 }
     }
 
-    /// Hora de mandar mais um reinício. Não espera os anteriores responderem: com o provedor lento,
-    /// o prazo venceria entre um e outro.
+    /// Send the next restart without waiting for earlier responses. Waiting could let the deadline expire
+    /// on a slow provider.
     pub(super) fn restart_due(&mut self, now: i64) -> bool {
         if now < self.next_ms || self.in_flight >= MAX_IN_FLIGHT {
             return false;
@@ -43,7 +42,7 @@ impl Lease {
         }
     }
 
-    /// O prazo não pode ter vencido. `false`: não se sabe.
+    /// A true result guarantees the deadline has yet to pass. Otherwise timing is uncertain.
     pub(super) fn alive(&self, now: i64) -> bool {
         now - self.confirmed_ms < LEAVE_DELAY_MS
     }
@@ -53,14 +52,14 @@ impl Lease {
 mod tests {
     use super::*;
 
-    /// Passos de `Actor::tick`, um pouco mais de um segundo cada.
+    /// Each `Actor::tick` takes just over one second.
     const TICK_MS: i64 = 1_100;
 
-    /// Quando a entrada já terminou, mesmo no provedor mais lento.
+    /// Time by which the join completed even on the slowest test provider.
     const JOINED_MS: i64 = 25_000;
 
-    /// Simula o servidor e um provedor em que o pedido `n` demora `delay(n)` na ida e na volta. Devolve
-    /// quando a saída disparou e quando a presença deixou de ser certa, se aconteceu antes de `until`.
+    /// Simulate a server where request `n` experiences `delay(n)` on its outbound and return paths. Report
+    /// any leave or loss of certainty before `until`.
     fn simulate(until: i64, delay: impl Fn(u64) -> (i64, i64)) -> (Option<i64>, Option<i64>) {
         let mut used = 0;
         let mut next = || {
@@ -70,7 +69,7 @@ mod tests {
         let (up, down) = next();
         let mut lease = None;
         let mut fires_at = up + LEAVE_DELAY_MS;
-        // Reinícios a caminho: chegada ao servidor, chegada da resposta e envio.
+        // In-flight restarts by server arrival, response arrival and send time.
         let mut travelling: Vec<(Option<i64>, i64, i64)> = Vec::new();
         let mut doubted = None;
         let mut tick = 0;
@@ -111,7 +110,7 @@ mod tests {
         (None, doubted)
     }
 
-    /// Entre 0 e `max`, sem repetir um padrão curto.
+    /// Values from 0 through `max` without a short repeating pattern.
     fn noise(n: u64, max: i64) -> i64 {
         (n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 33) as i64 % (max + 1)
     }
@@ -120,22 +119,22 @@ mod tests {
     fn presence_holds_under_a_slow_provider() {
         const HOUR: i64 = 60 * 60 * 1000;
         for delay in [0, 1_500, 4_000, 10_000] {
-            // Demora na ida, na volta e dividida.
-            assert_eq!(simulate(HOUR, |_| (delay, 0)), (None, None), "ida de {delay}");
-            assert_eq!(simulate(HOUR, |_| (0, delay)), (None, None), "volta de {delay}");
+            // Delay outbound traffic, inbound traffic or both.
+            assert_eq!(simulate(HOUR, |_| (delay, 0)), (None, None), "outbound delay {delay}");
+            assert_eq!(simulate(HOUR, |_| (0, delay)), (None, None), "return delay {delay}");
             assert_eq!(simulate(HOUR, |_| (delay / 2, delay / 2)), (None, None), "{delay}");
         }
-        // Variação: cada pedido leva um tempo, até 10 s no total.
+        // Vary each request's total latency up to ten seconds.
         assert_eq!(simulate(HOUR, |n| (noise(n, 10_000), 0)), (None, None));
         assert_eq!(simulate(HOUR, |n| (noise(n, 5_000), noise(n + 7_919, 5_000))), (None, None));
     }
 
     #[test]
     fn a_stalled_provider_stops_being_trusted() {
-        // Depois de 30 s os pedidos deixam de chegar.
+        // Requests stop arriving after 30 seconds.
         let (fired, doubted) = simulate(120_000, |n| if n < 8 { (100, 100) } else { (600_000, 0) });
         let (fired, doubted) = (fired.expect("dispara"), doubted.expect("desconfia"));
-        // A dúvida vem antes de o servidor remover, nunca depois.
+        // Report uncertainty before the server removes the membership.
         assert!(doubted <= fired, "{doubted} {fired}");
     }
 

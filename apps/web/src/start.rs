@@ -1,25 +1,15 @@
-//! Ponto de entrada: monta a plataforma, os serviços e a janela.
+//! Initialize the platform, services and main window.
 
 use crate::{js, platform::Web};
 use gpui_kit::{App, component::Theme};
-use salve_api::Platform as _;
-use salve_core::{BrowserSecrets, CallSetup, Config, DefaultChannels, OAuthRedirect};
+use salve_core::{BrowserSecrets, CallSetup, Config, OAuthRedirect};
 use std::{rc::Rc, sync::Arc};
 use url::Url;
 use wasm_bindgen::prelude::*;
 
-fn config(language: Option<&str>) -> Result<Config, JsValue> {
-    let site = Url::parse(&js::origin()?).map_err(|error| JsValue::from_str(&error.to_string()))?;
-    let callback = site.join("/oauth.html").map_err(|error| JsValue::from_str(&error.to_string()))?;
-    let default_channels = if language == Some("en") {
-        DefaultChannels {
-            general: "general".into(),
-            announcements: "announcements".into(),
-            voice: "Voice room".into(),
-        }
-    } else {
-        DefaultChannels::default()
-    };
+fn config(platform: &dyn salve_api::Platform) -> Result<Config, JsValue> {
+    let site = Url::parse(&js::web_client_url()?).map_err(|error| JsValue::from_str(&error.to_string()))?;
+    let callback = site.join("oauth.html").map_err(|error| JsValue::from_str(&error.to_string()))?;
     let (engine, events) = salve_calls::Engine::new();
     Ok(Config {
         app_name: Arc::from("Salve"),
@@ -28,20 +18,19 @@ fn config(language: Option<&str>) -> Result<Config, JsValue> {
         data_dir: "salve".into(),
         secrets: Arc::new(BrowserSecrets),
         redirect: OAuthRedirect::Page(callback),
-        default_channels,
+        privacy: platform.chat_privacy(),
         calls: Some(CallSetup { engine: Box::new(engine), events }),
     })
 }
 
-/// Fonte que a interface registra; é a única que existe no navegador.
+/// Font registered by the UI and bundled with the Web client.
 const FONT: &str = "Salve Text";
 
-/// Faz o tema usar só a fonte embutida, antes de a interface registrar as fontes dela.
+/// Select the bundled font before the UI registers it.
 ///
-/// No navegador não há fontes do sistema, e o GPUI entra em pânico ao procurar uma família
-/// ausente sem alternativa. O `gpui_kit::init` procura a monoespaçada padrão assim que existe
-/// alguma fonte. Iniciado antes, sem fontes, ele não procura nada; com as famílias já escolhidas
-/// na configuração dos dois temas, a segunda inicialização (a da interface) também não.
+/// The browser renderer cannot access system fonts. GPUI panics when a requested family has no fallback.
+/// `gpui_kit::init` looks up the default monospace font once any font is registered. Initialize it once
+/// with no fonts, then set both themes' font families before the UI initializes it again.
 fn prepare_fonts(cx: &mut App) {
     gpui_kit::init(cx);
     Theme::update(cx, |theme| {
@@ -60,16 +49,16 @@ pub fn start() {
     gpui_kit::platform::web_init();
     gpui_kit::application().with_assets(salve_ui::Assets).run(|cx| {
         let platform = Web::new();
-        match config(platform.read_setting("language").as_deref()) {
+        match config(&platform) {
             Ok(config) => {
                 let connected = salve_core::start(config);
                 prepare_fonts(cx);
                 salve_ui::open(Rc::new(platform), connected, cx);
                 if let Err(error) = js::app_ready() {
-                    log::warn!("a tela de carregamento não foi avisada: {error:?}");
+                    log::warn!("could not notify the loading screen: {error:?}");
                 }
             }
-            // A página mostra a falha: o carregamento nunca é dado por concluído.
+            // Leave loading incomplete so the page displays the failure.
             Err(error) => wasm_bindgen::throw_val(error),
         }
     });

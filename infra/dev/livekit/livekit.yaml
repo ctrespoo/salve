@@ -1,6 +1,6 @@
-# SFU de desenvolvimento, alcançável só por esta máquina.
-# A mesma URL vale no Windows (*.localhost é a própria máquina) e na rede dos contêineres
-# (apelido de rede), como o lk-jwt-service exige.
+# Local development SFU.
+# Windows resolves *.localhost to loopback. A container network alias lets
+# lk-jwt-service use the same URL inside the test network.
 port: 17980
 rtc:
   tcp_port: 17981

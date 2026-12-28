@@ -1,7 +1,7 @@
-//! Telas e janelas: lista com miniaturas e captura pelo Windows Graphics Capture.
+//! List displays and windows with thumbnails and capture via Windows Graphics Capture.
 //!
-//! O capturador do libwebrtc não passa de ~30 quadros por segundo em 1080p; este entrega um quadro
-//! a cada mudança da imagem, até 60 por segundo.
+//! Queue a frame for each source change up to 60 fps. This avoids the lower frame rate observed with the
+//! libwebrtc desktop capturer.
 
 use super::{audio::Worker, camera::Preview, loopback, video::Frames};
 use libwebrtc::{
@@ -14,8 +14,15 @@ use std::{
     sync::{
         Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
+};
+use windows::{
+    Graphics::Capture::{GraphicsCaptureAccess, GraphicsCaptureAccessKind},
+    Security::Authorization::AppCapabilityAccess::{AppCapability, AppCapabilityAccessStatus as Access},
+    Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
+    core::HSTRING,
 };
 use windows_capture::{
     capture::{Context, GraphicsCaptureApiHandler},
@@ -42,34 +49,35 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{GetWindowRect, GetWindowThreadProcessId, IsHungAppWindow, IsIconic, IsWindow},
 };
 
-/// Inclui o conteúdo desenhado pela placa de vídeo (`PW_RENDERFULLCONTENT`).
+/// Include GPU-rendered content (`PW_RENDERFULLCONTENT`).
 const PW_RENDERFULLCONTENT: u32 = 2;
 
-/// Máximo de quadros por segundo enviados.
+/// Maximum outgoing frame rate.
 pub(super) const FPS: u32 = 60;
-/// Maior imagem enviada. Telas maiores são reduzidas mantendo a proporção.
+/// Maximum outgoing dimensions. Downscale larger displays while preserving the aspect ratio.
 const MAX_SIZE: (u32, u32) = (1920, 1080);
 const THUMBNAIL_WIDTH: u32 = 320;
-const PREVIEW_WIDTH: u32 = 640;
+// The UI redraws every 32 ms. Capture continues at up to 60 Hz even when preview is hidden.
+const PREVIEW_PERIOD: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 fn window_exists(id: u64) -> bool {
-    // SAFETY: `IsWindow` aceita qualquer valor; um identificador velho só devolve falso.
+    // SAFETY: `IsWindow` accepts any handle value and returns false for an invalid window.
     unsafe { IsWindow(id as usize as _) != 0 }
 }
 
 fn window_process(id: u64) -> Option<u32> {
     let mut process = 0;
-    // SAFETY: o identificador pode ser inválido (a função devolve 0) e `process` é um destino válido.
+    // SAFETY: Invalid handles return zero, and `process` is a valid writable output.
     let thread = unsafe { GetWindowThreadProcessId(id as usize as _, &mut process) };
     (thread != 0).then_some(process)
 }
 
-/// Janelas do próprio Salve, minimizadas, suspensas, ocultas pelo sistema ou sem área (como os
-/// intermediários dos diálogos de segurança do Windows) não são oferecidas.
+/// Exclude Salve windows and minimized, suspended, cloaked or zero-area windows such as intermediary
+/// Windows security dialogs.
 fn shareable(id: u64) -> bool {
     let window = id as usize as HWND;
     let mut cloaked = 0_u32;
-    // SAFETY: as três funções aceitam qualquer identificador; o destino tem o tamanho informado.
+    // SAFETY: All three functions accept arbitrary handles. The output buffer has the supplied size.
     let visible = unsafe {
         let result = DwmGetWindowAttribute(
             window,
@@ -84,7 +92,7 @@ fn shareable(id: u64) -> bool {
 
 fn has_area(window: HWND) -> bool {
     let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    // SAFETY: a função aceita qualquer identificador (devolve 0) e `rect` é um destino válido.
+    // SAFETY: Invalid handles return zero and `rect` is valid for writing.
     let found = unsafe { GetWindowRect(window, &raw mut rect) != 0 };
     found && rect.right > rect.left && rect.bottom > rect.top
 }
@@ -108,14 +116,14 @@ fn parse(id: &ShareSourceId) -> Option<(ShareSourceKind, u64)> {
 }
 
 fn failure(error: impl std::fmt::Display) -> Failure {
-    Failure::new(FailureKind::CaptureDenied, format!("captura de tela: {error}"))
+    Failure::new(FailureKind::CaptureDenied, format!("Screen capture: {error}"))
 }
 
 fn gone() -> Failure {
-    Failure::new(FailureKind::ShareSourceClosed, "a tela ou janela não existe mais")
+    Failure::new(FailureKind::ShareSourceClosed, "The display or window is no longer available")
 }
 
-/// O que capturar. A existência é conferida no fio da captura.
+/// Validate source availability on the capture thread.
 #[derive(Clone, Copy)]
 pub(super) struct Chosen {
     kind: ShareSourceKind,
@@ -124,12 +132,12 @@ pub(super) struct Chosen {
 
 impl Chosen {
     pub(super) fn parse(source: &ShareSourceId) -> Result<Self, Failure> {
-        let (kind, id) = parse(source)
-            .ok_or_else(|| Failure::new(FailureKind::NotFound, "fonte de captura desconhecida"))?;
+        let (kind, id) =
+            parse(source).ok_or_else(|| Failure::new(FailureKind::NotFound, "Unknown capture source"))?;
         Ok(Self { kind, id })
     }
 
-    /// Quais processos ouvir para o áudio pedido.
+    /// Processes to include in the selected audio capture.
     pub(super) fn audio_target(&self, audio: ShareAudio) -> Option<loopback::Target> {
         match audio {
             ShareAudio::None => None,
@@ -142,11 +150,34 @@ impl Chosen {
     }
 }
 
-/// Telas primeiro, depois janelas, ainda sem miniaturas.
+// Automated tests need only their synthetic window. Avoid enumerating or
+// generating thumbnails of the user's other windows or displays.
+#[cfg(any(test, debug_assertions))]
+fn fixture_window(title: &str) -> Option<ShareSource> {
+    if !title.starts_with("salve-rtc-") && !title.starts_with("salve-preview-test-") {
+        return None;
+    }
+    let window = Window::from_name(title).ok()?;
+    let id = window.as_raw_hwnd() as u64;
+    shareable(id).then(|| ShareSource {
+        id: source_id(ShareSourceKind::Window, id),
+        kind: ShareSourceKind::Window,
+        title: title.into(),
+        thumbnail: None,
+        audio: Arc::from([ShareAudio::None]),
+    })
+}
+
+/// List displays before windows. Add thumbnails separately.
 pub(super) fn sources() -> Result<Vec<ShareSource>, Failure> {
-    // Saber antes se o som do computador pode ir junto.
+    #[cfg(debug_assertions)]
+    if let Some(name) = std::env::var_os("SALVE_TEST_CAPTURE") {
+        let window = name.to_str().and_then(fixture_window);
+        return Ok(window.into_iter().collect());
+    }
+    // Check support for capturing system audio in advance.
     let has_audio = loopback::Loopback::open(loopback::Target::AllButSalve)
-        .map_err(|error| log::info!("sem áudio na transmissão: {error}"))
+        .map_err(|error| log::info!(error:? = error; "Screen sharing without audio"))
         .is_ok();
     let audio = |kind| -> Arc<[ShareAudio]> {
         match kind {
@@ -164,7 +195,7 @@ pub(super) fn sources() -> Result<Vec<ShareSource>, Failure> {
         thumbnail: None,
         audio: audio(kind),
     };
-    // Telas não têm título; o número é o que a interface mostra.
+    // Displays have no titles. The UI uses this number.
     let screens = Monitor::enumerate().map_err(failure)?.into_iter().enumerate().map(|(index, monitor)| {
         source(ShareSourceKind::Screen, monitor.as_raw_hmonitor() as u64, (index + 1).to_string())
     });
@@ -176,7 +207,7 @@ pub(super) fn sources() -> Result<Vec<ShareSource>, Failure> {
     Ok(screens.chain(windows).collect())
 }
 
-/// Reduz (vizinho mais próximo) um quadro BGRA com `stride` bytes por linha.
+/// Downsample a BGRA thumbnail with `stride` bytes per row using nearest-neighbor sampling.
 fn shrink(data: &[u8], stride: usize, size: (u32, u32), max_width: u32, bgra: &mut Vec<u8>) -> (u32, u32) {
     let width = max_width.min(size.0).max(1);
     let height = (size.1 * width / size.0.max(1)).max(1);
@@ -191,8 +222,8 @@ fn shrink(data: &[u8], stride: usize, size: (u32, u32), max_width: u32, bgra: &m
     (width, height)
 }
 
-/// Desenha pelo GDI em um bitmap BGRA do tamanho pedido. Responde em milissegundos, diferente do
-/// primeiro quadro da captura usada na transmissão.
+/// Render into a BGRA bitmap at the requested size using GDI to avoid waiting for a full capture session's
+/// first frame.
 fn gdi_frame(width: i32, height: i32, draw: impl FnOnce(HDC) -> bool) -> Option<Frame> {
     if width <= 0 || height <= 0 || width > 16_384 || height > 16_384 {
         return None;
@@ -200,13 +231,13 @@ fn gdi_frame(width: i32, height: i32, draw: impl FnOnce(HDC) -> bool) -> Option<
     let mut header = BITMAPINFO::default();
     header.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     header.bmiHeader.biWidth = width;
-    // Altura negativa: linhas de cima para baixo.
+    // A negative height selects top-down row order.
     header.bmiHeader.biHeight = -height;
     header.bmiHeader.biPlanes = 1;
     header.bmiHeader.biBitCount = 32;
     let mut bits = std::ptr::null_mut();
-    // SAFETY: o contexto e o bitmap criados aqui são liberados antes de sair; `bits` aponta para
-    // `width * height * 4` bytes enquanto o bitmap existe, e só é lido nesse intervalo.
+    // SAFETY: Release the context and bitmap before returning. The bitmap backs `bits` with `width * height
+    // * 4` bytes, read only while it is alive.
     unsafe {
         let context = CreateCompatibleDC(std::ptr::null_mut());
         if context.is_null() {
@@ -238,19 +269,19 @@ fn gdi_frame(width: i32, height: i32, draw: impl FnOnce(HDC) -> bool) -> Option<
 fn window_thumbnail(id: u64) -> Option<Frame> {
     let window = id as usize as HWND;
     let mut area = RECT::default();
-    // SAFETY: identificadores inválidos fazem as duas funções falharem sem efeito.
+    // SAFETY: Both functions fail without side effects on invalid handles.
     if unsafe { IsHungAppWindow(window) != 0 || GetWindowRect(window, &mut area) == 0 } {
         return None;
     }
     gdi_frame(area.right - area.left, area.bottom - area.top, |context| {
-        // SAFETY: `context` é válido durante a chamada.
+        // SAFETY: `context` remains valid for this call.
         unsafe { PrintWindow(window, context, PW_RENDERFULLCONTENT) != 0 }
     })
 }
 
 fn screen_thumbnail(id: u64) -> Option<Frame> {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-    // SAFETY: `info` tem o tamanho declarado; um monitor inválido só faz a função falhar.
+    // SAFETY: `info` has the declared size. An invalid monitor causes the call to fail.
     if unsafe { GetMonitorInfoW(id as usize as _, &mut info) } == 0 {
         return None;
     }
@@ -259,7 +290,7 @@ fn screen_thumbnail(id: u64) -> Option<Frame> {
     let small = THUMBNAIL_WIDTH as i32;
     let small_height = (i64::from(height) * i64::from(small) / i64::from(width.max(1))) as i32;
     gdi_frame(small, small_height, |context| {
-        // SAFETY: o contexto da área de trabalho é devolvido logo após o uso.
+        // SAFETY: Return the desktop device context immediately after use.
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
             SetStretchBltMode(context, HALFTONE);
@@ -299,21 +330,20 @@ fn fit(width: u32, height: u32) -> (u32, u32) {
     (shrink(width).max(2), shrink(height).max(2))
 }
 
-/// Último quadro convertido, reenviado enquanto a imagem não muda.
+/// Reuse the latest converted frame until the source changes.
 #[derive(Default)]
 struct Latest {
-    frame: Option<(NativeVideoSource, VideoFrame<I420Buffer>)>,
+    frame: Option<(NativeVideoSource, Arc<VideoFrame<I420Buffer>>)>,
+    sequence: u64,
     sent: Option<Instant>,
 }
 
 type Started = Box<dyn FnOnce(NativeVideoSource, Arc<str>) + Send>;
 type Shared = Arc<Mutex<Latest>>;
 
-/// O que o fio da captura do Windows precisa para cada quadro.
+/// Per-frame state for the Windows capture thread.
 struct Flags {
     runtime: tokio::runtime::Handle,
-    frames: Arc<Frames>,
-    preview: Preview,
     title: Arc<str>,
     started: Started,
     latest: Shared,
@@ -327,8 +357,6 @@ struct Handler {
     full: Option<I420Buffer>,
     clock: Instant,
     due: Instant,
-    preview_due: Instant,
-    small: Vec<u8>,
 }
 
 impl GraphicsCaptureApiHandler for Handler {
@@ -339,16 +367,7 @@ impl GraphicsCaptureApiHandler for Handler {
         let mut flags = context.flags;
         let started = std::mem::replace(&mut flags.started, Box::new(|_, _| {}));
         let now = Instant::now();
-        Ok(Self {
-            flags,
-            started: Some(started),
-            source: None,
-            full: None,
-            clock: now,
-            due: now,
-            preview_due: now,
-            small: Vec::new(),
-        })
+        Ok(Self { flags, started: Some(started), source: None, full: None, clock: now, due: now })
     }
 
     fn on_frame_arrived(
@@ -356,7 +375,7 @@ impl GraphicsCaptureApiHandler for Handler {
         frame: &mut CapturedFrame,
         _: InternalCaptureControl,
     ) -> Result<(), Failure> {
-        // Telas de 120 Hz ou mais entregam além do que se envia.
+        // Displays running at 120 Hz or faster can produce more frames than we send.
         let period = Duration::from_secs(1) / FPS;
         if Instant::now() + period / 4 < self.due {
             return Ok(());
@@ -369,7 +388,7 @@ impl GraphicsCaptureApiHandler for Handler {
         let mut buffer = frame.buffer().map_err(failure)?;
         let stride = buffer.row_pitch();
         let data = buffer.as_raw_buffer();
-        // O buffer só é recriado quando a janela muda de tamanho.
+        // Reallocate the buffer only on a window resize.
         let mut i420 = match self.full.take() {
             Some(buffer) if (buffer.width(), buffer.height()) == size => buffer,
             _ => I420Buffer::new(size.0, size.1),
@@ -408,17 +427,9 @@ impl GraphicsCaptureApiHandler for Handler {
         video.timestamp_us = self.clock.elapsed().as_micros() as i64;
         source.capture_frame(&video);
         let mut latest = self.flags.latest.lock().unwrap_or_else(PoisonError::into_inner);
-        latest.frame = Some((source.clone(), video));
+        latest.frame = Some((source.clone(), Arc::new(video)));
+        latest.sequence = latest.sequence.wrapping_add(1);
         latest.sent = Some(Instant::now());
-        drop(latest);
-        // Prévia local, pequena e a poucos quadros: só para conferir o que está sendo transmitido.
-        if self.preview_due.elapsed() >= Duration::from_millis(100) {
-            self.preview_due = Instant::now();
-            if let Some(track) = self.flags.preview.lock().unwrap_or_else(PoisonError::into_inner).clone() {
-                let (width, height) = shrink(data, stride as usize, size, PREVIEW_WIDTH, &mut self.small);
-                self.flags.frames.publish(&track, width, height, |bgra| bgra.copy_from_slice(&self.small));
-            }
-        }
         Ok(())
     }
 
@@ -428,9 +439,8 @@ impl GraphicsCaptureApiHandler for Handler {
     }
 }
 
-/// Captura a fonte até ser solto. `started` é chamado no primeiro quadro, com a fonte de vídeo a
-/// publicar; `ended`, se a captura acabar sozinha (janela fechada, tela removida). A captura nunca
-/// recomeça sozinha.
+/// Capture until the handle is dropped. Call `started` with the publishing source on the first frame. Call
+/// `ended` if the window closes or a display is removed. Never restart capture automatically.
 pub(super) fn start(
     chosen: Chosen,
     frames: Arc<Frames>,
@@ -455,12 +465,15 @@ fn run(
     preview: Preview,
     started: Started,
 ) -> Result<(), Failure> {
+    // A system prompt may outlive the selected window or the call. Validate the source afterwards.
+    let border = capture_border(stop);
+    if stop.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let latest = Shared::default();
     let closed = Arc::new(AtomicBool::new(false));
     let flags = |title: Arc<str>| Flags {
         runtime,
-        frames,
-        preview,
         title,
         started,
         latest: Arc::clone(&latest),
@@ -473,7 +486,7 @@ fn run(
             }
             let window = Window::from_raw_hwnd(chosen.id as usize as _);
             let title = window.title().map_err(failure)?.into();
-            Handler::start_free_threaded(settings(window, flags(title))?)
+            Handler::start_free_threaded(settings(window, flags(title), border)?)
         }
         ShareSourceKind::Screen => {
             let monitors = Monitor::enumerate().map_err(failure)?;
@@ -481,50 +494,135 @@ fn run(
                 .iter()
                 .position(|monitor| monitor.as_raw_hmonitor() as u64 == chosen.id)
                 .ok_or_else(gone)?;
-            Handler::start_free_threaded(settings(monitors[index], flags((index + 1).to_string().into()))?)
+            Handler::start_free_threaded(settings(
+                monitors[index],
+                flags((index + 1).to_string().into()),
+                border,
+            )?)
         }
     }
     .map_err(failure)?;
 
     let began = Instant::now();
+    let mut shown = None;
+    let mut due = began;
     let result = loop {
-        std::thread::sleep(Duration::from_millis(50));
+        due = (due + PREVIEW_PERIOD).max(Instant::now());
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
         if stop.load(Ordering::Relaxed) {
             break Ok(());
         }
-        // O aviso de fechamento pode não vir; o Windows responde se a janela ainda existe.
+        // A close event may be missing. Ask Windows whether the window still exists.
         if closed.load(Ordering::Relaxed)
             || (chosen.kind == ShareSourceKind::Window && !window_exists(chosen.id))
         {
-            break Err(Failure::new(FailureKind::ShareSourceClosed, "a fonte transmitida fechou"));
+            break Err(Failure::new(FailureKind::ShareSourceClosed, "The shared source closed"));
         }
         if control.is_finished() {
-            break Err(failure("a captura parou"));
+            break Err(failure("Capture stopped"));
         }
-        // Sem mudança na imagem não há quadros novos; quem começa a assistir precisa de um.
+        // A static source produces no new frames. Resend one for late subscribers.
         let mut last = latest.lock().unwrap_or_else(PoisonError::into_inner);
-        let Latest { frame, sent } = &mut *last;
-        match (frame, sent) {
+        let Latest { frame, sent, sequence } = &mut *last;
+        match (frame.as_mut(), sent) {
             (Some((source, frame)), Some(sent)) if sent.elapsed() >= Duration::from_millis(500) => {
-                frame.timestamp_us += sent.elapsed().as_micros() as i64;
-                source.capture_frame(frame);
-                *sent = Instant::now();
+                if let Some(frame) = Arc::get_mut(frame) {
+                    frame.timestamp_us += sent.elapsed().as_micros() as i64;
+                    source.capture_frame(frame);
+                    *sent = Instant::now();
+                }
             }
             (None, _) if began.elapsed() > Duration::from_secs(10) => {
-                break Err(failure("a fonte não entregou nenhum quadro"));
+                break Err(failure("The source did not provide a frame"));
             }
             _ => {}
         }
+        // Publication can finish after a static window's only frame. Reuse the outgoing frame without
+        // copying or converting on the capture thread.
+        let captured = frame.as_ref().map(|(_, video)| (*sequence, Arc::clone(video)));
+        drop(last);
+        let track = preview.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if let (Some(track), Some((sequence, video))) = (track, captured)
+            && shown.as_ref().is_none_or(|(id, seq)| *id != track || *seq != sequence)
+            && frames.preview_needed(&track)
+        {
+            frames.publish_video(&track, &video.buffer);
+            shown = Some((track, sequence));
+        }
     };
     if let Err(error) = control.stop() {
-        log::warn!("ao encerrar a captura: {error}");
+        log::warn!(error:? = error; "Could not stop screen capture");
     }
     result
+}
+
+fn border_for(permission: Option<Access>) -> DrawBorderSettings {
+    match permission {
+        Some(Access::Allowed) => DrawBorderSettings::WithoutBorder,
+        _ => DrawBorderSettings::Default,
+    }
+}
+
+/// Only the worker started by an explicit share action may request access. Windows can
+/// require a border even when this application does not (for example, another capturer).
+fn capture_border(stop: &AtomicBool) -> DrawBorderSettings {
+    // windows-capture initializes its own thread later. The permission query runs
+    // here on a different, short-lived worker and needs its own apartment.
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // SAFETY: This guard exists only after a successful RoInitialize, stays on this
+            // thread and is dropped after the permission query and its WinRT objects.
+            unsafe { RoUninitialize() };
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        return DrawBorderSettings::Default;
+    }
+    // SAFETY: The worker owns this thread. The local guard balances every success, including S_FALSE.
+    if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+        return DrawBorderSettings::Default;
+    }
+    let _apartment = Apartment;
+    if !GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+        return DrawBorderSettings::Default;
+    }
+    if cfg!(test) || cfg!(debug_assertions) && std::env::var_os("SALVE_TEST_CAPTURE").is_some() {
+        // Automated tests may only check existing permission. Never trigger a consent prompt.
+        let access = AppCapability::Create(&HSTRING::from("graphicsCaptureWithoutBorder"))
+            .and_then(|capability| capability.CheckAccess());
+        return border_for(access.ok());
+    }
+    let Ok(request) = GraphicsCaptureAccess::RequestAccessAsync(GraphicsCaptureAccessKind::Borderless) else {
+        return DrawBorderSettings::Default;
+    };
+    let (sender, receiver) = mpsc::sync_channel(1);
+    if request
+        .when(move |result| {
+            let _ = sender.send(result.ok());
+        })
+        .is_err()
+    {
+        return DrawBorderSettings::Default;
+    }
+    let began = Instant::now();
+    loop {
+        match receiver.recv_timeout(Duration::from_millis(25)) {
+            Ok(permission) => return border_for(permission),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return DrawBorderSettings::Default,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if stop.load(Ordering::Relaxed) || began.elapsed() >= Duration::from_secs(30) {
+            let _ = request.Cancel();
+            return DrawBorderSettings::Default;
+        }
+    }
 }
 
 fn settings<T: TryInto<GraphicsCaptureItemType>>(
     item: T,
     flags: Flags,
+    border: DrawBorderSettings,
 ) -> Result<Settings<Flags, T>, Failure> {
     let interval = if GraphicsCaptureApi::is_minimum_update_interval_supported().map_err(failure)? {
         MinimumUpdateIntervalSettings::Custom(Duration::from_millis(15))
@@ -534,7 +632,7 @@ fn settings<T: TryInto<GraphicsCaptureItemType>>(
     Ok(Settings::new(
         item,
         CursorCaptureSettings::WithCursor,
-        DrawBorderSettings::Default,
+        border,
         SecondaryWindowSettings::Default,
         interval,
         DirtyRegionSettings::Default,
@@ -547,15 +645,115 @@ fn settings<T: TryInto<GraphicsCaptureItemType>>(
 mod tests {
     use super::*;
 
-    /// Olha a tela de verdade; rode à mão com `--ignored --nocapture`. Nada é gravado.
     #[test]
-    #[ignore = "precisa de uma área de trabalho com janelas"]
+    fn the_capture_border_is_optional_only_with_windows_permission() {
+        assert_eq!(border_for(Some(Access::Allowed)), DrawBorderSettings::WithoutBorder);
+        for denied in [
+            None,
+            Some(Access::DeniedByUser),
+            Some(Access::DeniedBySystem),
+            Some(Access::NotDeclaredByApp),
+            Some(Access::UserPromptRequired),
+            Some(Access(100)),
+        ] {
+            assert_eq!(border_for(denied), DrawBorderSettings::Default);
+        }
+        assert_eq!(capture_border(&AtomicBool::new(true)), DrawBorderSettings::Default);
+    }
+
+    /// Captures a real display. Run manually with `--ignored --nocapture`. No frames are saved.
+    #[test]
+    #[ignore = "requires a desktop with open windows"]
     fn every_source_has_a_thumbnail() {
-        for source in sources().expect("lista de fontes") {
+        for source in sources().expect("Capture source list") {
             let started = Instant::now();
             let size = thumbnail(&source.id).map(|frame| (frame.width, frame.height));
             println!("{:?} {size:?} {:?}", source.kind, started.elapsed());
         }
+    }
+
+    /// Exercises the Windows capture API without a homeserver or a real desktop capture.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires Windows Graphics Capture and a desktop"]
+    async fn preview_changes_at_source_resolution() {
+        use super::super::video::Output;
+        use salve_api::{TrackId, VideoOutput};
+        use std::{
+            os::windows::process::CommandExt,
+            process::{Child, Command},
+        };
+
+        struct TestWindow(Child);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let script = concat!(env!("CARGO_MANIFEST_DIR"), "/../salve-core/tests/calls/window.ps1");
+        let title = format!("salve-preview-test-{}", std::process::id());
+        let window = TestWindow(
+            Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-Title", &title])
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .spawn()
+                .unwrap(),
+        );
+        let began = Instant::now();
+        let chosen = loop {
+            if let Some(entry) = fixture_window(&title) {
+                let chosen = Chosen::parse(&entry.id).unwrap();
+                assert!(matches!(chosen.kind, ShareSourceKind::Window));
+                assert_eq!(window_process(chosen.id), Some(window.0.id()));
+                assert!(thumbnail(&entry.id).is_some());
+                break chosen;
+            }
+            assert!(began.elapsed() < Duration::from_secs(12), "no synthetic window");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        eprintln!(
+            "Windows capture border selection (without a prompt): {:?}",
+            capture_border(&AtomicBool::new(false))
+        );
+        let id = TrackId::new("test-preview");
+        let frames = Arc::new(Frames::default());
+        let output = Output(Arc::clone(&frames));
+        let preview = Preview::default();
+        let capture =
+            start(chosen, Arc::clone(&frames), Arc::clone(&preview), |_, _| {}, |err| eprintln!("{err}"))
+                .unwrap();
+        // Starting the publication can take longer than the first draw.
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        frames.open(id.clone());
+        *preview.lock().unwrap() = Some(id.clone());
+        let start = Instant::now();
+        let mut samples = 0;
+        let mut previous = None;
+        let mut colors = (u8::MAX, u8::MIN);
+        let mut size = (0, 0);
+        while start.elapsed() < Duration::from_secs(4) {
+            tokio::time::sleep(Duration::from_millis(16)).await;
+            if let Some(frame) = output.latest_frame(&id)
+                && previous != Some(frame.sequence)
+            {
+                previous = Some(frame.sequence);
+                let pos = (frame.width * (frame.height / 2) + frame.width * 3 / 4) as usize * 4;
+                let center = pos - frame.width as usize;
+                let [b, g, r, ..] = frame.bgra[center..] else { panic!("truncated preview") };
+                if b < 210 || g > 40 || r < 210 || frame.bgra[pos + 1] < 210 {
+                    continue; // Do not count black frames or unpainted content as animation.
+                }
+                let blue = frame.bgra[pos];
+                colors = (colors.0.min(blue), colors.1.max(blue));
+                size = (frame.width, frame.height);
+                samples += 1;
+            }
+        }
+        drop(capture);
+        eprintln!("Preview {size:?}, {samples} new frames in 4 seconds, blue range {colors:?}");
+        assert!(size.0 >= 1200 && size.1 >= 690);
+        assert!(samples >= 12 && colors.0 < 40 && colors.1 > 210);
     }
 
     #[test]

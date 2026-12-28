@@ -1,19 +1,27 @@
-// Preenche as páginas do MAS de desenvolvimento como uma pessoa faria (só para testes).
-//   node mas-login.mjs <url de autorização> <usuário>
+// Exercise only local Matrix Authentication Service with disposable accounts.
+// Run `node mas-login.mjs <authorization-url> <username>`.
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 export async function driveMas(page, user) {
   const password = 'Senha-de-teste-bem-longa-123';
   const values = { username: user, password, password_confirm: password, display_name: user };
+  let registered = false;
   for (let step = 0; step < 12; step++) {
-    await page.waitForNetworkIdle({ idleTime: 400, timeout: 15000 }).catch(() => {});
-    if (page.isClosed() || !page.url().startsWith('http://localhost:18090')) return;
+    await page.waitForLoadState("networkidle", { timeout: 15000 }).catch(() => {});
+    if (page.isClosed() || new URL(page.url()).origin !== 'http://localhost:18090') return;
     const inputs = await page.$$eval('input:not([type=hidden])', (all) => all.map((i) => i.name));
+    if (inputs.includes('password_confirm')) {
+      // MAS also returns HTTP 200 for a registration rejection. Stop on the
+      // repeated form instead of submitting it again and prolonging a limit.
+      if (registered) {
+        throw new Error('Local MAS declined registration. Check the lab account creation limit before retrying.');
+      }
+      registered = true;
+    }
     for (const name of inputs) {
-      if (values[name]) {
-        await page.$eval(`input[name="${name}"]`, (input) => (input.value = ''));
-        await page.type(`input[name="${name}"]`, values[name]);
+      if (Object.hasOwn(values, name)) {
+        await page.locator('input[name="' + name + '"]').fill(values[name]);
       }
       if (name === 'accept_terms') await page.click('input[name="accept_terms"]');
     }
@@ -27,18 +35,15 @@ export async function driveMas(page, user) {
     });
     await new Promise((done) => setTimeout(done, 1000));
   }
+  if (!page.isClosed() && new URL(page.url()).origin === 'http://localhost:18090') {
+    throw new Error('Local MAS authorization did not reach the callback.');
+  }
 }
 
 export async function launch() {
-  const from = process.env.SALVE_PUPPETEER;
-  if (!from) throw new Error('defina SALVE_PUPPETEER com a pasta node_modules/puppeteer-core');
-  const require = createRequire(import.meta.url);
-  const puppeteer = require(from);
-  return (puppeteer.default ?? puppeteer).launch({
-    executablePath: 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
-    headless: true,
-    protocolTimeout: 600000,
-  });
+  const require = createRequire(new URL('../../crates/salve-calls/tests/interop/package.json', import.meta.url));
+  const { chromium } = require(process.env.SALVE_PLAYWRIGHT ?? 'playwright-core');
+  return chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'msedge', headless: true });
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -46,12 +51,13 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const browser = await launch();
   try {
     const page = await browser.newPage();
+    if (new URL(url).origin !== 'http://localhost:18090') throw new Error('Expected a local MAS URL');
     await page.goto(url);
     await driveMas(page, user);
-    // A última navegação leva ao servidor local do núcleo.
-    console.log('terminou em', page.url().split('?')[0]);
+    // Final navigation reaches the loopback listener in the core.
+    console.log('ended at', page.url().split('?')[0]);
   } finally {
-    // No Windows o fechamento do Edge às vezes trava: não segura o teste.
+    // Avoid hanging the test if Edge shutdown stalls on Windows.
     await Promise.race([browser.close(), new Promise((done) => setTimeout(done, 5000))]);
   }
   process.exit(0);

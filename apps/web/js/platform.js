@@ -1,25 +1,56 @@
-// Ponte com o navegador. Cada função é importada com `catch`: uma exceção vira erro no Rust
-// em vez de derrubar o aplicativo.
+// Browser bridge. Rust imports each function with `catch` so exceptions become recoverable errors.
 
 const SETTING = 'salve.setting.';
 
 export function read_setting(key) {
-  return localStorage.getItem(SETTING + key) ?? undefined;
+  return localStorage.getItem(SETTING + key) ?? (key === 'language' ? navigator.language : undefined);
 }
 
 export function write_setting(key, value) {
   localStorage.setItem(SETTING + key, value);
+  if (key === 'language') {
+    document.documentElement.lang = value;
+    const manifest = document.querySelector('link[rel=manifest]');
+    if (manifest) manifest.href = /^pt(?:-|$)/i.test(value) ? './manifest.webmanifest' : './manifest.en.webmanifest';
+  }
+}
+
+export function install_state() {
+  return window.salveApp?.installState() ?? 0;
+}
+export function install_app() {
+  window.salveApp?.install();
+}
+export function offline_state() {
+  return window.salveApp?.offlineState() ?? 0;
+}
+export function set_offline(enabled) {
+  void window.salveApp?.setOffline(enabled);
 }
 
 export function open_url(url) {
   const target = new URL(url, location.href);
-  // Um link recebido não pode executar código nem abrir programas.
-  if (!['http:', 'https:', 'mailto:'].includes(target.protocol)) throw new Error('endereço recusado');
+  // Received links must not run code or launch arbitrary programs.
+  if (!['http:', 'https:', 'mailto:'].includes(target.protocol)) throw new Error('unsupported address');
   window.open(target.href, '_blank', 'noopener,noreferrer');
 }
 
-export function origin() {
-  return location.origin;
+export function can_share_link() {
+  return window.isSecureContext && typeof navigator.share === 'function';
+}
+
+export async function try_share_link(url) {
+  try {
+    const target = new URL(url);
+    if (!can_share_link() || !['http:', 'https:'].includes(target.protocol)) return false;
+    const data = { url };
+    if (navigator.canShare && !navigator.canShare(data)) return false;
+    await navigator.share(data);
+    return true;
+  } catch (error) {
+    // Keep the QR code open. A user dismissing the sheet is not an error.
+    return error?.name === 'AbortError';
+  }
 }
 
 export function prefers_dark() {
@@ -38,22 +69,35 @@ export function app_ready() {
   window.dispatchEvent(new Event('salve-ready'));
 }
 
-// ---- Arquivos ----
+// One explicit request, no watch or cached location in Salve. Only send
+// rounded coordinates to the editor. Geolocation errors can be sensitive.
+export function locate_once() {
+  return new Promise(resolve => {
+    if (!navigator.geolocation) return resolve(null);
+    navigator.geolocation.getCurrentPosition(({ coords }) => {
+      const { latitude, longitude } = coords;
+      resolve('geo:' + latitude.toFixed(3) + ',' + longitude.toFixed(3));
+    }, () => resolve(null), { maximumAge: 0, enableHighAccuracy: false, timeout: 12000 });
+  });
+}
 
-export function pick_files(accept, multiple, maxBytes) {
-  // Criado e clicado de forma síncrona, ainda dentro do gesto da pessoa.
+// File selection and download
+
+export function pick_files(accept, multiple, camera, maxFiles, maxBytes) {
+  // Create and click synchronously while the user gesture is active.
   const input = document.createElement('input');
   input.type = 'file';
   input.accept = accept;
   input.multiple = multiple;
+  if (camera) input.setAttribute('capture', 'environment');
   input.hidden = true;
   const picked = new Promise((resolve, reject) => {
     input.addEventListener('change', () => {
-      const files = Array.from(input.files);
       input.remove();
-      // Conferido antes de ler: um arquivo enorme esgotaria a memória do WebAssembly.
-      if (files.reduce((total, file) => total + file.size, 0) > maxBytes) {
-        reject(Object.assign(new Error('arquivo grande demais para carregar'), { name: 'FileTooLarge' }));
+      // Check both limits before allocating any buffers.
+      const files = input.files.length <= maxFiles ? Array.from(input.files) : null;
+      if (!files || files.reduce((total, file) => total + file.size, 0) > maxBytes) {
+        reject(Object.assign(new Error('files exceed the draft limit'), { name: 'AttachmentLimit' }));
         return;
       }
       Promise.all(files.map(async (file) => [file.name, file.type, new Uint8Array(await file.arrayBuffer())]))
@@ -70,7 +114,8 @@ export function pick_files(accept, multiple, maxBytes) {
 }
 
 export function save_file(name, bytes) {
-  // Sempre como dado opaco: o tipo vem de quem enviou, e um HTML aberto de um blob: rodaria nesta origem.
+  // Always use an opaque download type. The sender controls the declared MIME type, and HTML opened from a
+  // blob URL would execute on this origin.
   const url = URL.createObjectURL(new Blob([bytes], { type: 'application/octet-stream' }));
   const link = document.createElement('a');
   link.href = url;
@@ -79,17 +124,17 @@ export function save_file(name, bytes) {
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-// ---- Sons do aplicativo ----
+// Application sounds
 
 let context;
 const sounds = new Map();
-// Saída escolhida; vazio é a padrão do sistema.
+// Selected output. An empty string follows the system default.
 let sink = '';
 let rate = 1;
 
 function use_sink(target) {
-  // Sem suporte no navegador, tudo segue na saída padrão.
-  target?.setSinkId?.(sink).catch((error) => console.warn('a saída de áudio não mudou', error));
+  // Keep the default output in browsers without device selection.
+  target?.setSinkId?.(sink).catch((error) => console.warn('could not switch audio output', error));
 }
 
 export function set_output_device(id) {
@@ -101,7 +146,7 @@ export function set_output_device(id) {
 
 function use_rate(media) {
   if (!media) return;
-  // `preservesPitch` é o padrão: muda só a velocidade.
+  // `preservesPitch` defaults to true, so only playback speed changes.
   media.defaultPlaybackRate = rate;
   media.playbackRate = rate;
 }
@@ -116,7 +161,7 @@ function audioContext() {
   if (!context) {
     context = new AudioContext({ latencyHint: 'interactive' });
     if (sink) use_sink(context);
-    // O navegador só libera o áudio depois de um gesto.
+    // Browsers require a user gesture to enable audio.
     const resume = () => { if (context.state === 'suspended') context.resume(); };
     addEventListener('pointerdown', resume, true);
     addEventListener('keydown', resume, true);
@@ -127,11 +172,11 @@ function audioContext() {
 export function load_sound(id, bytes) {
   const sound = { buffer: null, source: null, gain: null, wanted: false, loop: false };
   sounds.set(id, sound);
-  // slice() copia para um ArrayBuffer próprio, que decodeAudioData consome.
+  // `slice()` makes an independent ArrayBuffer for decodeAudioData to consume.
   audioContext().decodeAudioData(bytes.slice().buffer).then((buffer) => {
     sound.buffer = buffer;
     if (sound.wanted && sound.loop) start(sound);
-  }, (error) => console.warn('som inválido', error));
+  }, (error) => console.warn('invalid sound', error));
 }
 
 function start(sound) {
@@ -151,9 +196,9 @@ export function play_sound(id, loop) {
   if (!sound || (loop && sound.wanted)) return;
   sound.wanted = true;
   sound.loop = loop;
-  // Um toque único que chega antes da liberação do áudio é descartado, para não soar atrasado.
+  // Drop one-shot sounds that arrive before audio is enabled to avoid stale alerts.
   if (sound.buffer && (loop || audioContext().state === 'running')) start(sound);
-  else if (!loop) console.warn('som descartado: o áudio do navegador ainda não está liberado');
+  else if (!loop) console.warn('skipping a sound while browser playback is locked');
 }
 
 export function stop_sound(id) {
@@ -168,14 +213,16 @@ export function stop_sound(id) {
   }
 }
 
-// ---- Mídia recebida ----
+// Received media
 
-let voice; // { id, audio, url }
+let voice; // { id, audio, url, failed }
 let video; // { element, url, onKey }
 
 function release_voice() {
   if (!voice) return;
   voice.audio.pause();
+  voice.audio.removeAttribute('src');
+  voice.audio.load();
   URL.revokeObjectURL(voice.url);
   voice = undefined;
 }
@@ -184,13 +231,26 @@ export function play_audio(id, mime, bytes, fromMs) {
   release_voice();
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   const audio = new Audio(url);
-  voice = { id, audio, url };
+  voice = { id, audio, url, failed: false };
   use_sink(audio);
   use_rate(audio);
   if (fromMs > 0) {
     audio.addEventListener('loadedmetadata', () => { audio.currentTime = fromMs / 1000; }, { once: true });
   }
-  audio.play().catch((error) => console.warn('não foi possível tocar o áudio', error));
+  resume_audio();
+}
+
+export function resume_audio() {
+  if (!voice) return;
+  const clip = voice;
+  clip.audio.play().catch(error => {
+    if (voice === clip && error.name !== 'AbortError') clip.failed = true;
+  });
+}
+
+export function stop_playback() {
+  release_voice();
+  close_video();
 }
 
 export function pause_audio() {
@@ -200,13 +260,18 @@ export function pause_audio() {
 export function audio_status() {
   if (!voice) return undefined;
   const { id, audio } = voice;
-  // Terminado volta ao início, para o próximo toque recomeçar.
-  return [id, !audio.paused && !audio.ended, audio.ended ? 0 : audio.currentTime * 1000];
+  // Rewind after playback so the next play action starts at the beginning.
+  const state = voice.failed || audio.error ? 'failed'
+    : audio.ended ? 'ended' : audio.paused ? 'paused' : 'playing';
+  return [id, state, audio.ended ? 0 : audio.currentTime * 1000];
 }
 
 export function close_video() {
   if (!video) return;
   removeEventListener('keydown', video.onKey, true);
+  video.player.pause();
+  video.player.removeAttribute('src');
+  video.player.load();
   video.element.remove();
   URL.revokeObjectURL(video.url);
   video = undefined;
@@ -214,8 +279,8 @@ export function close_video() {
 
 export function open_video(mime, bytes, closeLabel) {
   close_video();
-  // Só tipos de vídeo viram elemento de mídia.
-  if (!mime.startsWith('video/')) throw new Error('tipo de vídeo recusado');
+  // Only recognized video types become media elements.
+  if (!mime.startsWith('video/')) throw new Error('unsupported video format');
   const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
   const element = document.createElement('dialog');
   element.id = 'salve-video';
@@ -230,13 +295,15 @@ export function open_video(mime, bytes, closeLabel) {
   close.setAttribute('aria-label', closeLabel);
   close.addEventListener('click', close_video);
   element.append(close, player);
-  // As teclas ficam no reprodutor e não chegam à interface por baixo.
+  // Keep keyboard events inside the player and away from the underlying UI.
   const onKey = (event) => {
     event.stopPropagation();
     if (event.key === 'Escape') close_video();
   };
   addEventListener('keydown', onKey, true);
-  element.addEventListener('close', close_video);
+  element.addEventListener('close', () => {
+    if (video?.element === element) close_video();
+  });
   document.body.appendChild(element);
   video = { element, player, url, onKey };
   use_sink(player);
@@ -244,26 +311,48 @@ export function open_video(mime, bytes, closeLabel) {
   element.showModal();
 }
 
-// ---- Gravação de voz ----
+// Voice recording
 
 const RECORDING_TYPES = ['audio/ogg;codecs=opus', 'audio/webm;codecs=opus', 'audio/mp4'];
 
-export async function start_recording() {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-  });
+// A browser may leave a permission prompt open after a chat has closed.
+// Associate the grant with the original click even if the same chat reopens.
+let microphoneRequest;
+
+export function cancel_recording_request() {
+  const request = microphoneRequest;
+  microphoneRequest = undefined;
+  request?.stream?.getTracks().forEach(track => track.stop());
+}
+
+export async function start_recording(echoCancellation = true, noiseSuppression = true) {
+  cancel_recording_request();
+  const request = {};
+  microphoneRequest = request;
+  const check = () => {
+    if (request !== microphoneRequest || document.hidden) {
+      throw new DOMException('Recording canceled', 'AbortError');
+    }
+  };
+  let session;
   try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation, noiseSuppression, autoGainControl: true },
+    });
+    request.stream = stream;
+    check();
     const type = RECORDING_TYPES.find((candidate) => MediaRecorder.isTypeSupported(candidate));
     const recorder = new MediaRecorder(stream, type ? { mimeType: type, audioBitsPerSecond: 32000 } : {});
     const ctx = audioContext();
     await ctx.resume();
+    check();
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 1024;
     const input = ctx.createMediaStreamSource(stream);
     input.connect(analyser);
     const samples = new Float32Array(analyser.fftSize);
-    // `elapsed` soma os trechos já gravados; `since` marca o atual, e é nulo em pausa.
-    const session = { recorder, stream, input, chunks: [], peaks: [], level: 0, elapsed: 0, since: performance.now() };
+    // `elapsed` sums finished segments. `since` starts the current one and is null while paused.
+    session = { recorder, stream, input, chunks: [], peaks: [], level: 0, elapsed: 0, since: performance.now() };
     session.timer = setInterval(() => {
       if (session.since === null) return;
       analyser.getFloatTimeDomainData(samples);
@@ -271,11 +360,15 @@ export async function start_recording() {
       session.peaks.push(Math.min(session.level, 1));
     }, 50);
     recorder.addEventListener('dataavailable', (event) => session.chunks.push(event.data));
+    recorder.addEventListener('stop', () => release(session), { once: true });
     recorder.start(1000);
     return session;
   } catch (error) {
-    stream.getTracks().forEach((track) => track.stop());
+    if (session) release(session);
+    else request.stream?.getTracks().forEach(track => track.stop());
     throw error;
+  } finally {
+    if (microphoneRequest === request) microphoneRequest = undefined;
   }
 }
 
@@ -293,6 +386,7 @@ export function recording_paused(session) {
 
 export function pause_recording(session) {
   if (session.recorder.state !== 'recording') return;
+  session.stream.getAudioTracks().forEach(track => { track.enabled = false; });
   session.recorder.pause();
   session.elapsed = recording_elapsed_ms(session);
   session.since = null;
@@ -302,13 +396,14 @@ export function pause_recording(session) {
 export function resume_recording(session) {
   if (session.recorder.state !== 'paused') return;
   session.recorder.resume();
+  session.stream.getAudioTracks().forEach(track => { track.enabled = true; });
   session.since = performance.now();
 }
 
 export async function preview_recording(session) {
   const duration = recording_elapsed_ms(session);
   if (session.recorder.state !== 'inactive') {
-    // O que já foi gravado chega em um `dataavailable`, sem encerrar a gravação.
+    // Request current audio in a `dataavailable` event without ending the recording.
     const flushed = new Promise((resolve) => session.recorder.addEventListener('dataavailable', resolve, { once: true }));
     session.recorder.requestData();
     await flushed;
@@ -317,25 +412,31 @@ export async function preview_recording(session) {
 }
 
 function release(session) {
+  if (session.released) return;
+  session.released = true;
   clearInterval(session.timer);
-  session.input.disconnect();
   session.stream.getTracks().forEach((track) => track.stop());
+  session.input.disconnect();
 }
 
 export function cancel_recording(session) {
-  if (session.recorder.state !== 'inactive') session.recorder.stop();
-  release(session);
+  try {
+    if (session.recorder.state !== 'inactive') session.recorder.stop();
+  } finally {
+    release(session);
+  }
 }
 
 export async function finish_recording(session) {
   const duration = recording_elapsed_ms(session);
-  // Já inativo (microfone desconectado, por exemplo): `stop` não viria e a espera não acabaria.
+  // An inactive recorder, for example after microphone removal, cannot emit another stop.
   if (session.recorder.state !== 'inactive') {
-    const stopped = new Promise((resolve) => session.recorder.addEventListener('stop', resolve, { once: true }));
-    session.recorder.stop();
+    const stopped = new Promise(resolve => session.recorder.addEventListener('stop', resolve, { once: true }));
+    cancel_recording(session);
     await stopped;
+  } else {
+    release(session);
   }
-  release(session);
   return recorded(session, duration);
 }
 
@@ -351,21 +452,58 @@ async function recorded(session, duration) {
   return [session.recorder.mimeType, new Uint8Array(await blob.arrayBuffer()), duration, waveform];
 }
 
-// ---- Avisos ----
+// Notifications
 
-let asking = false;
+// Some platforms expose the API only for installed apps. The tab title still
+// works without asking for a notification permission here.
+export function set_app_badge(unread) {
+  const operation = unread ? navigator.setAppBadge?.(unread) : navigator.clearAppBadge?.();
+  operation?.catch(() => {});
+}
 
-export function notify(title, body) {
-  if (!('Notification' in window)) return;
-  if (Notification.permission === 'granted') {
-    const notification = new Notification(title, { body, icon: '/icons/icon-192.png', silent: true });
-    notification.addEventListener('click', () => {
-      window.focus();
-      notification.close();
-    });
-  } else if (Notification.permission === 'default' && !asking) {
-    // Os navegadores só aceitam o pedido dentro de um gesto: fica para o próximo clique.
-    asking = true;
-    addEventListener('pointerup', () => Notification.requestPermission(), { once: true, capture: true });
+export function notification_permission() {
+  if (!('Notification' in window) || !window.isSecureContext) return 'unavailable';
+  return Notification.permission;
+}
+
+export function request_notifications() {
+  if (notification_permission() === 'default') {
+    Notification.requestPermission().catch(() => {});
   }
+}
+
+// Tokens are local to this tab. Never place a room ID, event ID or account
+// information in a URL. Ignore callbacks after a sign-out or a dismissal.
+const alerts = new Map();
+let selectedAlert = 0;
+
+export function take_notification() {
+  const id = selectedAlert;
+  selectedAlert = 0;
+  return id;
+}
+
+export function clear_notifications() {
+  selectedAlert = 0;
+  for (const notification of alerts.values()) notification.close();
+  alerts.clear();
+}
+
+export function notify(id, title, body) {
+  if (notification_permission() !== 'granted') return;
+  const icon = new URL('./icons/icon-192.png', document.baseURI).href;
+  const notification = new Notification(title, { body, icon, silent: true });
+  alerts.set(id, notification);
+  if (alerts.size > 20) {
+    const oldest = alerts.keys().next().value;
+    alerts.get(oldest).close();
+    alerts.delete(oldest);
+  }
+  notification.addEventListener('close', () => alerts.delete(id));
+  notification.addEventListener('click', () => {
+    if (!alerts.delete(id)) return;
+    selectedAlert = id;
+    window.focus();
+    notification.close();
+  });
 }

@@ -14,7 +14,7 @@ impl CallClock {
         match phase {
             CallPhase::Ringing => *self = Self::Ringing,
             CallPhase::Connected => match self {
-                // O transporte pode conectar antes de a outra pessoa atender.
+                // The transport can connect before the other person answers.
                 Self::Ringing => *self = Self::Started(now),
                 Self::Idle => *self = Self::Started(connected_at.unwrap_or(now)),
                 Self::Started(_) => {}
@@ -51,7 +51,7 @@ fn camera_status(ready: bool, last: Option<i64>, now: i64) -> CameraStatus {
     }
 }
 
-// A ponte web aceita retângulos. Decomponha só os cantos em faixas de um pixel.
+// The Web bridge accepts rectangles. Split just the rounded corners into one-pixel strips.
 fn cover_rounded(out: &mut Vec<Rect>, b: Rect, radius: u8) {
     let r = f32::from(radius).min(b.width * 0.5).min(b.height * 0.5).floor();
     for i in 0..r as u8 {
@@ -148,7 +148,7 @@ impl Video {
             }
         }
     }
-    // Mantém a faixa sob observação para voltar ao vídeo assim que chegar uma imagem.
+    // Keep watching the track so video returns as soon as a new frame arrives.
     fn camera(&self, track: &TrackId, now: i64) -> CameraStatus {
         let ready = match self.output.method() {
             VideoMethod::Frames => self.frames.contains_key(track),
@@ -247,7 +247,7 @@ impl Drop for Video {
     }
 }
 
-// A falha da chamada e a retirada do estado local podem chegar em qualquer ordem.
+// A call failure and local state cleanup can arrive in either order.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ShareRecovery {
     Interrupted(RoomId),
@@ -300,19 +300,51 @@ pub(super) fn peer_state(peer: &Participant, local_connected: bool) -> PeerState
 fn sharing(c: &Call) -> bool {
     transport_ready(c) && matches!(c.share, ShareState::On { .. })
 }
-fn mic(c: &Call) -> bool {
-    c.microphone
-}
 pub(super) fn transport_ready(c: &Call) -> bool {
     c.phase == CallPhase::Connected && c.participants.first().is_some_and(|me| me.me && me.connected)
 }
-fn denied(c: &Call) -> bool {
-    c.problem.as_ref().is_some_and(|e| e.kind == FailureKind::MicrophoneDenied)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VoiceState {
+    Connecting,
+    Calling,
+    Reconnecting,
+    OpeningMic,
+    MicUnavailable,
+    Connected,
 }
+
+fn voice_state(c: &Call) -> VoiceState {
+    match c.phase {
+        CallPhase::Connecting => VoiceState::Connecting,
+        CallPhase::Ringing => VoiceState::Calling,
+        CallPhase::Reconnecting => VoiceState::Reconnecting,
+        CallPhase::Connected if !transport_ready(c) => VoiceState::Connecting,
+        CallPhase::Connected
+            if c.problem.as_ref().is_some_and(|f| {
+                f.kind == FailureKind::MicrophoneDenied
+                    || c.microphone
+                        && c.participants[0].microphone == Some(false)
+                        && matches!(f.kind, FailureKind::DeviceNotFound | FailureKind::Unexpected)
+            }) =>
+        {
+            VoiceState::MicUnavailable
+        }
+        CallPhase::Connected if !ready(c) => VoiceState::OpeningMic,
+        CallPhase::Connected => VoiceState::Connected,
+    }
+}
+/// Both the button and shortcut must retry a failed input on the first press.
+/// While a request is still pending, the same action cancels it.
+pub(super) fn toggle_microphone(c: &Call) -> Command {
+    let failed = voice_state(c) == VoiceState::MicUnavailable
+        && c.participants.first().is_some_and(|me| me.microphone != Some(true));
+    Command::SetMicrophone(!c.microphone || failed)
+}
+
 pub(super) fn ready(c: &Call) -> bool {
     transport_ready(c) && (!c.microphone || c.participants[0].microphone == Some(true))
 }
-// O transporte pode estar conectado por vários eventos antes da publicação local.
+// Several events may arrive between connection and local publication.
 fn voice_transition(pending: &mut bool, old: Option<&Call>, new: Option<&Call>) -> (bool, Option<Sound>) {
     let joined = new.is_some_and(ready) && *pending;
     *pending =
@@ -334,8 +366,8 @@ fn sound_change(old: Option<&Call>, new: Option<&Call>) -> Option<Sound> {
             if b.deafened != a.deafened {
                 return Some(if b.deafened { Sound::Deafened } else { Sound::Undeafened });
             }
-            if mic(a) != mic(b) && (!mic(b) || ready(b)) {
-                return Some(if mic(b) { Sound::MicrophoneOn } else { Sound::MicrophoneOff });
+            if a.microphone != b.microphone && (!b.microphone || ready(b)) {
+                return Some(if b.microphone { Sound::MicrophoneOn } else { Sound::MicrophoneOff });
             }
             if ready(b) && ready(a) && a.participants.len() != b.participants.len() {
                 return Some(if a.participants.len() < b.participants.len() {
@@ -370,6 +402,16 @@ impl Salve {
         }
     }
     pub(super) fn call_changed(&mut self, next: Option<Arc<Call>>, w: &mut Window, cx: &mut Cx) {
+        if next.as_ref().is_none_or(|call| {
+            !transport_ready(call)
+                || call.deafened
+                || self
+                    .call
+                    .as_ref()
+                    .is_none_or(|old| old.room != call.room || old.microphone && !call.microphone)
+        }) {
+            self.release_talk(None);
+        }
         ShareRecovery::observe(
             &mut self.desk.share_recovery,
             self.call.as_deref(),
@@ -379,6 +421,11 @@ impl Salve {
         let old = std::mem::replace(&mut self.call, next);
         if old.as_ref().map(|c| &c.room) != self.call.as_ref().map(|c| &c.room) {
             self.call_clock = CallClock::Idle;
+            if self.call.is_some() {
+                self.cancel_mic_request();
+                self.pause_recording();
+                self.interrupt_playback();
+            }
         }
         if let Some(call) = &self.call {
             self.desk.failure = None;
@@ -388,7 +435,7 @@ impl Salve {
             if let Some((room, _, microphone, _)) = &mut *self.desk.last_call.borrow_mut()
                 && room == &call.room
             {
-                *microphone = call.microphone
+                *microphone = call.microphone && !self.talk.enabled
             }
             self.desk.leave_at = None;
             if call.phase != CallPhase::Connected || ready(call) {
@@ -449,9 +496,13 @@ impl Salve {
                 self.expanded = false;
             }
             if transport_ready(c)
-                && let Some(user) = &self.watch_user
-                && let Some(track) =
-                    c.participants.iter().find(|v| v.person.id == *user).and_then(|v| v.share.as_ref())
+                && let Some((room, user)) = &self.watch_user
+                && *room == c.room
+                && let Some(track) = c
+                    .participants
+                    .iter()
+                    .filter(|v| v.person.id == *user && !v.me)
+                    .find_map(|v| v.share.as_ref())
             {
                 self.send(Command::Watch(track.track.clone()));
                 self.watch_user = None;
@@ -467,7 +518,7 @@ impl Salve {
             let watch_room = watching.then(|| c.room.clone());
             if old.as_ref().is_none_or(|o| o.room != c.room) {
                 self.unanswered = None;
-                // Uma chamada pode ser restaurada antes de a pessoa abrir um canal.
+                // A call can be restored before the user opens its channel.
                 let voice = c.room.clone();
                 if let Some(space) = self.communities.iter().find(|space| {
                     space.categories.iter().any(|category| category.channels.iter().any(|ch| ch.id == voice))
@@ -550,6 +601,7 @@ impl Salve {
             return;
         }
         let Some(a) = self.account() else { return };
+        let microphone = self.talk.join_with_mic(microphone);
         let local = Participant {
             person: Person { id: a.user_id.clone(), name: a.display_name.clone(), avatar: a.avatar.clone() },
             device: a.device_id.clone(),
@@ -603,14 +655,17 @@ impl Salve {
             self.error = Some(FailureKind::CallsUnavailable)
         }
     }
-    fn phase(&self, c: &Call) -> &'static str {
-        match c.phase {
-            CallPhase::Connected if denied(c) => self.t.voice_muted,
-            CallPhase::Connected if !ready(c) => self.t.mic_wait,
-            CallPhase::Connected => self.t.connected,
-            CallPhase::Reconnecting => self.t.reconnecting,
-            CallPhase::Ringing => self.t.calling,
-            CallPhase::Connecting => self.t.voice_wait,
+    pub(super) fn voice_phase(&self, c: &Call, brief: bool) -> &'static str {
+        let t = self.t;
+        match voice_state(c) {
+            VoiceState::Connecting if brief => t.connecting,
+            VoiceState::Connecting => t.voice_wait,
+            VoiceState::Calling => t.calling,
+            VoiceState::Reconnecting => t.reconnecting,
+            VoiceState::OpeningMic if brief => t.voice_starting,
+            VoiceState::OpeningMic => t.mic_wait,
+            VoiceState::MicUnavailable => t.mic_unavailable,
+            VoiceState::Connected => t.connected,
         }
     }
     fn headset(&self, c: &Call) -> Button {
@@ -626,19 +681,37 @@ impl Salve {
         let changing = self.pending(|cmd| matches!(cmd, Command::SetMicrophone(_)));
         let active = c.phase == CallPhase::Connected
             && c.participants.first().is_some_and(|v| v.me && v.connected && v.microphone == Some(true));
-        let waiting = !ready(c) && mic(c);
+        let state = voice_state(c);
+        if self.talk.enabled {
+            if !transport_ready(c) {
+                return self
+                    .tinted_tool("clock", self.voice_phase(c, false), self.p.accent, |_, _, _| {})
+                    .bg(rgb(self.p.tint));
+            }
+            return self.talk_button(active);
+        }
+        let waiting = !ready(c) && c.microphone && state != VoiceState::MicUnavailable;
+        let (symbol, color, surface) = if waiting {
+            ("clock", self.p.accent, self.p.tint)
+        } else if active {
+            ("mic", self.p.fg, self.p.soft)
+        } else {
+            ("mic-off", self.p.bad, self.p.risk)
+        };
         self.tinted_tool(
-            if active { "mic" } else { "mic-off" },
+            symbol,
             if waiting {
-                self.t.voice_silent.to_owned()
+                self.voice_phase(c, false).to_owned()
+            } else if state == VoiceState::MicUnavailable && !active {
+                format!("{} · {}", self.t.mic, self.t.retry)
             } else {
                 format!("{} · {}", self.t.mic, if active { self.t.on } else { self.t.off })
             },
-            if active { self.p.fg } else { self.p.bad },
-            send(Command::SetMicrophone(!mic(c))),
+            color,
+            send(toggle_microphone(c)),
         )
         .relative()
-        .when(changing, |d| {
+        .when(changing && !waiting, |d| {
             d.child(
                 center().absolute().right_0().bottom_0().rounded_full().bg(rgb(self.p.panel)).child(icon(
                     "clock",
@@ -647,8 +720,8 @@ impl Salve {
                 )),
             )
         })
-        .bg(rgb(if active { self.p.soft } else { self.p.risk }))
-        .text_color(rgb(if active { self.p.fg } else { self.p.bad }))
+        .bg(rgb(surface))
+        .text_color(rgb(color))
     }
     pub(super) fn call_failure(&self, room: &RoomId, reason: &Failure) -> Div {
         let p = self.p;
@@ -729,11 +802,14 @@ impl Salve {
             ShareState::Off if lost => self.t.share_ended,
             ShareState::Off => self.name(&c.room),
         };
-        let tone = match c.phase {
-            CallPhase::Connected if (c.problem.is_some() && !lost) || !ready(c) => p.bad,
-            CallPhase::Connected => p.ok,
-            CallPhase::Reconnecting => p.bad,
-            _ => p.accent,
+        let tone = match voice_state(c) {
+            VoiceState::Connected if c.problem.is_some() && !lost => p.accent,
+            VoiceState::Connected => p.ok,
+            VoiceState::MicUnavailable => p.bad,
+            VoiceState::Connecting
+            | VoiceState::Reconnecting
+            | VoiceState::OpeningMic
+            | VoiceState::Calling => p.accent,
         };
         row()
             .flex_none()
@@ -743,38 +819,14 @@ impl Salve {
             .bg(rgb(p.panel))
             .rounded(px(14.))
             .child(
-                self.hit("return-call", self.phase(c), |s, w, cx| s.page(Page::Call, w, cx))
+                self.hit("return-call", self.voice_phase(c, false), |s, w, cx| s.page(Page::Call, w, cx))
                     .flex_1()
                     .gap_2()
                     .child(icon("signal", 18., tone))
                     .child(
-                        fill()
-                            .child(
-                                bold(
-                                    if c.phase == CallPhase::Connected && !ready(c) {
-                                        self.t.voice_starting
-                                    } else {
-                                        self.phase(c)
-                                    },
-                                    13.,
-                                    tone,
-                                )
-                                .truncate(),
-                            )
-                            .child(
-                                label(
-                                    if ready(c) { status.to_owned() } else { self.t.voice_off.to_owned() },
-                                    12.,
-                                    if lost {
-                                        p.bad
-                                    } else if ready(c) {
-                                        p.sub
-                                    } else {
-                                        p.fg
-                                    },
-                                )
-                                .truncate(),
-                            ),
+                        fill().child(bold(self.voice_phase(c, true), 13., tone).truncate()).child(
+                            label(status.to_owned(), 12., if lost { p.bad } else { p.sub }).truncate(),
+                        ),
                     ),
             )
             .child(self.microphone(c).id("summary-mic").size(px(32.)))
@@ -786,85 +838,32 @@ impl Salve {
                     .text_color(rgb(p.bad)),
             )
     }
-    pub(super) fn watch_card(&self) -> Option<Div> {
-        let community = self.space(self.community.as_ref()?)?;
-        let (room, member) = community
-            .categories
-            .iter()
-            .flat_map(|c| c.channels.iter())
-            .filter(|c| c.kind == ChannelKind::Voice)
-            .find_map(|ch| {
-                let r = self.room(&ch.id)?;
-                if self.call.as_deref().is_some_and(|c| c.room == ch.id && !transport_ready(c)) {
-                    return None;
-                }
-                Some((r, r.call.as_ref()?.participants.iter().find(|p| p.sharing == Some(true))?))
-            })?;
-        let id = room.id.clone();
-        let person = member.person.id.clone();
-        let t = self.t;
-        let p = self.p;
-        let people = &room.call.as_ref()?.participants;
-        let compact = self.small();
-        let mut faces = row().flex_none();
-        for (i, participant) in people.iter().take(if compact { 3 } else { 5 }).enumerate() {
-            faces = faces.child(
-                div()
-                    .flex_none()
-                    .when(i > 0, |d| d.ml(px(-7.)))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(rgb(p.panel))
-                    .child(self.face(&participant.person, 28.)),
-            );
-        }
-        let action = self
-            .primary(
-                "monitor-play",
-                if self.call.is_none() { t.watch_join } else { t.watch },
-                move |s, w, cx| {
-                    if let Some(track) = s
-                        .call
-                        .as_ref()
-                        .and_then(|c| c.participants.iter().find(|p| p.person.id == person))
-                        .and_then(|p| p.share.as_ref())
+    /// The user's own badge is informational.
+    pub(super) fn live_badge(&self, room: &RoomId, person: &Person) -> Button {
+        let id = room.clone();
+        let user = person.id.clone();
+        let active = self.call.as_ref().filter(|call| call.room == id);
+        let text = if active.is_some() { self.t.watch } else { self.t.watch_join };
+        let tip = format!("{text} · {}", person.name);
+        let button = self
+            .interactive(format!("watch-{id}-{user}"), tip.clone(), move |s, w, cx| {
+                if let Some(call) = s.call.as_ref().filter(|call| call.room == id) {
+                    if let Some(share) = call
+                        .participants
+                        .iter()
+                        .filter(|peer| peer.person.id == user && !peer.me)
+                        .find_map(|peer| peer.share.as_ref())
                     {
-                        s.send(Command::Watch(track.track.clone()))
-                    } else {
-                        s.watch_user = Some(person.clone())
+                        s.send(Command::Watch(share.track.clone()));
+                        s.preview = false;
                     }
-                    s.join_voice(id.clone(), w, cx)
-                },
-            )
-            .min_h(px(36.))
-            .px_3();
-        let host = if member.person.name.chars().count() > 24 {
-            member.person.name.split_whitespace().next().unwrap_or_default()
-        } else {
-            &member.person.name
-        };
-        let description = fill()
-            .gap_1()
-            .child(
-                row()
-                    .gap_2()
-                    .child(icon("volume-2", 18., p.accent))
-                    .child(bold(self.name(&room.id).to_string(), 16., p.fg).truncate())
-                    .child(live(t.live)),
-            )
-            .child(self.hint(t.watch_hint.replace("{}", host)).truncate());
-        Some(
-            row()
-                .mx(px(if compact { 12. } else { 24. }))
-                .p_3()
-                .gap_3()
-                .rounded(px(18.))
-                .bg(rgb(p.panel))
-                .flex_none()
-                .when(compact, |d| d.flex_col().items_stretch())
-                .child(description.when(compact, |d| d.flex_none()))
-                .child(row().gap_3().justify_between().child(faces).child(action)),
-        )
+                } else if s.call.is_none() && s.room(&id).is_some_and(|r| r.permissions.join_call) {
+                    s.watch_user = Some((id.clone(), user.clone()));
+                }
+                s.join_voice(id.clone(), w, cx)
+            })
+            .child(live(self.t.live));
+        self.with_tip(button, tip.into())
     }
     pub(super) fn call_page(&self, cx: &App) -> Div {
         let Some(c) = &self.call else { return div() };
@@ -907,10 +906,8 @@ impl Salve {
                 .child(label(
                     if let (true, CallClock::Started(start)) = (ready(c), &self.call_clock) {
                         duration(self.platform.now_ms().saturating_sub(*start).max(0) as u64)
-                    } else if compact && c.phase == CallPhase::Connected {
-                        t.voice_starting.to_owned()
                     } else {
-                        self.phase(c).to_owned()
+                        self.voice_phase(c, compact).to_owned()
                     },
                     13.,
                     p.sub,
@@ -980,7 +977,8 @@ impl Salve {
             if let Some(problem) = problem {
                 let ic = match problem {
                     FailureKind::CameraDenied => "video-off",
-                    FailureKind::MicrophoneDenied => "mic-off",
+                    FailureKind::MicrophoneDenied | FailureKind::DeviceNotFound => "mic-off",
+                    FailureKind::MicrophoneProcessingUnavailable => "audio-lines",
                     FailureKind::CaptureDenied | FailureKind::ShareSourceClosed | FailureKind::ShareLost => {
                         "monitor-x"
                     }
@@ -994,7 +992,9 @@ impl Salve {
                     FailureKind::CameraDenied => {
                         Some(self.btn("video", t.retry, send(Command::SetCamera(true))))
                     }
-                    FailureKind::MicrophoneDenied => {
+                    FailureKind::MicrophoneDenied | FailureKind::DeviceNotFound | FailureKind::Unexpected
+                        if !self.talk.enabled && voice_state(c) == VoiceState::MicUnavailable =>
+                    {
                         Some(self.btn("mic", t.retry, send(Command::SetMicrophone(true))))
                     }
                     FailureKind::ShareLost if transport_ready(c) => {
@@ -1087,17 +1087,19 @@ impl Salve {
                 )
             }
         }
-        let waiting = !ready(c) || denied(c);
-        if waiting || self.desk.ready_until > 0 {
-            let reconnecting_server = c.phase == CallPhase::Reconnecting
-                && c.problem.as_ref().is_some_and(|f| f.kind == FailureKind::ServerUnavailable);
-            let color = if waiting { p.accent } else { p.ok };
-            let status = if waiting {
-                t.voice_silent
+        // The participant tile already explains progress. Avoid a second, contradictory mic banner.
+        let reconnecting_server = c.phase == CallPhase::Reconnecting
+            && c.problem.as_ref().is_some_and(|f| f.kind == FailureKind::ServerUnavailable);
+        let connected = voice_state(c) == VoiceState::Connected;
+        if reconnecting_server || connected && self.desk.ready_until > 0 {
+            let (symbol, status, color) = if reconnecting_server {
+                ("clock", t.server_reconnect, p.accent)
+            } else if self.talk.enabled && !c.deafened && !c.microphone {
+                ("mic", if compact { t.hold_mic_short } else { t.hold_mic }, p.sub)
             } else if c.microphone {
-                t.voice_ready
+                ("mic", if self.talk.enabled { t.release_mic } else { t.voice_ready }, p.ok)
             } else {
-                t.voice_muted
+                ("mic-off", t.voice_muted, p.sub)
             };
             main = main.child(
                 center()
@@ -1106,29 +1108,25 @@ impl Salve {
                     .gap_2()
                     .px_3()
                     .py_2()
-                    .bg(rgb(if waiting { p.tint } else { p.panel }))
-                    .child(icon(if waiting || !c.microphone { "mic-off" } else { "mic" }, 20., color))
-                    .when(waiting && !compact, |d| {
-                        d.child(bold(
-                            if reconnecting_server { t.server_reconnect } else { self.phase(c) },
-                            15.,
-                            color,
-                        ))
-                    })
-                    .child(bold(status, 15., if waiting { p.fg } else { color })),
+                    .bg(rgb(p.panel))
+                    .child(icon(symbol, 20., color))
+                    .child(bold(status, 15., color).text_center()),
             );
         }
         let pad = if compact { 10. } else { 24. };
-        // O contrato reserva o índice zero para o aparelho local. Na grade ele aparece por último.
+        // The API reserves index zero for this device. Show it last in the grid.
         let tile = |position: usize, strip| {
             let i = (position + 1) % c.participants.len();
             self.tile(i, &c.participants[i], strip)
         };
         let mut stage = fill().px(px(pad));
         if !ready(c) && c.participants.is_empty() {
-            stage = stage.items_center().justify_center().child(self.title(self.phase(c), 20.));
+            stage = stage
+                .items_center()
+                .justify_center()
+                .child(self.title(self.voice_phase(c, false), 20.).text_center());
         } else if let Some(track) = track.filter(|_| transport_ready(c)) {
-            // Uma tela estática pode ficar sem novos quadros por muito tempo.
+            // A static screen may produce no new frames for a long time.
             let playing = self.video.output.size(track).is_some()
                 && (self.video.output.method() == VideoMethod::Overlay
                     || self.video.frames.contains_key(track));
@@ -1148,8 +1146,15 @@ impl Salve {
                 .flex_none()
                 .gap_2()
                 .when_some(owner, |d, (_, v)| {
-                    d.child(self.face(&v.person, 32.))
-                        .child(bold(t.screen_of.replace("{}", &v.person.name), 15., p.fg).truncate())
+                    let name = self.participant_name(v, &v.person.name);
+                    let title = if self.small() { name } else { t.screen_of.replace("{}", &name) };
+                    d.when(self.width >= 360., |d| {
+                        d.child(
+                            self.person_button(&v.person, "presenter".into())
+                                .child(self.face(&v.person, 32.)),
+                        )
+                    })
+                    .child(bold(title, 15., p.fg).min_w_0().truncate())
                 })
                 .when(self.preview, |d| d.child(bold(t.you, 14., p.fg)))
                 .when(playing, |d| d.child(live(t.live)))
@@ -1178,29 +1183,23 @@ impl Salve {
                 }
             }
             stage = stage.child(info).child(
-                fill()
-                    .overflow_hidden()
-                    .on_mouse_down(
-                        gpui_kit::MouseButton::Right,
-                        context_menu(self.weak.clone(), Dialog::Stage),
-                    )
-                    .child(if playing {
-                        self.video.view(track, 18., false)
-                    } else {
-                        let slow = self
-                            .video
-                            .last_video
-                            .get(track)
-                            .is_some_and(|start| self.platform.now_ms().saturating_sub(*start) >= 8000);
-                        center()
-                            .size_full()
-                            .flex_col()
-                            .gap_3()
-                            .bg(rgb(p.side))
-                            .rounded(px(18.))
-                            .child(icon("monitor-play", 42., p.accent))
-                            .child(bold(if slow { t.share_slow } else { t.share_loading }, 16., p.fg))
-                    }),
+                fill().overflow_hidden().context_actions(self, Dialog::Stage).child(if playing {
+                    self.video.view(track, 18., false)
+                } else {
+                    let slow = self
+                        .video
+                        .last_video
+                        .get(track)
+                        .is_some_and(|start| self.platform.now_ms().saturating_sub(*start) >= 8000);
+                    center()
+                        .size_full()
+                        .flex_col()
+                        .gap_3()
+                        .bg(rgb(p.side))
+                        .rounded(px(18.))
+                        .child(icon("monitor-play", 42., p.accent))
+                        .child(bold(if slow { t.share_slow } else { t.share_loading }, 16., p.fg))
+                }),
             );
             if !stacked && !self.expanded && self.height > 600. {
                 stage = stage.child(
@@ -1318,16 +1317,13 @@ impl Salve {
             v.person.name.as_ref()
         };
         let mut d = center()
-            .on_mouse_down(
-                gpui_kit::MouseButton::Right,
-                context_menu(
-                    self.weak.clone(),
-                    if v.me {
-                        Dialog::CallOptions
-                    } else {
-                        Dialog::Volume(v.person.id.clone(), v.device.clone())
-                    },
-                ),
+            .context_actions(
+                self,
+                if v.me {
+                    Dialog::CallOptions
+                } else {
+                    Dialog::Volume(v.person.id.clone(), v.device.clone())
+                },
             )
             .relative()
             .flex_1()
@@ -1353,14 +1349,18 @@ impl Salve {
                 },
             ));
         let state = if v.me {
-            self.call
-                .as_deref()
-                .filter(|c| !ready(c))
-                .map(|_| ("mic-off", p.bad, if self.small() { t.voice_off } else { t.voice_silent }))
+            self.call.as_deref().filter(|c| !ready(c)).map(|call| {
+                let (symbol, color) = if voice_state(call) == VoiceState::MicUnavailable {
+                    ("mic-off", p.bad)
+                } else {
+                    ("clock", p.accent)
+                };
+                (symbol, color, self.voice_phase(call, false))
+            })
         } else {
             match peer_state(v, self.call.as_deref().is_some_and(transport_ready)) {
                 PeerState::Loading => Some(("clock", p.sub, t.waiting_peer)),
-                PeerState::Joining => Some(("clock", p.accent, t.voice_wait)),
+                PeerState::Joining => Some(("clock", p.accent, t.joining_room)),
                 PeerState::Disconnected => Some(("wifi-off", p.bad, t.disconnected)),
                 PeerState::Present => None,
             }
@@ -1727,6 +1727,34 @@ mod tests {
             assert_eq!(voice_transition(&mut pending, Some(&active), Some(&active)), (false, None));
         }
     }
+    #[test]
+    fn connection_mic_setup_permission_and_mute_are_distinct() {
+        let mut call = active_call();
+        call.phase = CallPhase::Connecting;
+        Arc::make_mut(&mut call.participants)[0].microphone = None;
+        assert_eq!(voice_state(&call), VoiceState::Connecting);
+        call.phase = CallPhase::Ringing;
+        assert_eq!(voice_state(&call), VoiceState::Calling);
+        call.phase = CallPhase::Reconnecting;
+        assert_eq!(voice_state(&call), VoiceState::Reconnecting);
+        call.phase = CallPhase::Connected;
+        assert_eq!(voice_state(&call), VoiceState::OpeningMic);
+        assert!(matches!(toggle_microphone(&call), Command::SetMicrophone(false)));
+        call.microphone = false;
+        Arc::make_mut(&mut call.participants)[0].microphone = Some(false);
+        assert_eq!(voice_state(&call), VoiceState::Connected);
+        call.problem = Some(Failure::new(FailureKind::MicrophoneDenied, "test"));
+        assert_eq!(voice_state(&call), VoiceState::MicUnavailable);
+        assert!(matches!(toggle_microphone(&call), Command::SetMicrophone(true)));
+        call.microphone = true;
+        call.problem = Some(Failure::new(FailureKind::DeviceNotFound, "lost device"));
+        assert!(matches!(toggle_microphone(&call), Command::SetMicrophone(true)));
+        Arc::make_mut(&mut call.participants)[0].microphone = Some(true);
+        assert!(matches!(toggle_microphone(&call), Command::SetMicrophone(false)));
+        call.participants = Arc::default();
+        assert_eq!(voice_state(&call), VoiceState::Connecting);
+    }
+
     #[test]
     fn cancelling_during_join_never_plays_a_connection_sound() {
         let mut waiting = active_call();

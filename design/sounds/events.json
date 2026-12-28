@@ -1,0 +1,62 @@
+{
+  "message": {
+    "duration_ms": 440,
+    "peak_dbfs": -12,
+    "repeat": false
+  },
+  "microphone-on": {
+    "duration_ms": 210,
+    "peak_dbfs": -17,
+    "repeat": false
+  },
+  "microphone-off": {
+    "duration_ms": 245,
+    "peak_dbfs": -17,
+    "repeat": false
+  },
+  "join-room": {
+    "duration_ms": 625,
+    "peak_dbfs": -14,
+    "repeat": false
+  },
+  "leave-room": {
+    "duration_ms": 690,
+    "peak_dbfs": -14,
+    "repeat": false
+  },
+  "share-started": {
+    "duration_ms": 860,
+    "peak_dbfs": -13,
+    "repeat": false
+  },
+  "share-ended": {
+    "duration_ms": 905,
+    "peak_dbfs": -13,
+    "repeat": false
+  },
+  "calling": {
+    "duration_ms": 3200,
+    "peak_dbfs": -16,
+    "repeat": true
+  },
+  "incoming-call": {
+    "duration_ms": 4000,
+    "peak_dbfs": -9,
+    "repeat": true
+  },
+  "deafened": {
+    "duration_ms": 340,
+    "peak_dbfs": -16,
+    "repeat": false
+  },
+  "undeafened": {
+    "duration_ms": 325,
+    "peak_dbfs": -16,
+    "repeat": false
+  },
+  "disconnected": {
+    "duration_ms": 570,
+    "peak_dbfs": -13,
+    "repeat": false
+  }
+}

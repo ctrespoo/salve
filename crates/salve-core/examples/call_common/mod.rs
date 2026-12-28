@@ -1,5 +1,5 @@
-//! Roteiro dos clientes de teste de chamadas (`tests/calls/run.mjs`): linhas entram, linhas JSON
-//! saem. Fala com o núcleo só pelo contrato de `salve-api`.
+//! Call test protocol for `tests/calls/run.mjs`. Read commands one line at a time and write
+//! newline-delimited JSON. All interactions with the core go through `salve-api`.
 
 use salve_api::*;
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ pub struct Client {
     next: u64,
     server: String,
     call: Option<Arc<Call>>,
-    /// Último quadro visto de cada vídeo.
+    /// Last frame seen for each video.
     frames: HashMap<TrackId, u64>,
     seen: HashSet<MessageId>,
     rooms: String,
@@ -88,7 +88,7 @@ impl Client {
         self.connected.backend.send(RequestId(self.next), command);
     }
 
-    /// Executa uma linha. A resposta chega como `{"e":"done","id":n}` na ordem dos pedidos.
+    /// Execute a command. Responses arrive in request order as `{"e":"done","id":n}`.
     pub fn command(&mut self, line: &str) {
         let words: Vec<&str> = line.split_whitespace().collect();
         let on = |word: &str| word == "on";
@@ -105,9 +105,11 @@ impl Client {
                 avatar: None,
                 invite: invited.iter().map(|user| UserId::new(*user)).collect(),
             },
-            ["community", name] => {
-                Command::CreateCommunity { name: (*name).into(), avatar: None, with_default_channels: true }
-            }
+            ["community", name] => Command::CreateCommunity {
+                name: (*name).into(),
+                avatar: None,
+                default_channels: Some(Default::default()),
+            },
             ["dm", user] => Command::StartDirect(UserId::new(*user)),
             ["invite", id, user] => Command::Invite { room: room(id), users: vec![UserId::new(*user)] },
             ["accept", id] => Command::Join(room(id)),
@@ -125,6 +127,11 @@ impl Client {
             ["signout"] => Command::SignOut,
             ["decline", id] => Command::DeclineCall(room(id)),
             ["mic", value] => Command::SetMicrophone(on(value)),
+            ["filters", echo, noise] => Command::SetMicrophoneProcessing(salve_api::MicrophoneProcessing {
+                echo_cancellation: on(echo),
+                noise_suppression: on(noise),
+            }),
+            ["talk", id, value] => Command::PushToTalk { room: room(id), pressed: on(value) },
             ["deafen", value] => Command::SetDeafened(on(value)),
             ["volume", user, percent] => Command::SetParticipantVolume {
                 user: UserId::new(*user),
@@ -155,7 +162,7 @@ impl Client {
         self.send(command);
     }
 
-    /// Eventos desde a última chamada. Também olha os quadros de vídeo recebidos.
+    /// Collect events since the last call and inspect incoming video frames.
     pub fn poll(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
         while let Ok(event) = self.connected.events.try_recv() {
@@ -261,16 +268,21 @@ impl Client {
         let Some(call) = &self.call else { return };
         let cameras = call.participants.iter().filter_map(|p| p.camera.as_ref()).map(|t| ("camera", t));
         let screens = call.participants.iter().filter_map(|p| p.share.as_ref()).map(|s| ("screen", &s.track));
-        for (kind, track) in cameras.chain(screens) {
+        let preview = match &call.share {
+            ShareState::On { preview, .. } => preview.as_ref().map(|t| ("preview", t)),
+            ShareState::Starting | ShareState::Interrupted | ShareState::Off => None,
+        };
+        for (kind, track) in cameras.chain(screens).chain(preview) {
             let Some(frame) = video.latest_frame(track) else { continue };
-            // Um aviso a cada dez quadros novos basta para o roteiro.
+            // Reporting every tenth new frame is sufficient for this test.
             let last = self.frames.get(track).copied().unwrap_or(0);
-            if frame.sequence < last + 10 && last != 0 {
+            if frame.sequence == last || (kind != "preview" && frame.sequence < last + 10 && last != 0) {
                 continue;
             }
             self.frames.insert(track.clone(), frame.sequence);
             let middle = ((frame.height / 2 * frame.width + frame.width / 2) * 4) as usize;
             let rgb = [frame.bgra[middle + 2], frame.bgra[middle + 1], frame.bgra[middle]];
+            let marker = middle + frame.width as usize;
             out.push(json!({
                 "e": "frame",
                 "who": name(call, track),
@@ -278,6 +290,7 @@ impl Client {
                 "width": frame.width,
                 "height": frame.height,
                 "sequence": frame.sequence,
+                "marker_blue": frame.bgra.get(marker),
                 "rgb": rgb,
             }));
         }

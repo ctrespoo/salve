@@ -1,24 +1,28 @@
-//! Motor do Windows: um fio próprio com tokio roda o SDK do LiveKit; captura e reprodução de áudio,
-//! câmera e tela ficam em fios dedicados.
+//! Run the Windows LiveKit SDK on a dedicated Tokio thread with separate workers for audio input and
+//! output, camera and screen capture.
 
 mod actor;
 mod audio;
 mod camera;
 mod loopback;
 mod mixer;
+mod processing;
+pub use processing::VoiceDenoiser;
 mod screen;
 mod video;
+mod voice;
 
 use crate::{CallEngine, Connect, ConnectionId, EngineEvent, EngineEvents, ParticipantId};
 use actor::Msg;
 use futures_channel::mpsc;
-use salve_api::{MediaDeviceId, ShareAudio, ShareSourceId, TrackId, VideoOutput};
+use salve_api::{MediaDeviceId, MicrophoneProcessing, ShareAudio, ShareSourceId, TrackId, VideoOutput};
 use std::{rc::Rc, sync::Arc, thread::JoinHandle};
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-/// Motor de chamadas do Windows. Pode ser movido entre fios.
+/// Windows call engine. Safe to move between threads.
 pub struct Engine {
     commands: UnboundedSender<Msg>,
+    mic: audio::MicGate,
     frames: Arc<video::Frames>,
     thread: Option<JoinHandle<()>>,
 }
@@ -33,26 +37,27 @@ impl Engine {
         let thread = std::thread::Builder::new()
             .name("salve-calls".into())
             .spawn(move || actor::run(inbox, loopback, events, actor_frames))
-            .map_err(|error| log::error!("não foi possível criar o fio das chamadas: {error}"))
+            .map_err(|error| log::error!(error:? = error; "Could not create call thread"))
             .ok();
-        (Self { commands, frames, thread }, receiver)
+        (Self { commands, mic: audio::MicGate::default(), frames, thread }, receiver)
     }
 
     fn post(&self, message: Msg) {
-        // Só falha se o fio do motor morreu; não há a quem avisar além do registro.
+        // Only fails if the engine thread has exited. Record the error locally.
         if self.commands.send(message).is_err() {
-            log::error!("o motor de chamadas não está mais rodando");
+            log::error!("Call engine is no longer running");
         }
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.mic.mute();
         self.post(Msg::Shutdown);
         if let Some(thread) = self.thread.take()
             && thread.join().is_err()
         {
-            log::error!("o fio das chamadas terminou com pânico");
+            log::error!("Call thread panicked");
         }
     }
 }
@@ -65,6 +70,7 @@ impl CallEngine for Engine {
         self.post(Msg::Disconnect(connection.clone()));
     }
     fn leave(&self) {
+        self.mic.mute();
         self.post(Msg::Leave);
     }
     fn set_key(&self, participant: &ParticipantId, index: u8, key: &[u8]) {
@@ -74,7 +80,16 @@ impl CallEngine for Engine {
         self.post(Msg::UseSenderKey(index));
     }
     fn set_microphone(&self, on: bool) {
-        self.post(Msg::Microphone(on));
+        let permit = if on {
+            Some(self.mic.permit())
+        } else {
+            self.mic.mute();
+            None
+        };
+        self.post(Msg::Microphone(permit));
+    }
+    fn set_microphone_processing(&self, options: MicrophoneProcessing) {
+        self.post(Msg::Processing(options));
     }
     fn set_camera(&self, on: bool) {
         self.post(Msg::Camera(on));

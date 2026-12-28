@@ -1,18 +1,18 @@
-//! Quanto a tela de abertura espera pela atualização.
+//! How long the splash screen waits for an update.
 
 use salve_api::UpdateState;
 use std::{sync::Arc, time::Duration};
 
-/// Prazos da abertura e intervalo da verificação periódica.
+/// Startup timeouts and periodic update interval.
 #[derive(Clone, Copy, Debug)]
 pub struct Timing {
-    /// Resposta do feed na abertura.
+    /// Feed response timeout on startup.
     pub check: Duration,
-    /// Teto da abertura, com o download.
+    /// Total startup wait, including downloads.
     pub total: Duration,
-    /// Tempo sem nenhum byte durante o download.
+    /// Maximum time without a new byte while downloading.
     pub stall: Duration,
-    /// Intervalo entre verificações com o aplicativo aberto.
+    /// Interval between checks while the app is running.
     pub period: Duration,
 }
 
@@ -27,7 +27,7 @@ impl Default for Timing {
     }
 }
 
-/// O que a tela de abertura mostra.
+/// State displayed on the splash screen.
 #[derive(Clone, Debug, PartialEq)]
 pub enum StartupStep {
     Checking,
@@ -35,14 +35,14 @@ pub enum StartupStep {
         version: Arc<str>,
         percent: u8,
     },
-    /// Atualização pronta: chame `restart_and_apply`.
+    /// The update is ready. Call `restart_and_apply`.
     Restarting,
-    /// Abra a janela principal. O que faltar baixar continua em segundo plano.
+    /// Open the main window. Any outstanding downloads continue in the background.
     Done,
 }
 
-/// `idle` é o tempo sem progresso; `attempted` é a última versão que se tentou aplicar, para uma
-/// instalação que falha não reiniciar em laço.
+/// `idle` measures time since progress. `attempted` records the last attempted version to prevent restart
+/// loops after failed installations.
 pub(crate) fn decide(
     state: &UpdateState,
     elapsed: Duration,

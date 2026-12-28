@@ -1,4 +1,4 @@
-# SFU que recebe a mídia. Roda no Windows porque o UDP não atravessa as portas publicadas do wslc.
+# Run the media SFU on Windows when published wslc ports cannot carry UDP.
 port: 17980
 bind_addresses: [127.0.0.1]
 rtc:

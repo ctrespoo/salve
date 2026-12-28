@@ -1,4 +1,4 @@
-//! Gravação de voz do microfone para Ogg/Opus.
+//! Record voice from the microphone as Ogg/Opus.
 
 use crate::opus::{OpusError, SAMPLE_RATE, VoiceEncoder};
 use futures_channel::oneshot;
@@ -17,24 +17,24 @@ use std::{
 };
 
 const WAVEFORM_BARS: usize = 100;
-/// Trinta minutos: depois disso o que chega é descartado.
+/// Discard incoming samples after 30 minutes.
 const MAX_SAMPLES: u64 = SAMPLE_RATE as u64 * 60 * 30;
 
 #[derive(Default)]
 struct Meter {
-    /// Amplitude atual como bits de `f32`.
+    /// Current amplitude stored as `f32` bits.
     level: AtomicU32,
     elapsed_ms: AtomicU64,
     paused: AtomicBool,
 }
 
-/// O que chega à thread do codificador, na ordem.
+/// Messages sent to the encoder thread in order.
 enum Input {
     Block(Vec<f32>),
     Preview(oneshot::Sender<Result<Encoded, OpusError>>),
 }
 
-/// Reamostra o que o dispositivo entrega para 48 kHz, por interpolação linear.
+/// Resample device input to 48 kHz with linear interpolation.
 struct Resampler {
     step: f64,
     position: f64,
@@ -46,7 +46,7 @@ impl Resampler {
         Self { step: f64::from(from) / f64::from(SAMPLE_RATE), position: 0.0, previous: 0.0 }
     }
 
-    /// `position` é relativa à amostra anterior ao bloco atual.
+    /// `position` is relative to the sample immediately preceding this block.
     fn push(&mut self, input: &[f32], output: &mut Vec<f32>) {
         output.clear();
         if input.is_empty() {
@@ -64,18 +64,18 @@ impl Resampler {
     }
 }
 
-/// A gravação pronta para enviar, quando o codificador responder.
+/// The recording is ready to send when the encoder replies.
 async fn recording(encoded: oneshot::Receiver<Result<Encoded, OpusError>>) -> Result<Recording, Failure> {
     let encoded = encoded
         .await
-        .map_err(|_| Failure::new(FailureKind::Unexpected, "o codificador de voz parou"))?
+        .map_err(|_| Failure::new(FailureKind::Unexpected, "Voice encoder stopped"))?
         .map_err(|error| Failure::new(FailureKind::Unexpected, error.to_string()))?;
     if encoded.samples == 0 {
-        return Err(Failure::new(FailureKind::DeviceNotFound, "o microfone não entregou áudio"));
+        return Err(Failure::new(FailureKind::DeviceNotFound, "the microphone did not deliver audio"));
     }
     Ok(Recording {
         audio: Upload {
-            file_name: "mensagem-de-voz.ogg".into(),
+            file_name: "voice.ogg".into(),
             mime: "audio/ogg".into(),
             bytes: encoded.bytes.into(),
         },
@@ -84,7 +84,7 @@ async fn recording(encoded: oneshot::Receiver<Result<Encoded, OpusError>>) -> Re
     })
 }
 
-/// Resume os picos de cada quadro em no máximo 100 barras de 0 a 255.
+/// Reduce frame peaks to at most 100 bars in the range 0–255.
 fn waveform(peaks: &[f32]) -> Vec<u8> {
     let bars = peaks.len().min(WAVEFORM_BARS);
     (0..bars)
@@ -102,8 +102,13 @@ struct Encoded {
     peaks: Vec<f32>,
 }
 
-fn encode(inputs: mpsc::Receiver<Input>, rate: u32, meter: &Meter) -> Result<Encoded, OpusError> {
-    let mut encoder = VoiceEncoder::new()?;
+fn encode(
+    inputs: mpsc::Receiver<Input>,
+    rate: u32,
+    meter: &Meter,
+    suppress_noise: bool,
+) -> Result<Encoded, OpusError> {
+    let mut encoder = VoiceEncoder::new(suppress_noise)?;
     let mut resampler = Resampler::new(rate);
     let (mut resampled, mut peaks) = (Vec::new(), Vec::new());
     let mut samples = 0u64;
@@ -117,7 +122,7 @@ fn encode(inputs: mpsc::Receiver<Input>, rate: u32, meter: &Meter) -> Result<Enc
                     heard.push(peak);
                 }
                 let preview = encoder.preview().map(|bytes| Encoded { bytes, samples, peaks: heard });
-                // Quem pediu pode ter desistido de ouvir.
+                // The user may have stopped listening to the preview.
                 let _ = reply.send(preview);
                 continue;
             }
@@ -144,7 +149,7 @@ fn encode(inputs: mpsc::Receiver<Input>, rate: u32, meter: &Meter) -> Result<Enc
     Ok(Encoded { bytes: encoder.finish()?, samples, peaks })
 }
 
-/// Entrega ao codificador o bloco em mono e atualiza o medidor.
+/// Feed a mono block to the encoder and update the level meter.
 fn capture<T: SizedSample>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
@@ -158,7 +163,7 @@ where
     device.build_input_stream(
         config,
         move |data: &[T], _| {
-            // Uma pausa ainda pode entregar o que estava no buffer do aparelho.
+            // Pausing can still deliver samples already in the device buffer.
             if meter.paused.load(Ordering::Relaxed) {
                 return;
             }
@@ -168,17 +173,17 @@ where
                 .collect();
             let peak = mono.iter().fold(0.0f32, |peak, s| peak.max(s.abs())).min(1.0);
             meter.level.store(peak.to_bits(), Ordering::Relaxed);
-            // O receptor só some quando a gravação termina.
+            // The receiver disappears only when recording ends.
             let _ = blocks.send(Input::Block(mono));
         },
-        |error| log::warn!("microfone: {error}"),
+        |error| log::warn!(error:? = error; "Microphone capture failed"),
         None,
     )
 }
 
 fn device_failure(detail: impl std::fmt::Display) -> Failure {
     let detail = detail.to_string();
-    // O Windows responde "acesso negado" quando o microfone está bloqueado na privacidade.
+    // Windows reports access denied when privacy settings block the microphone.
     let denied = detail.contains("0x80070005") || detail.to_lowercase().contains("denied");
     let kind = if denied { FailureKind::MicrophoneDenied } else { FailureKind::DeviceNotFound };
     Failure::new(kind, detail)
@@ -192,10 +197,10 @@ pub struct MicRecorder {
 }
 
 impl MicRecorder {
-    pub fn start() -> Result<Self, Failure> {
+    pub fn start(suppress_noise: bool) -> Result<Self, Failure> {
         let device = cpal::default_host()
             .default_input_device()
-            .ok_or_else(|| Failure::new(FailureKind::DeviceNotFound, "nenhum microfone"))?;
+            .ok_or_else(|| Failure::new(FailureKind::DeviceNotFound, "No microphone available"))?;
         let supported = device.default_input_config().map_err(device_failure)?;
         let config = supported.config();
         let meter = Arc::new(Meter::default());
@@ -204,10 +209,10 @@ impl MicRecorder {
         let rate = config.sample_rate;
         let worker = Arc::clone(&meter);
         thread::Builder::new()
-            .name("salve-voz".into())
+            .name("salve-voice".into())
             .spawn(move || {
-                // Ninguém espera o resultado de uma gravação cancelada.
-                let _ = done.send(encode(received, rate, &worker));
+                // No one waits for output from a cancelled recording.
+                let _ = done.send(encode(received, rate, &worker, suppress_noise));
             })
             .map_err(|error| Failure::new(FailureKind::Unexpected, error.to_string()))?;
         let meter_in = Arc::clone(&meter);
@@ -218,10 +223,7 @@ impl MicRecorder {
             SampleFormat::I32 => capture::<i32>(&device, &config, blocks, meter_in),
             SampleFormat::U16 => capture::<u16>(&device, &config, blocks, meter_in),
             other => {
-                return Err(Failure::new(
-                    FailureKind::DeviceNotFound,
-                    format!("formato {other} não suportado"),
-                ));
+                return Err(Failure::new(FailureKind::DeviceNotFound, format!("unsupported format {other}")));
             }
         }
         .map_err(device_failure)?;
@@ -246,29 +248,30 @@ impl Recorder for MicRecorder {
     fn pause(&self) {
         self.meter.paused.store(true, Ordering::Relaxed);
         self.meter.level.store(0, Ordering::Relaxed);
-        // Parar o aparelho apaga o aviso de microfone em uso do Windows.
+        // Stopping the device clears the Windows microphone activity indicator.
         if let Err(error) = self.stream.pause() {
-            log::warn!("o microfone não pausou: {error}");
+            log::warn!(error:? = error; "Could not pause microphone");
         }
     }
 
     fn resume(&self) {
         match self.stream.play() {
             Ok(()) => self.meter.paused.store(false, Ordering::Relaxed),
-            Err(error) => log::warn!("a gravação não continuou: {error}"),
+            Err(error) => log::warn!(error:? = error; "Could not resume recording"),
         }
     }
 
     fn preview(&self) -> LocalFuture<Result<Recording, Failure>> {
         let (reply, preview) = oneshot::channel();
-        // Sem o codificador a resposta é descartada e a espera falha.
+        // If the encoder exits, the reply sender drops and the wait fails.
         let _ = self.inputs.send(Input::Preview(reply));
         Box::pin(recording(preview))
     }
 
     fn finish(self: Box<Self>) -> LocalFuture<Result<Recording, Failure>> {
         let Self { stream, inputs, encoded, .. } = *self;
-        // Fechar a captura e este remetente encerra o canal, e o codificador termina o arquivo.
+        // Stopping capture and dropping this sender closes the channel so the encoder can finalize the
+        // file.
         drop((stream, inputs));
         Box::pin(recording(encoded))
     }
@@ -304,7 +307,7 @@ mod tests {
             blocks.send(input).unwrap();
         }
         drop(blocks);
-        let whole = encode(inputs, 48_000, &meter).unwrap();
+        let whole = encode(inputs, 48_000, &meter, true).unwrap();
         let so_far = futures_util::FutureExt::now_or_never(preview).unwrap().unwrap().unwrap();
         assert_eq!((so_far.samples, whole.samples), (48_000, 96_000));
         assert!(crate::opus::is_ogg_opus(&so_far.bytes));

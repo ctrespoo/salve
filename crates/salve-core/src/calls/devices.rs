@@ -1,5 +1,5 @@
-//! Aparelhos de áudio e vídeo escolhidos, lembrados entre aberturas. Ficam no cofre por ser o único
-//! armazenamento que o núcleo tem nas duas plataformas; sobrevivem à saída da conta.
+//! Persist audio and video device choices across launches. The vault is the only store the core shares
+//! across platforms. These settings survive sign-out.
 
 use crate::{CallEngineHandle, SecretStore};
 use salve_api::MediaDeviceId;
@@ -15,9 +15,11 @@ pub(super) struct Selected {
 }
 
 impl Selected {
-    /// Uma preferência ilegível só volta ao padrão do sistema.
+    /// Fall back to the system default on an unreadable preference.
     pub(super) fn load(store: &dyn SecretStore) -> Self {
-        let json = store.get(KEY).inspect_err(|error| log::warn!("aparelhos não lidos: {error}"));
+        let json = store
+            .get(KEY)
+            .inspect_err(|error| log::warn!(error:? = error; "Could not load media device settings"));
         let json = json.ok().flatten();
         json.and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
     }
@@ -26,14 +28,14 @@ impl Selected {
         match serde_json::to_string(self) {
             Ok(json) => {
                 if let Err(error) = store.set(KEY, &json) {
-                    log::warn!("aparelhos não lembrados: {error}");
+                    log::warn!(error:? = error; "Could not save media device settings");
                 }
             }
-            Err(error) => log::warn!("aparelhos não lembrados: {error}"),
+            Err(error) => log::warn!(error:? = error; "Could not serialize media device settings"),
         }
     }
 
-    /// Entrega ao motor o que foi escolhido antes. Um aparelho que sumiu cai no padrão.
+    /// Restore previous choices in the engine, using defaults for missing devices.
     pub(super) fn apply(&self, engine: &CallEngineHandle) {
         let id = |name: &String| MediaDeviceId::new(name.as_str());
         if let Some(microphone) = &self.microphone {

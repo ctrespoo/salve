@@ -1,7 +1,7 @@
-//! Salve para Windows.
+//! Salve for Windows.
 
-// Sem console; os testes precisam dele.
-#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+// Keep the console for tests and the stdin driver.
+#![cfg_attr(all(windows, not(any(test, feature = "driver"))), windows_subsystem = "windows")]
 
 #[cfg(windows)]
 mod app;
@@ -26,9 +26,13 @@ mod recorder;
 #[cfg(windows)]
 mod settings;
 #[cfg(windows)]
+mod startup;
+#[cfg(windows)]
 mod stretch;
 #[cfg(windows)]
 mod system;
+#[cfg(windows)]
+mod tray;
 #[cfg(windows)]
 mod window;
 
@@ -39,5 +43,5 @@ fn main() {
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("O Salve para computador só existe no Windows por enquanto.");
+    eprintln!("The desktop client currently supports Windows only.");
 }

@@ -1,8 +1,8 @@
-//! Motor de mídia das chamadas: conexões com os SFUs LiveKit, chaves E2EE, captura, reprodução
-//! e vídeo. A sinalização MatrixRTC (membros, chaves, tokens) fica em quem usa este crate.
+//! Media engine for LiveKit SFU connections, E2EE keys, capture, playback and video. The caller handles
+//! MatrixRTC signaling for membership, keys and tokens.
 //!
-//! Quem usa cria um [`Engine`] com [`Engine::new`], guarda o motor enquanto o aplicativo viver,
-//! envia pedidos pelos métodos de [`CallEngine`] e lê os [`EngineEvent`]s.
+//! Create an [`Engine`] with [`Engine::new`] and retain it for the application lifetime. Use [`CallEngine`]
+//! methods to send requests and observe [`EngineEvent`] for results.
 
 mod engine;
 #[cfg(windows)]
@@ -13,6 +13,6 @@ mod web;
 pub use engine::*;
 pub use futures_channel::mpsc::UnboundedReceiver as EngineEvents;
 #[cfg(windows)]
-pub use native::Engine;
+pub use native::{Engine, VoiceDenoiser};
 #[cfg(target_arch = "wasm32")]
 pub use web::{E2EE_WORKER_URL, Engine};

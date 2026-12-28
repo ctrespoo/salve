@@ -4,8 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
-# A conferência do feed (`feed`) é portável e usada pelo `xtask`; o atualizador é só do Windows.
+# The portable feed verifier is shared with xtask. Updating the app requires Windows.
 [dependencies]
 minisign-verify.workspace = true
 serde.workspace = true
@@ -22,6 +24,7 @@ velopack.workspace = true
 [dev-dependencies]
 log.workspace = true
 minisign.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

@@ -1,10 +1,10 @@
-//! Encontrar pessoas e abrir conversas privadas e grupos, cifrados desde a criação.
+//! Find people and start direct chats or groups with encryption enabled at creation.
 
 use crate::{
     actor::Ctx,
     error::{self, Result},
     manage::{self, parse_user},
-    presence,
+    rooms,
     session::Session,
 };
 use matrix_sdk::{
@@ -21,38 +21,42 @@ use matrix_sdk::{
 use salve_api::{Event, Failure, FailureKind, Outcome, Person, Presence, Profile, RoomId, Upload, UserId};
 use std::{collections::BTreeSet, rc::Rc, sync::Arc};
 
-/// Pessoa a partir do perfil público, sem contexto de sala.
-async fn profile_of(session: &Session, user: &SdkUserId) -> Result<Person> {
+/// Build the person's identity from a public profile outside a room.
+async fn profile_of(session: &Session, user: &SdkUserId) -> Result<(Person, salve_api::ProfileStyle)> {
     let profile = session.client.account().fetch_user_profile_of(user).await.map_err(error::sdk)?;
     let name = profile.get("displayname").and_then(|value| value.as_str());
     let avatar = profile.get("avatar_url").and_then(|value| value.as_str());
-    Ok(Person {
+    let person = Person {
         id: UserId::new(user.as_str()),
         name: name.unwrap_or_else(|| user.localpart()).into(),
         avatar: session.avatar_id(avatar.map(<&MxcUri>::from)),
-    })
+    };
+    Ok((person, crate::profile::parse(profile.get(crate::profile::FIELD))))
 }
 
 pub(crate) async fn load_profile(session: &Session, user: &UserId) -> Result<Outcome> {
     let user = parse_user(user)?;
-    let person = profile_of(session, &user).await?;
+    let (person, style) = profile_of(session, &user).await?;
     let identity = session.client.encryption().get_user_identity(&user).await;
     let mut shared = Vec::new();
     for room in session.client.joined_rooms() {
-        if room.is_space() {
-            continue;
-        }
-        let member = room.get_member(&user).await.ok().flatten();
+        // A profile click must not download every room's member list.
+        let member = room.get_member_no_sync(&user).await.ok().flatten();
         if member.is_some_and(|member| *member.membership() == MembershipState::Join) {
             shared.push(RoomId::new(room.room_id().as_str()));
         }
     }
-    // Com a presença desligada o provedor responde "offline" para todos.
-    let supported = session.own_user().is_ok_and(|me| session.presence.get(me) != Presence::Unknown);
-    let presence = if supported { presence::fetch(&session.client, &user).await } else { Presence::Unknown };
+    // Providers with presence disabled may report everyone as offline.
+    let (presence, status) = if !session.is_ignored(&user) {
+        session.presence.profile(&session.client, &user).await
+    } else {
+        (Presence::Unknown, None)
+    };
     Ok(Outcome::Profile(Profile {
         person,
+        style,
         presence,
+        status,
         ignored: session.client.is_user_ignored(&user).await,
         verified: identity.ok().flatten().is_some_and(|identity| identity.is_verified()),
         shared_rooms: shared.into(),
@@ -62,10 +66,10 @@ pub(crate) async fn load_profile(session: &Session, user: &UserId) -> Result<Out
 pub(crate) async fn set_ignored(session: &Rc<Session>, user: &UserId, ignored: bool) -> Result<Outcome> {
     let user = parse_user(user)?;
     if ignored && session.own_user()? == user {
-        return Err(Failure::new(FailureKind::PermissionDenied, "não dá para ignorar a própria conta"));
+        return Err(Failure::new(FailureKind::PermissionDenied, "You cannot ignore your own account"));
     }
-    // `ignore_user` do SDK parte da lista gravada, que só muda com o eco do servidor: dois pedidos
-    // seguidos perderiam o primeiro.
+    // The SDK's `ignore_user` reads a stored list that changes only after sync. Consecutive requests could
+    // lose the first change.
     let order = session.ignoring.lock().await;
     let mut list = session.ignored.borrow().clone();
     if ignored {
@@ -95,7 +99,7 @@ async fn publish_ignored(session: &Session) {
     let users = session.ignored.borrow().clone();
     let mut people = Vec::with_capacity(users.len());
     for user in users {
-        let person = profile_of(session, &user).await.unwrap_or_else(|_| Person {
+        let person = profile_of(session, &user).await.map(|(p, _)| p).unwrap_or_else(|_| Person {
             id: UserId::new(user.as_str()),
             name: user.localpart().into(),
             avatar: None,
@@ -105,7 +109,7 @@ async fn publish_ignored(session: &Session) {
     session.emit(Event::Ignored(people.into()));
 }
 
-/// Publica quem a conta ignora, inclusive mudanças feitas em outro aparelho.
+/// Publish ignored users, including changes from other devices.
 pub(crate) async fn watch_ignored(ctx: &Ctx, session: &Rc<Session>) {
     let mut changes = session.client.subscribe_to_ignore_user_list_changes();
     let stored = session.client.account().account_data::<IgnoredUserListEventContent>().await;
@@ -118,7 +122,7 @@ pub(crate) async fn watch_ignored(ctx: &Ctx, session: &Rc<Session>) {
         publish_ignored(&owner).await;
         while let Some(list) = changes.next().await {
             apply_ignored(&owner, list.into_iter().collect()).await;
-            // Só o eco do servidor: é com ele que o SDK esvazia as linhas do tempo.
+            // Wait for the server echo that triggers the SDK's timeline reset.
             owner.reload_timelines().await;
         }
     });
@@ -126,8 +130,14 @@ pub(crate) async fn watch_ignored(ctx: &Ctx, session: &Rc<Session>) {
 
 pub(crate) async fn find(session: &Session, query: &str) -> Result<Outcome> {
     let query = query.trim();
+    // A full ID works even on providers that restrict the public directory.
+    if let Ok(user) = SdkUserId::parse(query)
+        && let Ok((person, _)) = profile_of(session, &user).await
+    {
+        return Ok(Outcome::People(Arc::from([person])));
+    }
     let response = session.client.search_users(query, 20).await.map_err(error::http)?;
-    let mut people: Vec<Person> = response
+    let people: Vec<Person> = response
         .results
         .into_iter()
         .map(|user| Person {
@@ -136,25 +146,10 @@ pub(crate) async fn find(session: &Session, query: &str) -> Result<Outcome> {
             id: UserId::new(user.user_id.as_str()),
         })
         .collect();
-    // O diretório não lista todos: um identificador completo vale por si, se existir.
-    if let Ok(user) = SdkUserId::parse(query)
-        && !people.iter().any(|person| person.id.as_str() == user.as_str())
-        && let Ok(profile) = session.client.account().fetch_user_profile_of(&user).await
-    {
-        let name = profile.get("displayname").and_then(|value| value.as_str());
-        people.insert(
-            0,
-            Person {
-                id: UserId::new(user.as_str()),
-                name: name.unwrap_or_else(|| user.localpart()).into(),
-                avatar: None,
-            },
-        );
-    }
     Ok(Outcome::People(Arc::from(people)))
 }
 
-/// Pedido comum a conversas e grupos: cifrado e com chamadas liberadas para todos.
+/// Shared settings for direct and group chats. Enable encryption and allow anyone in the room to call.
 fn private_room(invite: Vec<OwnedUserId>) -> Result<create_room::v3::Request> {
     let mut request = create_room::v3::Request::new();
     request.invite = invite;
@@ -165,13 +160,16 @@ fn private_room(invite: Vec<OwnedUserId>) -> Result<create_room::v3::Request> {
 
 pub(crate) async fn start_direct(session: &Session, user: &UserId) -> Result<Outcome> {
     let user = parse_user(user)?;
+    if user == session.own_user()? {
+        return session.open_notes().await;
+    }
     let mut created = session.directs.lock().await;
     if let Some(room) = existing_direct(session, &user, created.get(&user)).await? {
         return Ok(Outcome::Room(RoomId::new(room.as_str())));
     }
     let mut request = private_room(vec![user.clone()])?;
     request.is_direct = true;
-    // Os dois com o mesmo poder, como em qualquer conversa privada.
+    // Give both participants equal power levels.
     request.preset = Some(RoomPreset::TrustedPrivateChat);
     let _creating = session.creating();
     let room = session.client.create_room(request).await.map_err(error::sdk)?;
@@ -181,8 +179,7 @@ pub(crate) async fn start_direct(session: &Session, user: &UserId) -> Result<Out
     Ok(Outcome::Room(RoomId::new(room.room_id().as_str())))
 }
 
-/// A conversa que já existe com esta pessoa: a ativa, a recém-criada ou a de um convite pendente
-/// em qualquer direção.
+/// Find an existing direct chat, including recently created rooms and pending invitations from either side.
 async fn existing_direct(
     session: &Session,
     user: &matrix_sdk::ruma::UserId,
@@ -190,19 +187,31 @@ async fn existing_direct(
 ) -> Result<Option<OwnedRoomId>> {
     let known = created.and_then(|id| session.client.get_room(id));
     for room in known.into_iter().chain(session.client.get_dm_rooms(user)) {
-        if room.state() != RoomState::Joined || room.is_space() || room.joined_members_count() > 2 {
+        if room.state() != RoomState::Joined || !rooms::one_to_one(&room) || crate::notes::owned(&room) {
             continue;
         }
-        // Quem recusou ou saiu volta a ser convidado, sem abrir uma segunda sala.
-        let member = room.get_member_no_sync(user).await.ok().flatten();
+        // Reinvite a peer who left or declined without creating another room.
+        let mut member = room.get_member_no_sync(user).await.map_err(error::sdk)?;
+        // Lazy sync can omit the requested person's membership. Confirm the
+        // identity of a second participant before opening an existing DM.
+        if room.active_members_count() >= 2 && member.is_none() {
+            member = room.get_member(user).await.map_err(error::sdk)?;
+        }
+        if room.active_members_count() >= 2
+            && member
+                .as_ref()
+                .is_none_or(|v| !matches!(v.membership(), MembershipState::Invite | MembershipState::Join))
+        {
+            continue;
+        }
         if member.is_some_and(|member| *member.membership() == MembershipState::Leave) {
             room.invite_user_by_id(user).await.map_err(error::sdk)?;
         }
         return Ok(Some(room.room_id().to_owned()));
     }
-    // A pessoa já convidou esta conta: aceitar o convite em vez de criar outra conversa.
+    // Accept an existing invitation from this person instead of creating another room.
     for room in session.client.invited_rooms() {
-        if room.is_space() || !room.is_direct().await.unwrap_or_default() {
+        if !rooms::one_to_one(&room) || !room.is_direct().await.unwrap_or_default() {
             continue;
         }
         let inviter = room.invite_details().await.ok().and_then(|invite| invite.inviter);

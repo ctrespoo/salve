@@ -1,5 +1,5 @@
-// Ponte entre o motor em Rust (src/web.rs) e o livekit-client. Pedidos entram por métodos
-// síncronos (para valer o gesto da pessoa); tudo que acontece volta como um JSON em onEvent.
+// Bridge between the Rust engine in src/web.rs and livekit-client. Methods are synchronous to preserve user
+// activation. Events return through onEvent as JSON.
 import {
   BaseKeyProvider,
   ConnectionErrorReason,
@@ -10,8 +10,10 @@ import {
   Track,
   createLocalScreenTracks,
 } from 'livekit-client';
+import { VoiceMeters } from './activity.js';
+import { Microphone } from './microphone.js';
 
-// Mesmo formato do Element Call: 32 bytes crus usados como material HKDF.
+// Same input format as Element Call. Pass 32 raw bytes of HKDF key material.
 class MatrixKeyProvider extends BaseKeyProvider {
   constructor() {
     super({ ratchetWindowSize: 10, keyringSize: 256 });
@@ -29,16 +31,16 @@ const SOURCES = {
   [Track.Source.ScreenShareAudio]: 'screenAudio',
 };
 
-// O token vai na URL de conexão; não pode sair em mensagens de erro.
+// Keep the connection URL out of errors because it includes the token.
 const detail = (error) =>
   `${error?.name ?? 'Error'}: ${error?.message ?? error}`.replace(/access_token=[^&\s"']+/g, 'access_token=..');
 
-// Aviso entre aparelhos do Salve, como em src/engine.rs.
+// Status message between Salve devices, matching src/engine.rs.
 const STATE_TOPIC = 'salve.state';
 
 const isScreen = (publication) => ['screen', 'screenAudio'].includes(SOURCES[publication.source]);
 
-// Em uma conexão cifrada, mídia em claro não é recebida: o SFU poderia forjá-la.
+// Reject unencrypted media on an encrypted connection. Otherwise the SFU could inject media.
 const trusted = (link, publication) => !link.encrypted || publication.isEncrypted;
 
 function failureKind(error, denied) {
@@ -53,6 +55,8 @@ export class Bridge {
     this.workerUrl = workerUrl;
     this.links = new Map();
     this.videos = new Map();
+    this.meters = new VoiceMeters();
+    this.processing = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
     this.selected = { audioinput: null, audiooutput: null, videoinput: null };
     this.senderIndex = 0;
     this.#reset();
@@ -83,7 +87,7 @@ export class Bridge {
     return [...this.links.values()].find((link) => link.publish && link.connected);
   }
 
-  // --- conexões ---
+  // Connections
 
   connect(id, url, token, publish, encrypted) {
     this.#drop(id, null);
@@ -95,12 +99,12 @@ export class Bridge {
       publishDefaults: { stopMicTrackOnMute: true },
       stopLocalTrackOnUnpublish: true,
     };
-    const link = { id, publish, encrypted, worker: null, connected: false };
+    const link = { id, publish, encrypted, worker: null, connected: false, meters: new Map() };
     try {
       if (encrypted) {
         link.worker = new Worker(this.workerUrl, { type: 'module' });
-        // Só a mídia: com `encryption` os dados também são cifrados, e o aviso de quem deixou de
-        // ouvir se perderia enquanto a chave não chega.
+        // Encrypt media only. Enabling `encryption` for data would also hide deafen notices until keys
+        // arrive.
         options.e2ee = { keyProvider: this.provider, worker: link.worker };
       }
       link.room = new Room(options);
@@ -109,18 +113,18 @@ export class Bridge {
       this.emit({ type: 'disconnected', connection: id, failure: detail(error), duplicate: false });
       return;
     }
-    // Um trabalhador que não carrega (404, CSP) deixaria a entrada esperando para sempre.
+    // A missing or blocked worker would otherwise leave join pending indefinitely.
     link.worker?.addEventListener('error', (event) => {
       if (this.links.get(id) !== link) return;
-      const failure = `trabalhador de E2EE: ${event.message || 'não carregou'}`;
+      const failure = `E2EE worker: ${event.message || 'failed to load'}`;
       if (link.connected) this.problem('unexpected', failure);
       else this.#drop(id, failure);
     });
     this.links.set(id, link);
     this.#listen(link);
     this.#join(link, url, token).catch((error) => {
-      // Um SFU que respondeu com recusa ou erro não é falta de internet. O navegador não mostra a
-      // resposta ao WebSocket: `WebSocket` quer dizer que o SFU atendeu a consulta feita em seguida.
+      // Distinguish service rejection from connectivity loss. The browser hides the WebSocket response.
+      // `WebSocket` means the SFU answered the follow-up probe.
       const status = error?.status ?? error?.context?.status;
       const refused = status >= 400 || error?.reason === ConnectionErrorReason.WebSocket;
       if (this.links.get(id) === link) this.#drop(id, detail(error), false, refused);
@@ -132,10 +136,10 @@ export class Bridge {
     await link.room.connect(url, token, { autoSubscribe: false });
     if (this.links.get(link.id) !== link) return link.room.disconnect();
     link.connected = true;
-    // Quem já está lá é anunciado antes: ninguém pode parecer ausente por um instante.
+    // Announce existing participants first to avoid briefly displaying an empty call.
     for (const participant of link.room.remoteParticipants.values()) this.#joined(link, participant);
     this.emit({ type: 'connected', connection: link.id });
-    // Uma saída de som que sumiu não derruba a conexão.
+    // A missing audio device must not disconnect the call.
     if (this.selected.audiooutput) {
       await this.#switch(link, 'audiooutput').catch((error) => this.problem('deviceNotFound', error));
     }
@@ -145,7 +149,7 @@ export class Bridge {
       }
     }
     if (link.publish) {
-      // O índice de envio precisa ser o último aplicado depois de o trabalhador receber as chaves.
+      // Apply the outbound key index last, after the worker has received the keys.
       await this.#applySenderKey();
       if (this.microphoneWanted) this.setMicrophone(true);
       if (this.cameraWanted) this.setCamera(true);
@@ -165,7 +169,12 @@ export class Bridge {
       this.emit({ type: 'participantLeft', connection: link.id, participant: participant.identity });
     });
     on(RoomEvent.TrackPublished, (publication, participant) => this.#announce(link, publication, participant));
+    const stopMeter = sid => {
+      link.meters.get(sid)?.();
+      link.meters.delete(sid);
+    };
     on(RoomEvent.TrackUnpublished, (publication, participant) => {
+      stopMeter(publication.trackSid);
       const source = SOURCES[publication.source];
       if (!source) return;
       if (source === 'screen') this.watched.delete(participant.identity);
@@ -174,11 +183,18 @@ export class Bridge {
       this.emit({ type: 'trackUnpublished', connection: link.id, participant: participant.identity, track, source });
     });
     on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
-      // A assinatura da tela pode chegar depois de a pessoa já ter desistido de assistir.
+      // Subscriptions can arrive after the user stopped watching.
       if (isScreen(publication) && !this.watched.has(participant.identity)) return publication.setSubscribed(false);
       if (track.kind === Track.Kind.Video) {
         this.#addVideo(publication.trackSid, track);
       } else {
+        if (publication.source === Track.Source.Microphone) {
+          const sid = publication.trackSid;
+          stopMeter(sid);
+          link.meters.set(sid, this.meters.watch(this.audio, track.mediaStreamTrack, active => {
+            if (current()) this.emit({type: 'voiceActivity', track: sid, active});
+          }));
+        }
         const element = track.attach();
         element.dataset.salve = publication.trackSid;
         document.body.appendChild(element);
@@ -186,10 +202,11 @@ export class Bridge {
       }
     });
     on(RoomEvent.TrackUnsubscribed, (track, publication) => {
+      stopMeter(publication.trackSid);
       for (const element of track.detach()) element.remove();
       this.#removeVideo(publication.trackSid);
     });
-    on(RoomEvent.TrackSubscriptionFailed, (sid) => this.problem('unexpected', `faixa ${sid} não recebida`));
+    on(RoomEvent.TrackSubscriptionFailed, (sid) => this.problem('unexpected', `could not subscribe to track ${sid}`));
     const muted = (value) => (publication, participant) => {
       const source = SOURCES[publication.source];
       if (!source || participant === link.room.localParticipant) return;
@@ -220,13 +237,13 @@ export class Bridge {
     on(RoomEvent.LocalTrackPublished, (publication) => this.#localPublished(publication));
     on(RoomEvent.LocalTrackUnpublished, (publication) => this.#localUnpublished(publication));
     on(RoomEvent.MediaDevicesChanged, () => this.refreshDevices());
-    // Só a sinalização caída também conta: nada de novo chega enquanto ela não volta.
+    // Signaling loss counts as an interruption even while media continues. New state cannot arrive yet.
     const reconnecting = () => this.emit({ type: 'reconnecting', connection: link.id });
     on(RoomEvent.SignalReconnecting, reconnecting);
     on(RoomEvent.Reconnecting, reconnecting);
     on(RoomEvent.Reconnected, () => {
       this.emit({ type: 'reconnected', connection: link.id });
-      // Uma transmissão que não pôde ser publicada durante a reconexão.
+      // Retry any screen share that could not be published during reconnection.
       if (link.publish) this.#resumeShare(link);
     });
     on(RoomEvent.DataReceived, (payload, participant, _, topic) => {
@@ -234,23 +251,23 @@ export class Bridge {
       this.emit({ type: 'deafened', participant: participant.identity, deafened: payload[0] !== 0 });
       if (payload.length > 1 && this.deafened) this.#sendState(link, [participant.identity]);
     });
-    // Só agora os dois lados se conhecem: antes, um dado de quem chega se perde.
+    // Both peers can now receive messages. Sending earlier risks losing the newcomer's state.
     on(RoomEvent.ParticipantActive, (participant) => this.#sendState(link, [participant.identity], true));
     on(RoomEvent.Disconnected, (reason) => {
       const duplicate = reason === DisconnectReason.DUPLICATE_IDENTITY;
-      // Antes de conectar quem avisa é o `connect`, que traz a resposta do SFU.
+      // Before connection, `connect` reports failures with the SFU response.
       if (!link.connected && !duplicate) return;
-      const failure = reason === DisconnectReason.CLIENT_INITIATED ? null : `desconectado (${reason})`;
+      const failure = reason === DisconnectReason.CLIENT_INITIATED ? null : `disconnected (${reason})`;
       this.#drop(link.id, failure, duplicate);
     });
   }
 
-  // Com `ask`, pede o estado do outro.
+  // Send `ask` to request the other device's state.
   #sendState(link, destinationIdentities, ask = false) {
     const state = this.deafened ? 1 : 0;
     link.room.localParticipant
       .publishData(new Uint8Array(ask ? [state, 1] : [state]), { reliable: true, topic: STATE_TOPIC, destinationIdentities })
-      // A conexão pode ter caído no caminho.
+      // The connection may have dropped in the meantime.
       .catch((error) => console.warn(detail(error)));
   }
 
@@ -282,6 +299,8 @@ export class Bridge {
     const link = this.links.get(id);
     if (!link) return;
     this.links.delete(id);
+    for (const stop of link.meters.values()) stop();
+    link.meters.clear();
     for (const participant of link.room.remoteParticipants.values()) {
       for (const publication of participant.trackPublications.values()) {
         for (const element of publication.track?.detach() ?? []) element.remove();
@@ -290,7 +309,7 @@ export class Bridge {
     }
     if (link.publish) {
       this.#stopLocal(link);
-      // Uma queda não encerra a transmissão; sair ou trocar de conexão, sim.
+      // Keep sharing through temporary disconnections. End it on leave or connection replacement.
       if (failure === null) this.stopShare();
       else this.#interruptShare();
     }
@@ -300,6 +319,7 @@ export class Bridge {
   }
 
   #stopLocal(link) {
+    link.microphone?.stop();
     for (const publication of link.room.localParticipant.trackPublications.values()) {
       publication.track?.stop();
       this.#removeVideo(publication.trackSid);
@@ -310,7 +330,7 @@ export class Bridge {
     this.cameraWanted = false;
   }
 
-  // A captura continua; só as cópias publicadas foram embora com a conexão.
+  // The published copies ended with the connection. The capture is still running.
   #interruptShare() {
     const share = this.share;
     if (!share) return;
@@ -328,24 +348,25 @@ export class Bridge {
     this.#reset();
   }
 
-  // O motor foi descartado: nada mais pode chamar de volta o Rust.
+  // The engine has been dropped. Stop all callbacks into Rust.
   close() {
     this.leave();
     this.onEvent = () => {};
     this.audio?.close().catch(() => {});
   }
 
-  // --- chaves ---
+  // Media keys
 
   setKey(identity, index, bytes) {
-    // wasm-bindgen entrega uma visão da memória do wasm: copiar antes de qualquer espera.
+    // Copy the wasm-bindgen memory view before the first await.
     const key = bytes.slice();
     this.keys.set(`${identity}|${index}`, key);
     const own = this.publishing?.room.localParticipant.identity;
-    // Guardar uma chave própria de outro índice não pode mudar o envio.
+    // Storing another local key index must not change the active sending index.
     if (identity === own && index !== this.senderIndex) return;
     this.#importKey(identity, index, key).then(() => {
-      // O livekit-client não avisa quando volta a decifrar; uma chave ainda errada volta a dar erro.
+      // LiveKit does not signal successful decryption after failure. A wrong key will trigger another
+      // error.
       if (identity !== own) this.emit({ type: 'keyRecovered', participant: identity });
     });
   }
@@ -368,17 +389,27 @@ export class Bridge {
     return key ? this.#importKey(own, this.senderIndex, key) : this.keyQueue;
   }
 
-  // --- o que este aparelho publica ---
+  // Local media
 
   #audioContext() {
     this.audio ??= new AudioContext();
-    // Só funciona dentro de um gesto; fora dele é ignorado sem erro visível.
+    // Browsers may silently ignore this operation outside a user gesture.
     this.audio.resume().catch(() => {});
   }
 
   #capture(kind) {
     const deviceId = this.selected[kind];
     return deviceId ? { deviceId } : {};
+  }
+
+  #microphoneConstraints() {
+    return { ...this.processing, ...this.#capture('audioinput') };
+  }
+
+  setMicrophoneProcessing(echoCancellation, noiseSuppression) {
+    this.processing = { echoCancellation, noiseSuppression, autoGainControl: true };
+    const link = this.publishing;
+    link?.microphone?.configure(this.#microphoneConstraints());
   }
 
   setMicrophone(on) {
@@ -389,22 +420,32 @@ export class Bridge {
       if (!on) this.emit({ type: 'microphone', on: false });
       return;
     }
-    const capture = { echoCancellation: true, noiseSuppression: true, autoGainControl: true, ...this.#capture('audioinput') };
-    const local = link.room.localParticipant;
-    local
-      .setMicrophoneEnabled(on, capture, { red: false })
-      .then(async () => {
+    const capture = this.#microphoneConstraints();
+    link.microphone ??= new Microphone(
+      link.room.localParticipant,
+      Track.Source.Microphone,
+      async audio => {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio });
+        const [track] = stream.getAudioTracks();
+        if (!track) throw new DOMException('No microphone track', 'NotFoundError');
+        return track;
+      },
+      (enabled, error) => {
         if (this.links.get(link.id) !== link) return;
-        // O pedido pode ter sido desfeito enquanto o navegador pedia a permissão.
-        if (on && !this.microphoneWanted) await local.setMicrophoneEnabled(false);
-        this.emit({ type: 'microphone', on: this.microphoneWanted });
-      })
-      .catch((error) => {
-        if (this.links.get(link.id) !== link) return;
-        this.microphoneWanted = false;
-        this.problem(failureKind(error, 'microphoneDenied'), error);
-        this.emit({ type: 'microphone', on: false });
-      });
+        if (error) {
+          this.microphoneWanted = false;
+          this.problem(failureKind(error, 'microphoneDenied'), error);
+        }
+        this.emit({ type: 'microphone', on: enabled });
+      },
+      track => this.meters.watch(this.audio, track, active => {
+        if (this.links.get(link.id) === link) this.emit({ type:'voiceActivity', track:null, active });
+      }),
+      error => {
+        if (this.links.get(link.id) === link) this.problem('microphoneProcessingUnavailable', error);
+      },
+    );
+    link.microphone.set(on, capture);
   }
 
   setCamera(on) {
@@ -428,14 +469,14 @@ export class Bridge {
     if (this.cameraWanted) {
       const capture = { resolution: { width: 1280, height: 720, frameRate: 30 }, ...this.#capture('videoinput') };
       await local.setCameraEnabled(true, capture);
-      // O pedido pode ter sido desfeito enquanto o navegador pedia a permissão.
+      // The user may have cancelled during the browser permission prompt.
       if (this.cameraWanted && current()) return;
     } else if (!local.getTrackPublication(Track.Source.Camera)?.track) {
-      // Espera uma publicação ainda pendente antes de retirá-la.
+      // Wait for any pending publication before removing it.
       await local.setCameraEnabled(false);
       if (this.cameraWanted) return;
     }
-    // Desligar retira a faixa, o que apaga a luz da câmera.
+    // Unpublish and stop the track so the camera indicator turns off.
     const track = local.getTrackPublication(Track.Source.Camera)?.track;
     if (track) await local.unpublishTrack(track, true);
     if (current() && !this.cameraWanted) this.emit({ type: 'camera', track: null });
@@ -443,15 +484,15 @@ export class Bridge {
 
   refreshShareSources() {
     const supported = Boolean(navigator.mediaDevices?.getDisplayMedia);
-    // Só os navegadores baseados em Chromium entregam som junto com a tela.
+    // Chromium-based browsers can capture audio with a shared screen.
     const audio = Boolean(navigator.userAgentData);
     this.emit({ type: 'sharePicker', supported, audio });
   }
 
   startShare(audio) {
-    if (!this.publishing) return this.problem('connectionLost', 'entre na chamada antes de transmitir');
+    if (!this.publishing) return this.problem('connectionLost', 'join a call before sharing');
     this.stopShare();
-    // Precisa ser chamado ainda dentro do gesto da pessoa.
+    // Call while the user gesture is active.
     const capture = createLocalScreenTracks({
       audio: audio ? { echoCancellation: false, noiseSuppression: false, autoGainControl: false } : false,
       resolution: { width: 1920, height: 1080, frameRate: 60 },
@@ -461,7 +502,7 @@ export class Bridge {
       systemAudio: audio ? 'include' : 'exclude',
       suppressLocalAudioPlayback: false,
     });
-    // `media` é a captura; publicam-se cópias, porque a queda da conexão encerra o que foi publicado.
+    // Keep `media` as the capture source. Publish clones because a disconnect ends published tracks.
     const share = { audio: 'none', media: [], published: [], track: null, interrupted: false };
     this.share = share;
     this.emit({ type: 'shareStarting' });
@@ -480,13 +521,13 @@ export class Bridge {
     }
     const video = media.find((track) => track.kind === 'video');
     if (media.some((track) => track.kind === 'audio')) {
-      // Som de uma aba é só daquele programa; de uma tela inteira é o do sistema.
+      // Browser tab audio belongs to that tab. Full-screen audio includes the system mix.
       share.audio = video.getSettings().displaySurface === 'monitor' ? 'system' : 'application';
     } else if (wantedAudio) {
-      this.problem('captureDenied', 'o navegador não entregou o som desta fonte');
+      this.problem('captureDenied', 'no shared audio from the browser');
     }
     share.media = media;
-    // Botão "parar de compartilhar" do próprio navegador.
+    // Handle the browser's own stop-sharing button.
     video.addEventListener('ended', () => {
       if (this.share === share) this.stopShare();
     });
@@ -508,7 +549,7 @@ export class Bridge {
         dtx: false,
         red: false,
       });
-      // Encerrada durante a publicação: a faixa não pode ficar anunciada.
+      // If capture stopped while publishing, remove the announcement too.
       if (!current()) return void (await link.room.localParticipant.unpublishTrack(publication.track, true));
     }
   }
@@ -518,7 +559,7 @@ export class Bridge {
     if (!share?.media.length || share.published.length) return;
     this.#publishShare(link, share).catch((error) => {
       if (this.share !== share) return;
-      // Caiu de novo no meio: fica para a volta.
+      // A second disconnection interrupted publication. Retry after recovery.
       if (this.links.get(link.id) !== link) return;
       this.stopShare();
       this.problem('shareLost', error);
@@ -559,7 +600,7 @@ export class Bridge {
     this.#removeVideo(publication.trackSid);
   }
 
-  // --- o que se ouve ---
+  // Incoming audio
 
   setWatching(track, watching) {
     for (const link of this.links.values()) {
@@ -602,14 +643,14 @@ export class Bridge {
     }
   }
 
-  // --- aparelhos ---
+  // Device selection
 
   refreshDevices() {
     this.#devices().catch((error) => this.problem('unexpected', error));
   }
 
   async #devices() {
-    // Sem permissão o navegador esconde os nomes; não pedir só para listar.
+    // Device names can be hidden. Do not request permission just to list them.
     const all = await navigator.mediaDevices.enumerateDevices();
     const list = (kind) =>
       all
@@ -628,6 +669,11 @@ export class Bridge {
 
   selectDevice(kind, id) {
     this.selected[kind] = id ?? null;
+    if (kind === 'audioinput') {
+      if (this.microphoneWanted) this.setMicrophone(true);
+      this.refreshDevices();
+      return;
+    }
     for (const link of this.links.values()) {
       this.#switch(link, kind).catch((error) => this.problem(failureKind(error, 'permissionDenied'), error));
     }
@@ -636,11 +682,11 @@ export class Bridge {
 
   async #switch(link, kind) {
     const id = this.selected[kind];
-    // Sem escolha, 'default' é só uma preferência: nem toda câmera tem um aparelho com esse nome.
+    // Treat 'default' as a preference when no device is selected. Some cameras lack a default device ID.
     await link.room.switchActiveDevice(kind, id ?? 'default', id !== null);
   }
 
-  // --- vídeo sobre a interface ---
+  // Video overlays
 
   #addVideo(id, track) {
     this.#removeVideo(id);
@@ -683,11 +729,11 @@ export class Bridge {
     if (element) element.style.display = 'none';
   }
 
-  // `covers` são retângulos [x, y, largura, altura, ...] em que o vídeo não aparece.
+  // `covers` holds [x, y, width, height, ...] rectangles where the video must be hidden.
   placeVideo(track, x, y, width, height, clipX, clipY, clipWidth, clipHeight, radius, covers) {
     const element = this.videos.get(track);
     if (!element) return;
-    // O que sobra é uma união de retângulos sem sobreposição, relativos ao próprio elemento.
+    // The remaining area is a union of disjoint rectangles relative to the video element.
     let visible = [[
       Math.max(0, clipX - x),
       Math.max(0, clipY - y),

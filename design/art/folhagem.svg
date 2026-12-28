@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1600 1120">
+  <defs>
+    <g id="tile" fill="none" stroke="#619d7a" stroke-opacity=".135" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Banana leaves, a bromeliad and the curl of a fern. -->
+      <g transform="translate(12 9) rotate(-9 50 50)">
+        <path d="M9 98C0 75 8 42 29 31l11 7-3-12C53 13 81 10 98 9q-1 30-18 48l-17 1 8 10q-33 34-62 30ZM-1 110Q21 76 81 23M20 83l4-27m4 18 21-3m-6-13 4-19m7 9 15-4"/>
+      </g>
+      <path d="M135 58q27 1 35 31-20-5-35-31Zm35 31q-14-32 1-55 9 27-1 55Zm1 2q8-31 34-34-6 20-34 34Zm-3-55-9-9m13 9 9-12m-11 75v17"/>
+      <g transform="translate(291 68) rotate(-19)">
+        <path d="M-39-39q33-1 41 18 18-17 46 1Q40 17 19 33 1 45-22 25q-21-18-17-64Zm-8 81Q-26 30-4 4l25-23M-2 6q10-8 36-7M-5 8l-17-29m9 36-15-15m11 25 29-8M-24 27l-5-7"/>
+      </g>
+      <path d="M350 22q16 2 20 21 5-20 19-22m-18 23v19M360 58q-4-12-12-13 2 11 12 13Zm18-9q1-14 12-14-2 10-12 14Z"/>
+      <g transform="translate(63 194) rotate(-11)">
+        <path d="M-36 45q1-43 30-74Q18-55 32-37t-4 26Q16-5 11-15t9-12q7 2 3 8M-25 21q-17-2-22-16 17 1 22 16Zm1-4q7-12 21-7-4 12-21 7Zm6-19q-14-6-15-20 15 6 15 20Zm0 0Q-5-11 3-4-5 6-18-2Z"/>
+      </g>
+      <g transform="translate(177 201) rotate(14)">
+        <path d="M-34-10q-2-20 18-12 15 6 16 18-11-14-3-27 11-16 21 1 5 12-12 27 18-18 33-7 14 13-4 21-13 6-27-5 18 10 12 27-9 16-20 1-9-10-3-27-11 22-30 14-16-10 3-18 7-3 18-2-21 1-22-11Z"/>
+        <circle cx="2" cy="0" r="5"/>
+      </g>
+      <path d="M260 254q14-62 58-84 8-21 44-26-4 30-44 26Zm32-59q4-23-18-36-9 20 18 36Zm-11 19q19-17 44 1-17 14-44-1Zm25-38q3-21-11-37-14 15 11 37Zm-35 55q-11-26-31-24 4 23 31 24Z"/>
+      <path d="M104 122q9-2 13-14 3 11 13 14-8 3-13 14-3-11-13-14Zm120 10h16m-8-8v16m106 96h18m-9-9v18M210 21l8 8m-9 3 10-11"/>
+      <circle cx="386" cy="112" r="6"/><circle cx="362" cy="96" r="3"/><circle cx="224" cy="238" r="5"/><circle cx="135" cy="220" r="4"/><circle cx="129" cy="25" r="5"/>
+    </g>
+    <g id="row">
+      <use xlink:href="#tile"/>
+      <use xlink:href="#tile" x="400"/>
+      <use xlink:href="#tile" x="800"/>
+      <use xlink:href="#tile" x="1200"/>
+      <use xlink:href="#tile" x="1600"/>
+    </g>
+  </defs>
+  <use xlink:href="#row"/>
+  <use xlink:href="#row" x="-200" y="280"/>
+  <use xlink:href="#row" y="560"/>
+  <use xlink:href="#row" x="-200" y="840"/>
+</svg>

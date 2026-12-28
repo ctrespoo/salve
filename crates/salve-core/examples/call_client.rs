@@ -1,5 +1,5 @@
-//! Cliente Windows sem janela para o teste de chamadas (`tests/calls/run.mjs`).
-//! Uso: `call_client <provedor> <pasta de dados>`; pedidos chegam por linhas em stdin.
+//! Headless Windows client for `tests/calls/run.mjs`. Run `call_client <provider> <data-directory>` and
+//! send one command per line on stdin.
 
 #[cfg(windows)]
 mod call_common;
@@ -9,21 +9,21 @@ fn main() {}
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use salve_core::{CallSetup, Config, DefaultChannels, DpapiSecrets, OAuthRedirect};
+    use salve_core::{CallSetup, Config, DpapiSecrets, OAuthRedirect};
     use std::{io::BufRead, path::PathBuf, sync::Arc, sync::mpsc, time::Duration};
 
     let mut args = std::env::args().skip(1);
-    let server = args.next().ok_or("informe o provedor")?;
-    let dir = PathBuf::from(args.next().ok_or("informe a pasta de dados")?);
+    let server = args.next().ok_or("provide a homeserver")?;
+    let dir = PathBuf::from(args.next().ok_or("provide a data directory")?);
     let (engine, events) = salve_calls::Engine::new();
     let connected = salve_core::start(Config {
         app_name: "Salve (teste)".into(),
         client_uri: "https://salve.example/".parse()?,
-        device_name: "Salve teste".into(),
+        device_name: "Salve test".into(),
         data_dir: dir.join("stores"),
         secrets: Arc::new(DpapiSecrets::new(dir.join("secrets"))),
         redirect: OAuthRedirect::Loopback,
-        default_channels: DefaultChannels::default(),
+        privacy: Default::default(),
         calls: Some(CallSetup { engine: Box::new(engine), events }),
     });
     let mut client = call_common::Client::new(connected, server);
@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{event}");
         }
     }
-    // Soltar o núcleo é como fechar o aplicativo: ele sai da chamada antes de parar.
+    // Dropping the core leaves the call before shutdown, as closing the app would.
     drop(client);
     std::thread::sleep(Duration::from_secs(3));
     Ok(())

@@ -1,32 +1,32 @@
-//! Regras de confiança do feed de atualização.
+//! Update feed trust policy.
 //!
-//! O Velopack confere os pacotes pelo SHA-256 do próprio feed, então a autenticidade depende da
-//! assinatura do feed. O comentário assinado (`app=<id> channel=<canal>`) impede reaproveitar o
-//! feed de outro aplicativo ou canal.
+//! Velopack verifies package SHA-256 digests against the feed. Authenticity depends on verifying the feed
+//! signature. The signed comment (`app=<id> channel=<channel>`) binds the feed to its application and
+//! channel.
 
 use minisign_verify::{PublicKey, Signature};
 use serde::Deserialize;
 use thiserror::Error;
 use url::{Host, Url};
 
-/// Teto do `releases.<canal>.json`.
+/// Maximum size of `releases.<channel>.json`.
 pub const MAX_FEED_BYTES: u64 = 4 * 1024 * 1024;
-/// Teto de um pacote anunciado pelo feed.
+/// Maximum package size accepted from the feed.
 pub const MAX_PACKAGE_BYTES: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum FeedError {
-    #[error("endereço de atualização inválido: {0}")]
+    #[error("invalid update URL: {0}")]
     Url(String),
-    #[error("chave pública inválida: {0}")]
+    #[error("invalid public key: {0}")]
     PublicKey(minisign_verify::Error),
-    #[error("assinatura do feed inválida: {0}")]
+    #[error("invalid feed signature: {0}")]
     Signature(minisign_verify::Error),
-    #[error("feed assinado para '{found}', esperado '{expected}'")]
+    #[error("feed signed for '{found}', expected '{expected}'")]
     Audience { found: String, expected: String },
-    #[error("feed ilegível: {0}")]
+    #[error("unreadable feed: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("entrada recusada no feed: '{0}'")]
+    #[error("rejected feed entry: '{0}'")]
     Entry(String),
 }
 
@@ -46,15 +46,15 @@ struct Asset {
     size: u64,
 }
 
-/// Comentário assinado que vincula o feed ao aplicativo e ao canal.
+/// Signed comment that binds the feed to its application and channel.
 pub fn trusted_comment(app_id: &str, channel: &str) -> String {
     format!("app={app_id} channel={channel}")
 }
 
-/// Confere assinatura, destinatário e entradas. Devolve o JSON já confiável, sem BOM.
+/// Verify the signature, target and entries. Return verified JSON without the BOM.
 ///
 /// # Errors
-/// Qualquer divergência: o feed inteiro é recusado.
+/// Any mismatch rejects the entire feed.
 pub fn verify_feed<'a>(
     feed: &'a [u8],
     signature: &str,
@@ -71,14 +71,14 @@ pub fn verify_feed<'a>(
         return Err(FeedError::Audience { found: signature.trusted_comment().to_owned(), expected });
     }
 
-    let text = std::str::from_utf8(feed).map_err(|_| FeedError::Entry("texto fora de UTF-8".to_owned()))?;
+    let text = std::str::from_utf8(feed).map_err(|_| FeedError::Entry("invalid UTF-8 text".to_owned()))?;
     let text = text.trim_start_matches('\u{feff}');
     for asset in serde_json::from_str::<Feed>(text)?.assets {
         let trusted = asset.package_id == app_id
             && is_package_file_name(&asset.file_name)
             && asset.sha256.len() == 64
             && asset.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && asset.size <= MAX_PACKAGE_BYTES;
+            && (1..=MAX_PACKAGE_BYTES).contains(&asset.size);
         if !trusted {
             return Err(FeedError::Entry(asset.file_name));
         }
@@ -86,17 +86,17 @@ pub fn verify_feed<'a>(
     Ok(text)
 }
 
-/// Um nome de pacote não pode sair da pasta de pacotes (o Velopack 1.2 não confere).
+/// Keep package names inside the package directory. Velopack 1.2 does not check this.
 pub fn is_package_file_name(name: &str) -> bool {
     name.ends_with(".nupkg")
         && !name.starts_with('.')
         && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte))
 }
 
-/// Pasta publicada com o feed. Exige HTTPS; HTTP só para esta própria máquina (testes).
+/// Published feed directory. Require HTTPS except for local HTTP tests.
 ///
 /// # Errors
-/// Endereço ilegível, com credenciais, consulta, fragmento ou esquema inseguro.
+/// Reject malformed URLs, credentials, queries, fragments and unsafe schemes.
 pub fn parse_base_url(text: &str) -> Result<Url, FeedError> {
     let refuse = || FeedError::Url(text.to_owned());
     let mut url = Url::parse(text.trim()).map_err(|_| refuse())?;

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="384" height="384" viewBox="0 0 240 240" fill="none" stroke-linejoin="round" stroke-linecap="round">
+  <defs>
+    <linearGradient id="sun" x2="0" y2="1">
+      <stop stop-color="#FFDF55"/>
+      <stop offset=".68" stop-color="#FFCA38"/>
+      <stop offset="1" stop-color="#FF9C30"/>
+    </linearGradient>
+    <path id="bubble" d="M117 43C62 43 23 76 23 120Q23 157 57 178L48 203Q45 216 58 212L102 193C164 201 209 168 209 123C209 75 170 43 117 43Z"/>
+  </defs>
+
+  <g transform="rotate(10 116 120)">
+    <use href="#bubble" transform="translate(0 5)" stroke="#25243D" stroke-width="15" fill="#25243D"/>
+    <use href="#bubble" stroke="#FFF8DE" stroke-width="16"/>
+    <use href="#bubble" fill="url(#sun)" stroke="#292641" stroke-width="4"/>
+    <path d="M48 93Q61 71 91 64" stroke="#FFF4A6" stroke-width="8"/>
+    <g fill="#26233E" stroke="#26233E" stroke-width="10">
+      <path d="M62 109q16 19 35 0M133 109q14 19 35 0" fill="none"/>
+      <ellipse cx="116" cy="145" rx="9" ry="12" stroke-width="2"/>
+      <path d="M60 136h13M158 136h13" stroke="#FF9969" stroke-width="11"/>
+    </g>
+  </g>
+  <path fill="#9381FC" stroke="#FDF7EF" stroke-width="6" d="M69 57L72 15L92 9L103 21L121 13L131 25L146 20L158 40Q112 39 69 57Z"/>
+  <path stroke="#FFF6D9" stroke-width="7" d="M181 77h19l-18 17h17M201 35h25l-24 22h25"/>
+  <circle cx="64" cy="52" r="10" fill="#FEF9EF"/>
+</svg>

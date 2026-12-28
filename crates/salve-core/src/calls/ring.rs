@@ -1,5 +1,5 @@
-//! Toque de chamada: `m.rtc.notification` (MSC4075) e a recusa (MSC4310). O aviso antigo,
-//! `call.notify`, só é recebido: enviar os dois contaria duas menções por ligação.
+//! Ring with `m.rtc.notification` (MSC4075) and handle rejection (MSC4310). Accept legacy `call.notify` on
+//! receipt. Sending both would create duplicate mentions.
 
 use matrix_sdk::{
     Room,
@@ -8,13 +8,13 @@ use matrix_sdk::{
 use serde_json::{Value, json};
 use std::cell::RefCell;
 
-/// Quanto tempo um toque vale.
+/// Ring lifetime.
 pub(super) const LIFETIME_MS: i64 = 30_000;
 const NOTIFICATION: &str = "org.matrix.msc4075.rtc.notification";
 const DECLINE: &str = "org.matrix.msc4310.rtc.decline";
 
-/// Conteúdos como chegam do servidor. O `EventContent` da ruma gera apelidos que não usamos e
-/// testa um `cfg` que só existe no crate dela.
+/// Incoming event shapes. Ruma's `EventContent` generates unused aliases and tests a `cfg` local to its own
+/// crate.
 #[allow(dead_code, unexpected_cfgs)]
 pub(super) mod wire {
     use matrix_sdk::ruma::events::{Mentions, macros::EventContent};
@@ -56,28 +56,27 @@ pub(super) mod wire {
 
 pub(super) use wire::*;
 
-/// Um toque recebido.
+/// Incoming ring.
 pub(super) struct Ring {
     pub(super) room: Room,
     pub(super) from: OwnedUserId,
-    /// Aviso que a recusa referencia. O formato antigo não tem recusa.
+    /// Event referenced by a rejection. The older format has no rejection event.
     pub(super) notification: Option<OwnedEventId>,
     pub(super) expires_ms: i64,
     pub(super) received_ms: i64,
     pub(super) video: bool,
 }
 
-/// Instante em que o toque vence. O relógio do remetente só vale se concordar com o do servidor, e
-/// o de um servidor adiantado não estende o toque além do máximo a partir de agora.
+/// Ring expiry. Only trust a sender timestamp close to the server's time. Bound future server timestamps by
+/// the maximum duration from now.
 pub(super) fn expiry(server_ts: i64, sender_ts: Option<i64>, lifetime: Option<i64>, now_ms: i64) -> i64 {
     let start = sender_ts.filter(|ts| ts.abs_diff(server_ts) <= 20_000).unwrap_or(server_ts);
     let end = start.saturating_add(lifetime.unwrap_or(LIFETIME_MS).clamp(0, 2 * LIFETIME_MS));
     end.min(now_ms.saturating_add(2 * LIFETIME_MS))
 }
 
-/// Chama quem está na sala. Sem resposta do servidor a chamada segue, só não toca.
-///
-/// O identificador do aviso é anotado em `sent`.
+/// Ring the room and record the notification ID in `sent`. Continue silently if the server does not
+/// respond.
 pub(super) async fn send(
     room: &Room,
     membership: &str,
@@ -95,7 +94,7 @@ pub(super) async fn send(
         "m.call.intent": intent,
     });
     let mut result = room.send_raw(NOTIFICATION, notification.clone()).await;
-    // Na Web, cifrar pode falhar uma vez com o IndexedDB (`TransactionInactiveError`).
+    // On the Web, an IndexedDB `TransactionInactiveError` can cause the first encryption attempt to fail.
     if result.is_err() {
         result = room.send_raw(NOTIFICATION, notification).await;
     }
@@ -103,7 +102,7 @@ pub(super) async fn send(
         Ok(response) => {
             sent.replace(Some(response.response.event_id));
         }
-        Err(error) => log::warn!("o toque não foi enviado: {error}"),
+        Err(error) => log::warn!(error:? = error; "Could not send incoming call notification"),
     }
 }
 
@@ -112,7 +111,7 @@ pub(super) async fn decline(room: &Room, notification: &OwnedEventId) {
         "m.relates_to": { "rel_type": "m.reference", "event_id": notification },
     });
     if let Err(error) = room.send_raw(DECLINE, content).await {
-        log::warn!("a recusa não foi enviada: {error}");
+        log::warn!(error:? = error; "Could not decline call");
     }
 }
 
@@ -125,7 +124,7 @@ mod tests {
         assert_eq!(expiry(100_000, Some(99_000), Some(30_000), 100_000), 129_000);
         assert_eq!(expiry(100_000, Some(9_000_000), Some(30_000), 100_000), 130_000);
         assert_eq!(expiry(100_000, None, Some(i64::MAX), 100_000), 160_000);
-        // Carimbo do servidor no futuro.
+        // Server clock ahead of local time.
         assert_eq!(expiry(9_000_000, None, None, 100_000), 160_000);
     }
 }

@@ -1,42 +1,43 @@
-//! Voz em Ogg/Opus (RFC 7845), o formato das mensagens de voz do Matrix.
+//! Ogg/Opus voice messages for Matrix (RFC 7845).
 
 use ogg::{PacketReader, PacketWriteEndInfo, PacketWriter};
 use rodio::{ChannelCount, SampleRate, Source};
 use std::{io::Cursor, num::NonZero, ptr::NonNull, sync::Arc, time::Duration};
 
 pub const SAMPLE_RATE: u32 = 48_000;
-/// 20 ms a 48 kHz.
+/// 20 ms at 48 kHz.
 pub const FRAME: usize = 960;
-/// Maior quadro que o Opus produz: 120 ms.
+/// Maximum Opus frame duration of 120 ms.
 const MAX_FRAME: usize = 5_760;
 const SERIAL: u32 = 0x5341_4c56;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpusError {
-    #[error("libopus: código {0}")]
+    #[error("libopus error code {0}")]
     Codec(i32),
-    #[error("Ogg inválido: {0}")]
+    #[error("invalid Ogg: {0}")]
     Ogg(#[from] ogg::OggReadError),
-    #[error("falha ao escrever Ogg: {0}")]
+    #[error("could not write Ogg: {0}")]
     Write(#[from] std::io::Error),
-    #[error("cabeçalho Opus ausente ou não suportado")]
+    #[error("missing or unsupported Opus header")]
     Header,
 }
 
-/// Codificador de voz mono que escreve um arquivo Ogg em memória.
+/// Mono speech encoder that writes Ogg to memory.
 pub struct VoiceEncoder {
     encoder: NonNull<unsafe_libopus::OpusEncoder>,
+    denoiser: Option<salve_calls::VoiceDenoiser>,
     pending: Vec<f32>,
-    /// Quadros prontos. O arquivo é montado na hora, para uma prévia não encerrar a gravação.
+    /// Completed frames. Build the file on demand to allow previews without ending the recording.
     packets: Vec<Box<[u8]>>,
     lookahead: u64,
     samples: u64,
 }
 
 impl VoiceEncoder {
-    pub fn new() -> Result<Self, OpusError> {
+    pub fn new(suppress_noise: bool) -> Result<Self, OpusError> {
         let mut error = 0;
-        // SAFETY: os parâmetros são constantes válidas e `error` vive durante a chamada.
+        // SAFETY: The parameters are valid constants and `error` lives through the call.
         let raw = unsafe {
             unsafe_libopus::opus_encoder_create(
                 SAMPLE_RATE as i32,
@@ -47,7 +48,8 @@ impl VoiceEncoder {
         };
         let encoder = NonNull::new(raw).ok_or(OpusError::Codec(error))?;
         let mut lookahead = 0i32;
-        // SAFETY: `encoder` acabou de ser criado e cada pedido recebe o tipo que documenta.
+        // SAFETY: The encoder was just created and each control request receives its documented argument
+        // type.
         unsafe {
             unsafe_libopus::opus_encoder_ctl_impl(
                 encoder.as_ptr(),
@@ -62,6 +64,7 @@ impl VoiceEncoder {
         }
         Ok(Self {
             encoder,
+            denoiser: suppress_noise.then(salve_calls::VoiceDenoiser::default),
             pending: Vec::with_capacity(FRAME * 2),
             packets: Vec::new(),
             lookahead: u64::try_from(lookahead).unwrap_or(0),
@@ -83,7 +86,7 @@ impl VoiceEncoder {
         Ok(())
     }
 
-    /// Amostras mono a 48 kHz.
+    /// Mono samples at 48 kHz.
     pub fn push(&mut self, samples: &[f32]) -> Result<(), OpusError> {
         self.samples += samples.len() as u64;
         self.pending.extend_from_slice(samples);
@@ -98,8 +101,14 @@ impl VoiceEncoder {
 
     fn encode(&mut self, start: usize) -> Result<(), OpusError> {
         let mut packet = vec![0u8; 1_500];
-        let pcm = &self.pending[start..start + FRAME];
-        // SAFETY: `pcm` tem FRAME amostras mono e `packet` tem o tamanho informado.
+        let pcm = &mut self.pending[start..start + FRAME];
+        if let Some(denoiser) = &mut self.denoiser {
+            // One 20 ms Opus frame consists of two 10 ms WebRTC blocks.
+            for samples in pcm.as_chunks_mut::<480>().0 {
+                denoiser.process(samples);
+            }
+        }
+        // SAFETY: `pcm` holds FRAME mono samples and `packet` has the specified capacity.
         let length = unsafe {
             unsafe_libopus::opus_encode_float(
                 self.encoder.as_ptr(),
@@ -118,7 +127,7 @@ impl VoiceEncoder {
         self.packets.len() as u64 * FRAME as u64
     }
 
-    /// O arquivo com os quadros prontos, terminando na amostra `end`.
+    /// Build the file from encoded frames up to sample `end`.
     fn file(&self, end: u64) -> Result<Vec<u8>, OpusError> {
         let mut ogg = PacketWriter::new(Vec::new());
         self.write_headers(&mut ogg)?;
@@ -133,15 +142,15 @@ impl VoiceEncoder {
         Ok(std::mem::take(ogg.inner_mut()))
     }
 
-    /// O que já foi codificado, sem encerrar.
+    /// Preview the encoded frames so far without finalizing.
     pub fn preview(&self) -> Result<Vec<u8>, OpusError> {
         self.file(self.encoded())
     }
 
-    /// Completa o último quadro e devolve o arquivo.
+    /// Complete the last frame and return the finished file.
     pub fn finish(mut self) -> Result<Vec<u8>, OpusError> {
         let end = self.samples + self.lookahead;
-        // Silêncio suficiente para escoar o atraso do codificador.
+        // Add enough silence to flush the encoder delay.
         while self.encoded() < end {
             self.pending.resize(FRAME, 0.0);
             self.encode(0)?;
@@ -153,7 +162,7 @@ impl VoiceEncoder {
 
 impl Drop for VoiceEncoder {
     fn drop(&mut self) {
-        // SAFETY: o ponteiro veio de `opus_encoder_create` e é liberado só aqui.
+        // SAFETY: This pointer came from `opus_encoder_create` and is released only here.
         unsafe { unsafe_libopus::opus_encoder_destroy(self.encoder.as_ptr()) }
     }
 }
@@ -162,18 +171,18 @@ pub fn is_ogg_opus(bytes: &[u8]) -> bool {
     bytes.starts_with(b"OggS") && bytes.get(..256).unwrap_or(bytes).windows(8).any(|w| w == b"OpusHead")
 }
 
-/// Decodifica sob demanda, para não guardar o áudio inteiro aberto.
+/// Decode on demand to avoid retaining the entire uncompressed recording.
 pub struct OpusSource {
     packets: PacketReader<Cursor<Arc<[u8]>>>,
     decoder: NonNull<unsafe_libopus::OpusDecoder>,
     channels: u16,
     buffer: Vec<f32>,
     position: usize,
-    /// Amostras intercaladas ainda a descartar (pre-skip e busca).
+    /// Interleaved samples still to discard for pre-skip and seeking.
     skip: u64,
 }
 
-// SAFETY: o decodificador é um estado próprio, sem referências compartilhadas, usado por um dono só.
+// SAFETY: The decoder owns independent state without shared references and has a single owner.
 unsafe impl Send for OpusSource {}
 
 impl OpusSource {
@@ -188,7 +197,7 @@ impl OpusSource {
         };
         packets.read_packet_expected()?;
         let mut error = 0;
-        // SAFETY: taxa e canais válidos, `error` vive durante a chamada.
+        // SAFETY: The sample rate and channel count are valid. `error` lives through the call.
         let raw = unsafe {
             unsafe_libopus::opus_decoder_create(SAMPLE_RATE as i32, i32::from(channels), &mut error)
         };
@@ -201,7 +210,7 @@ impl OpusSource {
         loop {
             let packet = self.packets.read_packet().ok()??;
             self.buffer.resize(MAX_FRAME * usize::from(self.channels), 0.0);
-            // SAFETY: `buffer` comporta MAX_FRAME amostras por canal e o pacote informa seu tamanho.
+            // SAFETY: `buffer` holds MAX_FRAME samples per channel and the packet supplies its length.
             let decoded = unsafe {
                 unsafe_libopus::opus_decode_float(
                     self.decoder.as_ptr(),
@@ -212,7 +221,7 @@ impl OpusSource {
                     0,
                 )
             };
-            // Um pacote corrompido é pulado.
+            // Skip damaged packets.
             let Ok(decoded) = usize::try_from(decoded) else { continue };
             self.buffer.truncate(decoded * usize::from(self.channels));
             let skipped = self.skip.min(self.buffer.len() as u64);
@@ -258,7 +267,7 @@ impl Source for OpusSource {
 
 impl Drop for OpusSource {
     fn drop(&mut self) {
-        // SAFETY: o ponteiro veio de `opus_decoder_create` e é liberado só aqui.
+        // SAFETY: This pointer came from `opus_decoder_create` and is released only here.
         unsafe { unsafe_libopus::opus_decoder_destroy(self.decoder.as_ptr()) }
     }
 }
@@ -273,8 +282,8 @@ mod tests {
 
     #[test]
     fn round_trips_a_tone_with_exact_length_and_seek() {
-        let mut encoder = VoiceEncoder::new().unwrap();
-        // Blocos de tamanho estranho, como os do microfone.
+        let mut encoder = VoiceEncoder::new(false).unwrap();
+        // Uneven buffer sizes like those delivered by microphones.
         for block in tone(48_000 + 123).chunks(441) {
             encoder.push(block).unwrap();
         }
@@ -283,7 +292,8 @@ mod tests {
         assert!(file.len() < 10_000, "{} bytes", file.len());
 
         let decoded: Vec<f32> = OpusSource::new(Arc::clone(&file), 0).unwrap().collect();
-        // O fim pode sobrar até um quadro: o corte pelo granule não é aplicado na reprodução.
+        // Playback may include up to one extra frame at the end because the granule position is not
+        // applied.
         assert!((48_123..48_123 + FRAME * 2).contains(&decoded.len()), "{}", decoded.len());
         let rms = (decoded[4_800..43_200].iter().map(|s| s * s).sum::<f32>() / 38_400.0).sqrt();
         assert!((0.25..0.45).contains(&rms), "rms {rms}");

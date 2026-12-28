@@ -2,11 +2,11 @@ use crate::ParticipantId;
 use salve_api::TrackId;
 use std::collections::{HashMap, VecDeque};
 
-/// 10 ms de áudio estéreo a 48 kHz.
+/// Ten milliseconds of stereo audio at 48 kHz.
 pub(super) const BLOCK: usize = 960;
-/// Atraso máximo acumulado por faixa; além disso o mais antigo é descartado.
+/// Maximum buffered latency per track. Discard older samples beyond this limit.
 const MAX_QUEUED: usize = BLOCK * 12;
-/// Quanto acumular antes de começar a tocar, para absorver a irregularidade da entrega.
+/// Buffer this much before playback to absorb delivery jitter.
 const PRIME: usize = BLOCK * 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -22,7 +22,7 @@ struct Input {
     primed: bool,
 }
 
-/// Soma as vozes e o som das telas assistidas, com o volume de cada um.
+/// Mix voices and audio from watched streams with individual volume settings.
 #[derive(Default)]
 pub(super) struct Mixer {
     inputs: HashMap<TrackId, Input>,
@@ -56,7 +56,7 @@ impl Mixer {
         input.queue.drain(..excess);
     }
 
-    /// Preenche `out` (estéreo intercalado) com o próximo trecho.
+    /// Write the next block of interleaved stereo samples into `out`.
     pub(super) fn mix(&mut self, out: &mut [i16]) {
         out.fill(0);
         for input in self.inputs.values_mut() {

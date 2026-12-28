@@ -1,5 +1,4 @@
-//! Prova do núcleo dentro do navegador, usando só o contrato de `salve-api`.
-//! Roteiro em `tests/web/smoke.mjs`.
+//! Browser smoke test of the core through `salve-api`. See `tests/web/smoke.mjs`.
 #![cfg_attr(target_family = "wasm", allow(dead_code))]
 
 #[cfg(target_family = "wasm")]
@@ -7,7 +6,7 @@ mod smoke {
     use futures_util::StreamExt;
     use matrix_sdk_common::timeout::timeout;
     use salve_api::*;
-    use salve_core::{BrowserSecrets, Config, DefaultChannels, OAuthRedirect};
+    use salve_core::{BrowserSecrets, Config, OAuthRedirect};
     use std::{cell::RefCell, sync::Arc, time::Duration};
     use wasm_bindgen::prelude::*;
 
@@ -30,7 +29,7 @@ mod smoke {
     }
 
     thread_local! {
-        /// O núcleo vive enquanto a página existir.
+        /// The core lives as long as the page.
         static KEEP: RefCell<Option<Device>> = const { RefCell::new(None) };
     }
 
@@ -41,16 +40,16 @@ mod smoke {
     impl Device {
         fn start() -> Result<Self, String> {
             let origin =
-                web_sys::window().and_then(|window| window.location().origin().ok()).ok_or("sem origem")?;
-            let parse = |path: &str| format!("{origin}{path}").parse().map_err(|_| "URL inválida".to_owned());
+                web_sys::window().and_then(|window| window.location().origin().ok()).ok_or("no origin")?;
+            let parse = |path: &str| format!("{origin}{path}").parse().map_err(|_| "Invalid URL".to_owned());
             let config = Config {
-                app_name: "Salve (teste web)".into(),
+                app_name: "Salve (Web test)".into(),
                 client_uri: parse("/")?,
-                device_name: "Salve Web de teste".into(),
+                device_name: "Salve Web fixture".into(),
                 data_dir: "salve-smoke".into(),
                 secrets: Arc::new(BrowserSecrets),
                 redirect: OAuthRedirect::Page(parse("/oauth.html")?),
-                default_channels: DefaultChannels::default(),
+                privacy: Default::default(),
                 calls: None,
             };
             Ok(Self { connected: salve_core::start(config), state: State::default(), next: 0 })
@@ -67,8 +66,8 @@ mod smoke {
                 }
                 let event = timeout(self.connected.events.next(), Duration::from_secs(90))
                     .await
-                    .map_err(|_| format!("esgotou o tempo esperando {what}"))?
-                    .ok_or("o núcleo encerrou")?;
+                    .map_err(|_| format!("timed out waiting for {what}"))?
+                    .ok_or("the core stopped")?;
                 let state = &mut self.state;
                 match event {
                     Event::Session(session) => {
@@ -101,18 +100,18 @@ mod smoke {
 
         async fn signed_in(&mut self) -> Result<Account, String> {
             let account = self
-                .wait("conta", |state| match &state.session {
+                .wait("account", |state| match &state.session {
                     Some(SessionState::SignedIn(account)) => Some(account.clone()),
                     _ => None,
                 })
                 .await?;
-            self.wait("conexão", |state| (state.connection == Some(Connection::Online)).then_some(()))
+            self.wait("connection", |state| (state.connection == Some(Connection::Online)).then_some(()))
                 .await?;
             Ok(account)
         }
 
         async fn see(&mut self, text: &str) -> Result<(), String> {
-            self.wait(&format!("mensagem {text:?}"), |state| {
+            self.wait(&format!("message {text:?}"), |state| {
                 state.timeline.as_ref()?.items.iter().find_map(|item| match item {
                     TimelineItem::Message(message) => (message.body == Body::Text(text.into())).then_some(()),
                     _ => None,
@@ -122,17 +121,17 @@ mod smoke {
         }
 
         async fn room(&mut self, name: &str) -> Result<RoomId, String> {
-            self.wait(&format!("sala {name}"), |state| {
+            self.wait(&format!("room {name}"), |state| {
                 state.rooms.iter().find(|room| &*room.name == name).map(|room| room.id.clone())
             })
             .await
         }
 
-        /// Quem aceita o convite vê os dois na lista de membros.
+        /// After accepting, the invitee sees both users in the member list.
         async fn both_members(&mut self, room: &RoomId) -> Result<(), String> {
             self.state.members = None;
             self.ok(Command::WatchMembers(room.clone())).await?;
-            self.wait("os dois membros", |state| {
+            self.wait("both members", |state| {
                 let members = state.members.as_ref()?;
                 let joined = members.iter().filter(|member| member.state == MemberState::Joined);
                 (joined.count() == 2).then_some(())
@@ -154,7 +153,7 @@ mod smoke {
 
     async fn role(device: &mut Device, role: &str, server: &str, arg: &str) -> Result<String, String> {
         match role {
-            // `arg` é o nome da conta de quem é convidado.
+            // `arg` is the invitee’s account name.
             "guest" => {
                 let account = device.register(server, arg).await?;
                 log(&format!("GUEST {}", account.user_id));
@@ -171,7 +170,7 @@ mod smoke {
                     .await?;
                 device.see("oi do anfitrião").await?;
                 device.both_members(&room).await?;
-                Ok("convidado recebeu".into())
+                Ok("guest received".into())
             }
             "other" => {
                 device.signed_in().await?;
@@ -182,12 +181,16 @@ mod smoke {
                         invite: vec![UserId::new(arg)],
                     })
                     .await?;
-                Ok("segundo convite".into())
+                Ok("second invitation".into())
             }
             "refused" => {
                 let room = device.room("Outra").await?;
-                let error = device.ok(Command::Join(room)).await.err().ok_or("a entrada devia falhar")?;
-                Ok(format!("entrada recusada: {error}"))
+                let error = device
+                    .ok(Command::Join(room))
+                    .await
+                    .err()
+                    .ok_or("the join request should have failed")?;
+                Ok(format!("entry rejected by the provider with {error}"))
             }
             "kept" => {
                 device.signed_in().await?;
@@ -198,21 +201,21 @@ mod smoke {
                     .iter()
                     .any(|r| r.id == room && matches!(r.membership, Membership::Invited { .. }));
                 if !invited {
-                    return Err("o convite sumiu".into());
+                    return Err("the invitation disappeared".into());
                 }
                 device.ok(Command::Join(room.clone())).await?;
                 device.both_members(&room).await?;
-                Ok("convite continuou e foi aceito".into())
+                Ok("invitation survived reload and was accepted".into())
             }
             "members" => {
                 device.signed_in().await?;
                 let room = device.room("Web").await?;
                 device.both_members(&room).await?;
-                Ok("membros depois de recarregar".into())
+                Ok("members after reload".into())
             }
-            // `arg` é `conta,@convidado:servidor`.
+            // `arg` is `account,@invitee:server`.
             "host" => {
-                let (user, guest) = arg.split_once(',').ok_or("argumento")?;
+                let (user, guest) = arg.split_once(',').ok_or("expected a user and an invitee")?;
                 device.register(server, user).await?;
                 let Outcome::Room(room) = device
                     .ok(Command::CreateGroup {
@@ -222,9 +225,9 @@ mod smoke {
                     })
                     .await?
                 else {
-                    return Err("sem sala".into());
+                    return Err("no room".into());
                 };
-                device.wait("grupo", |s| s.rooms.iter().any(|r| r.id == room).then_some(())).await?;
+                device.wait("group", |s| s.rooms.iter().any(|r| r.id == room).then_some(())).await?;
                 device.ok(Command::OpenTimeline(room.clone())).await?;
                 device.see("oi do convidado").await?;
                 device
@@ -236,7 +239,7 @@ mod smoke {
                     })
                     .await?;
                 device
-                    .wait("cifra", |state| {
+                    .wait("encryption", |state| {
                         state
                             .rooms
                             .iter()
@@ -246,7 +249,7 @@ mod smoke {
                     })
                     .await?;
                 device.see("oi do anfitrião").await?;
-                Ok("anfitrião enviou e recebeu".into())
+                Ok("host sent and received".into())
             }
             "restore" => {
                 let account = device.signed_in().await?;
@@ -254,20 +257,20 @@ mod smoke {
                 device.ok(Command::OpenTimeline(room)).await?;
                 device.see("oi do convidado").await?;
                 device.see("oi do anfitrião").await?;
-                Ok(format!("restaurado {}", account.user_id))
+                Ok(format!("restored {}", account.user_id))
             }
             "locked" => {
                 let reason = device
-                    .wait("trava de aba", |state| match &state.session {
+                    .wait("tab lock", |state| match &state.session {
                         Some(SessionState::SignedOut { reason }) => Some(reason.clone()),
                         Some(_) | None => None,
                     })
                     .await?;
                 match reason {
                     Some(failure) if &*failure.detail == salve_core::TAB_LOCKED => {
-                        Ok("segunda aba recusada".into())
+                        Ok("second tab refused".into())
                     }
-                    other => Err(format!("esperava a trava, veio {other:?}")),
+                    other => Err(format!("expected the lock, got {other:?}")),
                 }
             }
             "oauth" => {
@@ -276,7 +279,7 @@ mod smoke {
                 device.ok(Command::SignOut).await?;
                 Ok(format!("oauth {}", account.user_id))
             }
-            other => Err(format!("papel desconhecido: {other}")),
+            other => Err(format!("unknown role {other}")),
         }
     }
 

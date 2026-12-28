@@ -1,8 +1,8 @@
-//! Chamadas: sinalização MatrixRTC sobre o motor de mídia de `salve-calls`.
+//! MatrixRTC signaling for the `salve-calls` media engine.
 //!
-//! Um único dono ([`actor`]) guarda o estado da chamada e recebe pedidos, eventos do motor e do
-//! Matrix por uma fila. A participação fica em [`membership`], os tokens em [`transport`], as chaves
-//! em [`keys`] e o toque em [`ring`].
+//! The [`actor`] owns call state and processes queued requests, engine events and Matrix updates. See
+//! [`membership`] for membership, [`transport`] for tokens, [`keys`] for media keys and [`ring`] for
+//! ringing.
 
 mod actor;
 mod devices;
@@ -36,7 +36,7 @@ enum Msg {
     Detach(oneshot::Sender<()>),
 }
 
-/// O que chega do Matrix. Os tratadores de eventos do SDK exigem `Send`, por isso a fila própria.
+/// Incoming Matrix events. Use a separate queue because SDK event handlers require `Send`.
 enum Signal {
     MembersChanged(matrix_sdk::ruma::OwnedRoomId),
     Key(keys::Received),
@@ -50,16 +50,16 @@ enum Signal {
 
 pub(crate) struct Occupants {
     pub(crate) started_ms: i64,
-    /// Quando a primeira participação vence e o retrato precisa ser refeito.
+    /// Earliest membership expiry, when the snapshot needs refreshing.
     pub(crate) expires_ms: i64,
     pub(crate) users: Vec<matrix_sdk::ruma::OwnedUserId>,
 }
 
-/// Quem está na chamada de uma sala e desde quando, para o retrato de quem está fora dela.
+/// Show who is in a room's call and when they joined to users outside the call.
 pub(crate) async fn occupants(room: &Room) -> Option<Occupants> {
     let members = membership::read(room)
         .await
-        .inspect_err(|failure| log::warn!("participantes ilegíveis: {failure}"))
+        .inspect_err(|failure| log::warn!(error:? = failure; "Could not read call participants"))
         .ok()?;
     let started_ms = members.first()?.joined_ts;
     let expires_ms = members.iter().map(|member| member.expires_at).min()?;
@@ -69,10 +69,10 @@ pub(crate) async fn occupants(room: &Room) -> Option<Occupants> {
     Some(Occupants { started_ms, expires_ms, users })
 }
 
-/// Quem transmite na chamada em curso, para o retrato das salas.
+/// Active screen shares for the room list.
 pub(crate) type Sharing = Rc<RefCell<Option<(RoomId, HashMap<UserId, bool>)>>>;
 
-/// Preenche `sharing` na sala da chamada em curso; fora dela só se conhece a presença.
+/// Populate `sharing` for the current call. Only presence is known for other calls.
 pub(crate) fn mark_sharing(sharing: &Sharing, room: &mut salve_api::Room) {
     let sharing = sharing.borrow();
     let Some((_, users)) = sharing.as_ref().filter(|(current, _)| *current == room.id) else { return };
@@ -85,13 +85,13 @@ pub(crate) fn mark_sharing(sharing: &Sharing, room: &mut salve_api::Room) {
 }
 
 pub(crate) struct Calls {
-    /// `None` sem motor de mídia.
+    /// `None` without a media engine.
     inbox: Option<(UnboundedSender<Msg>, UnboundedSender<Signal>)>,
     pub(crate) sharing: Sharing,
 }
 
 impl Calls {
-    /// O futuro devolvido é o laço das chamadas e precisa rodar junto com o núcleo.
+    /// Run the returned call loop alongside the core.
     pub(crate) fn new(
         setup: Option<CallSetup>,
         events: UnboundedSender<Event>,
@@ -106,16 +106,16 @@ impl Calls {
         (Self { inbox: Some((inbox, signals)), sharing }, Some(task))
     }
 
-    /// Recebe só os pedidos da seção "Chamadas" de [`Command`].
+    /// Accept only [`Command`] variants in the calls section.
     pub(crate) async fn handle(&self, command: Command) -> Result<Outcome> {
-        let unavailable = || Failure::new(FailureKind::CallsUnavailable, "sem motor de chamadas");
+        let unavailable = || Failure::new(FailureKind::CallsUnavailable, "No call engine");
         let (inbox, _) = self.inbox.as_ref().ok_or_else(unavailable)?;
         let (reply, answer) = oneshot::channel();
         inbox.unbounded_send(Msg::Command(command, reply)).map_err(|_| unavailable())?;
-        answer.await.map_err(|_| Failure::new(FailureKind::Cancelled, "pedido de chamada interrompido"))?
+        answer.await.map_err(|_| Failure::new(FailureKind::Cancelled, "Call request canceled"))?
     }
 
-    /// Passa a acompanhar as chamadas desta conta. Chame antes de a sincronização começar.
+    /// Monitor this account's calls. Install before starting sync.
     pub(crate) fn attach(&self, session: &Rc<Session>) {
         let Some((inbox, signals)) = &self.inbox else { return };
         let client = &session.client;
@@ -179,12 +179,12 @@ impl Calls {
         let _ = inbox.unbounded_send(Msg::Attach(Rc::clone(session)));
     }
 
-    /// Sai da chamada, se houver, e esquece a conta. Termina depois de a saída ser enviada.
+    /// Leave any active call and release the account. Completes after sending the leave.
     pub(crate) async fn detach(&self) {
         let Some((inbox, _)) = &self.inbox else { return };
         let (done, finished) = oneshot::channel();
         if inbox.unbounded_send(Msg::Detach(done)).is_ok() {
-            // O erro só acontece se o laço já acabou.
+            // This fails only if the call loop has already exited.
             let _ = finished.await;
         }
     }

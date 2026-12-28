@@ -9,7 +9,7 @@ window.start = (server) => {
   }, 100);
 };
 
-// Pixel central e quadros de um vídeo colocado pelo motor, lidos do próprio elemento.
+// Read the center pixel and frame count from the video element placed by the engine.
 window.sample = async (track, milliseconds = 1000) => {
   window.harness.place(track, 0, new Float32Array());
   await new Promise((resolve) => setTimeout(resolve, 500));

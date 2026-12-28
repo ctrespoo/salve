@@ -1,4 +1,4 @@
-//! Câmera pelo Media Foundation. Só é aberta quando a pessoa liga a câmera.
+//! Media Foundation camera capture. Only open the device when the user enables it.
 
 use super::{audio::Worker, video::Frames};
 use libwebrtc::{
@@ -20,7 +20,7 @@ use std::{
     time::Instant,
 };
 
-/// A prévia local passa a existir depois que a faixa é publicada e recebe um nome.
+/// Local preview becomes available once the published track has an identifier.
 pub(super) type Preview = Arc<Mutex<Option<TrackId>>>;
 
 fn query() -> Result<Vec<CameraInfo>, Failure> {
@@ -33,14 +33,14 @@ fn id(camera: &CameraInfo) -> MediaDeviceId {
 }
 
 pub(super) fn devices() -> Result<Vec<MediaDevice>, Failure> {
-    // O Media Foundation inicia o COM em outro modo que o áudio: precisa de um fio só dele.
+    // Media Foundation requires a different COM apartment from the audio engine. Use a dedicated thread.
     let list = || {
         Ok(query()?
             .iter()
             .map(|camera| MediaDevice { id: id(camera), name: camera.human_name().into() })
             .collect())
     };
-    std::thread::spawn(list).join().map_err(|_| Failure::new(FailureKind::Unexpected, "lista de câmeras"))?
+    std::thread::spawn(list).join().map_err(|_| Failure::new(FailureKind::Unexpected, "Camera list"))?
 }
 
 fn failure(detail: &str) -> Failure {
@@ -49,7 +49,7 @@ fn failure(detail: &str) -> Failure {
     Failure::new(kind, detail)
 }
 
-/// Perto de 720p a 30 quadros, no formato que a câmera oferecer.
+/// Choose the closest offered format to 720p at 30 fps.
 fn open(index: &CameraIndex) -> Result<Camera, Failure> {
     let mut last = String::new();
     for format in [FrameFormat::MJPEG, FrameFormat::NV12, FrameFormat::YUYV] {
@@ -73,14 +73,14 @@ fn index_of(wanted: Option<&MediaDeviceId>) -> Result<(CameraIndex, bool), Failu
     let fallback = wanted.is_some() && chosen.is_none();
     let camera = chosen
         .or_else(|| cameras.first())
-        .ok_or_else(|| Failure::new(FailureKind::DeviceNotFound, "nenhuma câmera"))?;
+        .ok_or_else(|| Failure::new(FailureKind::DeviceNotFound, "No camera"))?;
     Ok((camera.index().clone(), fallback))
 }
 
-/// Resposta da abertura: a fonte a publicar e se a câmera escolhida foi trocada pela padrão.
+/// Return the video source and whether the default camera replaced the selected one.
 pub(super) type Opened = Result<(NativeVideoSource, bool), Failure>;
 
-/// Abre a câmera em um fio. `opened` é chamado uma vez; `lost`, se ela parar depois.
+/// Open the camera on a worker thread. Call `opened` once and `lost` on a later disconnection.
 pub(super) fn start(
     wanted: Option<MediaDeviceId>,
     frames: Arc<Frames>,
@@ -90,7 +90,7 @@ pub(super) fn start(
 ) -> Result<Worker, Failure> {
     let runtime = tokio::runtime::Handle::current();
     Worker::spawn("salve-camera", move |stop| {
-        // A fonte de vídeo do libwebrtc agenda tarefas no tokio.
+        // The libwebrtc video source schedules tasks on Tokio.
         let _runtime = runtime.enter();
         let started = index_of(wanted.as_ref()).and_then(|(index, fallback)| Ok((open(&index)?, fallback)));
         let (mut camera, fallback) = match started {
@@ -111,7 +111,7 @@ pub(super) fn start(
             let mut i420 = I420Buffer::new(width, height);
             let (stride_y, stride_u, stride_v) = i420.strides();
             let (y, u, v) = i420.data_mut();
-            // "ABGR" do libyuv é R, G, B, A na memória.
+            // In memory, libyuv ABGR uses the byte order R, G, B, A.
             yuv_helper::abgr_to_i420(
                 image.as_raw(),
                 image.width() * 4,
@@ -146,7 +146,7 @@ pub(super) fn start(
             source.capture_frame(&frame);
         }
         if let Err(error) = camera.stop_stream() {
-            log::warn!("ao fechar a câmera: {error}");
+            log::warn!(error:? = error; "Could not stop camera");
         }
     })
 }

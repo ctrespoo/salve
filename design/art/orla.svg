@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1600 1120">
+  <defs>
+    <g id="tile" fill="none" stroke="#6596ad" stroke-opacity=".135" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <!-- A seaside promenade, a jangada, shells and a flying fish. -->
+      <g transform="translate(12 22) rotate(-8 45 35)">
+        <path d="M0 50h91q-9 15-27 15H26Q9 65 0 50Zm48-1V2L11 42h37m8-29q26 15 26 29H56zM33 10q12-6 15-8"/>
+        <path d="M8 73q12 8 25 0t25 0 25 0"/>
+      </g>
+      <path d="M123 51q18-5 25 10 6-17 23-21m-2 39q10-8 20 3 5-12 15-10"/>
+      <g transform="translate(249 60) rotate(16)">
+        <path d="M-22 5q-8-20 7-30 10-6 16 3 8-13 18-4 8 7 3 17 18 0 10 14-7 12-32 24-15-4-26-11-12-9 4-13Z"/>
+        <path d="m0 26 1-48M2 24 21-9M-3 24-22 5m22 18-15-39m18 48-9 4-8-10"/>
+      </g>
+      <g transform="translate(300 56)">
+        <path d="M0 17h86M14 17a26 26 0 0 1 52 0M8 29h41m8 0h19M22 41h26M41-19v-9M13-7l-8-7M67-5l8-8"/>
+      </g>
+      <g transform="translate(102 165) rotate(-16)">
+        <path d="M-50 19q3-37 48-44 24-1 42 21Q22 21-5 26q-18 1-45-7Zm84-15 19-17-3 15 7 14-22-5M-22-17l-6-14q20-1 31 6M4 16q5 10 0 20-14-1-21-13M-7-19q-7 23-24 24"/>
+        <circle cx="-29" cy="-2" r="3"/>
+      </g>
+      <path d="M211 186c-14-22-10-50 6-57q20-11 29 12t-3 48q-15 23-32-3ZM214 146q8-6 15-1l17-9m-17 9v23m-10-41q-1-17 9-20m6 4q-4-10-14-5m8 2q15-13 22-1"/>
+      <path d="M277 162q24-28 48-4t50-3m-96 22q23-24 46-2t51-5m-92 22q19-19 41-2t49-6"/>
+      <path d="M2 234c25-31 57-31 83-6s58 31 89 3m-170 20c26-27 49-28 80-1s67 22 99-7M264 246q10 8 20 0t20 0m29-17q12 3 15 16 3-13 16-16-13-4-16-15-3 11-15 15Z"/>
+      <circle cx="38" cy="140" r="6"/><circle cx="24" cy="159" r="3"/>
+      <circle cx="170" cy="191" r="4"/><circle cx="320" cy="108" r="5"/><circle cx="380" cy="112" r="2.5"/><circle cx="213" cy="246" r="3.5"/>
+    </g>
+    <g id="row">
+      <use xlink:href="#tile"/>
+      <use xlink:href="#tile" x="400"/>
+      <use xlink:href="#tile" x="800"/>
+      <use xlink:href="#tile" x="1200"/>
+      <use xlink:href="#tile" x="1600"/>
+    </g>
+  </defs>
+  <use xlink:href="#row"/>
+  <use xlink:href="#row" x="-200" y="280"/>
+  <use xlink:href="#row" y="560"/>
+  <use xlink:href="#row" x="-200" y="840"/>
+</svg>

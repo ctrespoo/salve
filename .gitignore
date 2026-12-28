@@ -5,3 +5,13 @@ node_modules/
 /deploy/release.env
 /deploy/keys/
 *.minisign.key
+update.key
+.env
+.env.*
+!.env.example
+*.pfx
+*.p12
+*.pem
+*.log
+.DS_Store
+Thumbs.db

@@ -1,4 +1,4 @@
-//! Chaves de mídia (E2EE): geração, envio e recebimento por to-device cifrado com Olm.
+//! Generate media encryption keys and exchange them via Olm-encrypted to-device messages.
 
 use crate::error::{self, Result};
 use matrix_sdk::{
@@ -16,9 +16,9 @@ use serde_json::json;
 
 const EVENT_TYPE: &str = "io.element.call.encryption_keys";
 
-/// Depois deste tempo, a entrada de alguém troca a chave: quem chega não lê o que veio antes.
+/// Rotate on joins after this interval to protect earlier media.
 pub(super) const ROTATE_ON_JOIN_AFTER_MS: i64 = 10_000;
-/// Espera antes de cifrar com uma chave nova, para ela chegar aos demais.
+/// Give the new key time to reach other devices before using it.
 pub(super) const ACTIVATION_DELAY_MS: i64 = 1_500;
 
 #[derive(Clone, Copy)]
@@ -63,7 +63,7 @@ pub(super) struct CallKeysEventContent {
     member: Option<WireMember>,
 }
 
-/// Chave recebida de um aparelho, já autenticada pelo Olm.
+/// Key received from a device and authenticated by Olm.
 pub(super) struct Received {
     pub(super) room: String,
     pub(super) user: OwnedUserId,
@@ -71,7 +71,7 @@ pub(super) struct Received {
     pub(super) keys: Vec<(u8, Vec<u8>)>,
 }
 
-/// Valida a origem. Chaves em texto claro são descartadas: qualquer servidor poderia forjá-las.
+/// Verify the origin and discard unencrypted keys that a server could forge.
 pub(super) fn accept(
     event: ToDeviceEvent<CallKeysEventContent>,
     encryption: Option<EncryptionInfo>,
@@ -84,7 +84,7 @@ pub(super) fn accept(
         (Some(proven), _) => proven,
         (None, claimed) => claimed?,
     };
-    // O Element Call atual manda as duas formas e lê `media_key` primeiro.
+    // Element Call sends both forms and reads `media_key` first.
     let keys = match (media_key, keys) {
         (Some(key), _) | (None, Some(WireKeys::One(key))) => vec![key],
         (None, Some(WireKeys::Many(keys))) => keys,
@@ -101,7 +101,7 @@ pub(super) fn accept(
     Some(Received { room: room_id, user: event.sender, device, keys })
 }
 
-/// Envia a chave aos aparelhos e devolve os que a receberam.
+/// Send the key to devices and return the successful recipients.
 pub(super) async fn send(
     client: &Client,
     room: &RoomId,
@@ -114,9 +114,9 @@ pub(super) async fn send(
     for (user, device) in &targets {
         let mut found = encryption.get_device(user, device).await.ok().flatten();
         if found.is_none() {
-            // Aparelho ainda desconhecido: pede a lista atual de quem entrou.
+            // Request a fresh device list for a participant with an unknown device.
             if let Err(error) = encryption.request_user_identity(user).await {
-                log::warn!("aparelhos de {user} indisponíveis: {error}");
+                log::warn!(error:? = error; "Could not load devices for a participant");
             }
             found = encryption.get_device(user, device).await.ok().flatten();
         }
@@ -130,7 +130,7 @@ pub(super) async fn send(
     let content = json!({
         "room_id": room,
         "media_key": media_key,
-        // Clientes anteriores ao `media_key` só leem este.
+        // Older clients only understand this representation.
         "keys": media_key,
         "member": { "claimed_device_id": own_device },
         "session": { "application": "m.call", "call_id": "", "scope": "m.room" },
@@ -153,7 +153,7 @@ pub(super) async fn send(
             .filter(|target| !failed.contains(target))
             .collect(),
         Err(error) => {
-            log::warn!("chave de mídia não enviada: {error}");
+            log::warn!(error:? = error; "Could not send media key");
             Vec::new()
         }
     }
@@ -174,7 +174,7 @@ mod tests {
                 "member": { "claimed_device_id": "DEV" },
             },
         }))
-        .expect("evento de teste");
+        .expect("Test event");
         assert!(accept(event, None).is_none());
     }
 }

@@ -1,4 +1,4 @@
-//! Menções: no envio viram link matrix.to e `m.mentions`; no recebimento, as duas formas contam.
+//! Encode mentions as matrix.to links and `m.mentions`. Accept either form when reading.
 
 use matrix_sdk::{
     Room as SdkRoom,
@@ -14,7 +14,7 @@ use matrix_sdk::{
 use salve_api::Person;
 use std::collections::BTreeSet;
 
-/// Onde `wanted` aparece como palavra: `@ana` não vale dentro de `@anabela` nem de `@ana:servidor`.
+/// Match whole words only. `@ana` must skip `@anabela` and `@ana:example.org`.
 fn find_word(text: &str, wanted: &str) -> Option<usize> {
     text.match_indices(wanted).map(|(at, _)| at).find(|&at| {
         let before = text[..at].chars().next_back();
@@ -27,7 +27,7 @@ fn find_word(text: &str, wanted: &str) -> Option<usize> {
     })
 }
 
-/// Troca cada `@nome` fora de trechos de código por um link em markdown.
+/// Replace each `@name` outside code spans with a Markdown link.
 fn link(text: &str, people: &[(&str, &UserId)]) -> String {
     let mut marked = String::with_capacity(text.len());
     for (index, part) in text.split('`').enumerate() {
@@ -40,7 +40,7 @@ fn link(text: &str, people: &[(&str, &UserId)]) -> String {
         }
         let mut rest = part;
         loop {
-            // O primeiro que aparecer; entre dois no mesmo lugar, o nome mais longo.
+            // Prefer earlier matches and break ties by longest name.
             let next = people
                 .iter()
                 .filter_map(|(name, user)| {
@@ -65,22 +65,27 @@ fn link(text: &str, people: &[(&str, &UserId)]) -> String {
     marked
 }
 
-/// Conteúdo de uma mensagem de texto com o que ela cita.
+/// Build the message content and its mentions.
 pub(crate) async fn content(
     room: &SdkRoom,
     text: &str,
     cited: &salve_api::Mentions,
 ) -> RoomMessageEventContentWithoutRelation {
+    // A hidden name is not an instruction to notify someone. Only scan
+    // the text that will be visible in the plain-text fallback.
+    let visible = salve_api::spoiler::display(text, false);
     let people: Vec<(&str, OwnedUserId)> = cited
         .people
         .iter()
         .filter_map(|person| Some((&*person.name, UserId::parse(person.id.as_str()).ok()?)))
-        .filter(|(name, user)| find_word(text, &format!("@{name}")).is_some() || text.contains(user.as_str()))
+        .filter(|(name, user)| {
+            find_word(&visible, &format!("@{name}")).is_some() || visible.contains(user.as_str())
+        })
         .collect();
     let mut mentions = Mentions::new();
     mentions.user_ids = people.iter().map(|(_, user)| user.clone()).collect();
-    // Identificadores completos (`@nome:servidor`) digitados no texto.
-    for word in text.split_whitespace() {
+    // Fully qualified user IDs typed into the text.
+    for word in visible.split_whitespace() {
         let word = word.trim_end_matches([',', '.', '!', '?', ':', ';', ')']);
         if word.starts_with('@')
             && let Ok(user) = UserId::parse(word)
@@ -90,29 +95,38 @@ pub(crate) async fn content(
         }
     }
     if cited.everyone
-        && (find_word(text, "@sala").is_some() || find_word(text, "@room").is_some())
+        && (find_word(&visible, "@sala").is_some() || find_word(&visible, "@room").is_some())
         && let Some(me) = room.client().user_id()
     {
         mentions.room = room.power_levels_or_default().await.user_can_trigger_room_notification(me);
     }
 
     let borrowed: Vec<(&str, &UserId)> = people.iter().map(|(name, user)| (*name, &**user)).collect();
-    let marked = link(text, &borrowed);
-    let mut content = if marked == text {
-        RoomMessageEventContentWithoutRelation::text_markdown(text)
+    let mut content = if let std::borrow::Cow::Owned(plain) = visible {
+        let html = crate::spoilers::html(text, |part| link(part, &borrowed));
+        RoomMessageEventContentWithoutRelation::text_html(plain, html)
     } else {
-        let mut message = TextMessageEventContent::markdown(marked);
-        // O texto simples continua sendo o que a pessoa escreveu.
-        message.body = text.to_owned();
-        RoomMessageEventContentWithoutRelation::new(MessageType::Text(message))
+        ordinary(text, &borrowed)
     };
     content.mentions = Some(mentions);
     content
 }
 
-/// Pessoas apontadas por links no HTML, com o rótulo de cada um.
+fn ordinary(text: &str, people: &[(&str, &UserId)]) -> RoomMessageEventContentWithoutRelation {
+    let marked = link(text, people);
+    if marked == text {
+        RoomMessageEventContentWithoutRelation::text_markdown(text)
+    } else {
+        let mut message = TextMessageEventContent::markdown(marked);
+        // Preserve the original plain text.
+        message.body = text.to_owned();
+        RoomMessageEventContentWithoutRelation::new(MessageType::Text(message))
+    }
+}
+
+/// Collect each HTML user link and its label.
 fn links(html: &str) -> Vec<(OwnedUserId, String)> {
-    // A citação da resposta não é o que esta pessoa escreveu.
+    // Exclude the quoted message from the sender's mentions.
     let html = html.rsplit_once("</mx-reply>").map_or(html, |(_, rest)| rest);
     html.split("<a href=\"")
         .skip(1)
@@ -132,7 +146,7 @@ fn links(html: &str) -> Vec<(OwnedUserId, String)> {
         .collect()
 }
 
-/// Os links a pessoas de uma mensagem recebida.
+/// User links in an incoming message.
 pub(crate) fn linked(kind: &MessageType) -> Vec<(OwnedUserId, String)> {
     let formatted = match kind {
         MessageType::Text(text) => text.formatted.as_ref(),
@@ -143,16 +157,16 @@ pub(crate) fn linked(kind: &MessageType) -> Vec<(OwnedUserId, String)> {
     formatted.map(|formatted| links(&formatted.body)).unwrap_or_default()
 }
 
-/// O que uma mensagem recebida cita.
+/// Mentions in an incoming message.
 #[derive(Default)]
 pub(crate) struct Cited {
-    /// Pessoa e o nome com que ela aparece no texto, quando há link.
+    /// User ID and display name from the link, when present.
     pub(crate) people: Vec<(OwnedUserId, Option<String>)>,
     pub(crate) me: bool,
 }
 
-/// Junta `m.mentions` e os links, e devolve o texto com `@` na frente dos nomes citados: o Element
-/// escreve só o nome no texto simples.
+/// Merge `m.mentions` and user links. Prefix names with `@` for clients such as Element that omit it from
+/// plain text.
 pub(crate) fn read(
     body: &mut String,
     kind: &MessageType,
@@ -163,7 +177,7 @@ pub(crate) fn read(
     let mut seen = BTreeSet::new();
     for (user, label) in linked(kind) {
         let name = label.strip_prefix('@').unwrap_or(&label);
-        // Um link sem texto não cita ninguém pelo nome, e o "@" cairia em qualquer lugar.
+        // Empty labels have no location in the text where we can insert an @.
         if !name.is_empty()
             && !body.contains(&format!("@{name}"))
             && !body.contains(user.as_str())
@@ -185,7 +199,7 @@ pub(crate) fn read(
     cited
 }
 
-/// A pessoa citada com o nome que está no texto, para a interface achá-la.
+/// Use the displayed name so the UI can find it in the message.
 pub(crate) fn named(mut person: Person, name: Option<&str>) -> Person {
     if let Some(name) = name {
         person.name = name.into();

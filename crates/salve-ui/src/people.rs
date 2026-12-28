@@ -1,18 +1,258 @@
 use super::*;
+
+const PAGE: usize = 6;
+
+#[derive(Default)]
+pub(super) struct Contacts {
+    entries: Vec<(String, Person)>,
+    local: bool,
+    filter: String,
+    shown: usize,
+}
+
+fn fallback(id: &UserId) -> Person {
+    let name = id.as_str().split_once(':').map_or(id.as_str(), |(name, _)| name).trim_start_matches('@');
+    Person { id: id.clone(), name: name.into(), avatar: None }
+}
+
 impl Salve {
-    pub(super) fn find_people(&mut self, cx: &App) {
-        self.form.search_after = None;
-        let query = self.text(Field::Query, cx);
-        if !query.is_empty() {
-            self.send(Command::FindPeople { query })
+    pub(super) fn refresh_contacts(&mut self) {
+        if matches!(self.dialog, Some(Dialog::NewChat | Dialog::Group | Dialog::Invite(_))) {
+            self.index_contacts(false)
+        } else if matches!(self.dialog, Some(Dialog::ChooseContact(_))) {
+            self.index_contacts(true)
         }
     }
-    pub(super) fn people_form(&self, room: Option<&RoomId>, direct: bool) -> Div {
+
+    pub(super) fn prepare_contacts(&mut self) {
+        self.index_contacts(false);
+        self.form.contacts.local = !self.form.contacts.entries.is_empty();
+        self.form.contacts.shown = PAGE;
+    }
+
+    pub(super) fn prepare_share_contacts(&mut self) {
+        self.index_contacts(true);
+        self.form.contacts.local = true;
+        self.form.contacts.shown = PAGE;
+    }
+
+    fn index_contacts(&mut self, sharing: bool) {
+        let entries = &mut self.form.contacts.entries;
+        entries.clear();
+        if !sharing && self.desk.contacts.is_empty() {
+            return;
+        }
+        // Use only local display names. Do not fetch hundreds of public profiles
+        // or announce who is in this person's address book to external providers.
+        let known: HashMap<_, _> = self
+            .members
+            .iter()
+            .flat_map(|m| m.iter().map(|m| &m.person))
+            .chain(self.rooms.iter().filter_map(|r| match &r.kind {
+                RoomKind::Direct { with, .. } if r.membership == Membership::Joined => Some(with),
+                _ => None,
+            }))
+            .filter(|person| self.desk.contacts.binary_search(&person.id).is_ok())
+            .map(|p| (&p.id, p))
+            .collect();
+        for id in self.desk.contacts.iter() {
+            if self.desk.ignored.iter().any(|p| p.id == *id) {
+                continue;
+            }
+            let person = known.get(id).copied().cloned().unwrap_or_else(|| fallback(id));
+            entries.push((picker::fold(&format!("{} {}", person.name, person.id)), person));
+        }
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        if sharing {
+            // Include existing one-to-one chats, even if the address book is empty.
+            let mut seen = HashSet::new();
+            for room in &*self.rooms {
+                if let RoomKind::Direct { with, .. } = &room.kind
+                    && room.membership == Membership::Joined
+                    && self.desk.contacts.binary_search(&with.id).is_err()
+                    && !self.desk.ignored.iter().any(|p| p.id == with.id)
+                    && seen.insert(&with.id)
+                {
+                    entries.push((picker::fold(&format!("{} {}", with.name, with.id)), with.clone()));
+                }
+            }
+        }
+    }
+
+    fn share_options(&self) -> impl Iterator<Item = &Person> {
+        let contacts = &self.form.contacts;
+        contacts
+            .entries
+            .iter()
+            .filter(|(key, person)| {
+                key.contains(&contacts.filter) && !self.account().is_some_and(|me| me.user_id == person.id)
+            })
+            .map(|(_, person)| person)
+    }
+
+    pub(super) fn choose_first_contact(&mut self, w: &mut Window, cx: &mut Cx) {
+        let Some(Dialog::ChooseContact(room)) = &self.dialog else { return };
+        let first = self.share_options().next().cloned();
+        if let Some(person) = first {
+            self.show(Dialog::ConfirmContact { person, room: room.clone() }, w, cx);
+        }
+    }
+
+    pub(super) fn choose_contact_form(&self, room: &RoomId) -> Div {
+        let t = self.t;
+        let mut options = self.share_options().peekable();
+        let mut d = col()
+            .gap_2()
+            .when_some(self.account(), |d, me| {
+                let person = self.contact_person(&me.user_id);
+                d.child(self.menu(
+                    "qr-code",
+                    t.share_profile,
+                    show(Dialog::ConfirmContact { person, room: room.clone() }),
+                ))
+            })
+            .child(self.field(Field::Query, "search", t.contact_picker))
+            .child(self.hint(t.contact_privacy));
+        if options.peek().is_none() {
+            return d.child(self.hint(if self.form.contacts.entries.is_empty() {
+                t.contacts_empty
+            } else {
+                t.contacts_no_match
+            }));
+        }
+        for person in options.by_ref().take(self.form.contacts.shown) {
+            let action = show(Dialog::ConfirmContact { person: person.clone(), room: room.clone() });
+            d = d.child(
+                self.hit(format!("pick-contact-{}", person.id), person.id.to_string(), action)
+                    .gap_2()
+                    .p_2()
+                    .child(self.contact_identity(person))
+                    .child(icon("chevron-right", 16., self.p.sub)),
+            );
+        }
+        if options.next().is_some() {
+            d = d.child(self.btn("chevron-down", t.load_more, |s, _, _| s.form.contacts.shown += PAGE));
+        }
+        d
+    }
+
+    /// A submitted filter can outlive its dialog while focus changes.
+    /// Only the directory tab may send text to the provider.
+    fn directory_active(&self) -> bool {
+        matches!(self.dialog, Some(Dialog::NewChat | Dialog::Group | Dialog::Invite(_)))
+            && !self.form.contacts.local
+    }
+
+    pub(super) fn people_changed(&mut self, cx: &App) {
+        self.requests.pending.get_mut().retain(|_, op| !matches!(op, Pending::People));
+        self.form.searched = false;
+        self.form.people = Arc::default();
+        self.form.contacts.shown = PAGE;
+        let input = self.value(Field::Query, cx);
+        self.form.contacts.filter = picker::fold(input.trim());
+        self.form.search_after =
+            (self.directory_active() && !input.trim().is_empty()).then(|| self.platform.now_ms() + 250);
+    }
+
+    fn contact_scope(&mut self, local: bool, w: &mut Window, cx: &mut Cx) {
+        if self.form.contacts.local != local {
+            self.form.contacts.local = local;
+            // Don't carry a private filter over to a network search.
+            self.set(Field::Query, "", w, cx);
+            self.people_changed(cx);
+            self.error = None;
+        }
+        self.focus_field(Field::Query, w, cx)
+    }
+
+    pub(super) fn contact_person(&self, id: &UserId) -> Person {
+        if let Some(me) = self.account().filter(|account| account.user_id == *id) {
+            return Person { id: id.clone(), name: Arc::clone(&me.display_name), avatar: me.avatar.clone() };
+        }
+        if let Some(with) = self.rooms.iter().find_map(|room| match &room.kind {
+            RoomKind::Direct { with, .. } if with.id == *id && room.membership == Membership::Joined => {
+                Some(with)
+            }
+            _ => None,
+        }) {
+            return with.clone();
+        }
+        if let Some(member) =
+            self.members.as_ref().and_then(|people| people.iter().find(|p| p.person.id == *id))
+        {
+            return member.person.clone();
+        }
+        fallback(id)
+    }
+
+    pub(super) fn group_with(person: Person) -> impl Click {
+        move |s, w, cx| {
+            s.show(Dialog::Group, w, cx);
+            s.form.selected.push(person.clone());
+        }
+    }
+
+    pub(super) fn find_people(&mut self, cx: &App) {
+        self.form.search_after = None;
+        if !self.directory_active() {
+            return;
+        }
+        let input = self.text(Field::Query, cx);
+        if let Some(query) = links::person_query(input.clone()) {
+            self.send(Command::FindPeople { query })
+        } else {
+            self.form.searched = !input.is_empty();
+        }
+    }
+    fn chat_action(&self, symbol: &str, color: u32, name: &'static str, action: impl Click) -> Button {
+        self.hit(format!("quick-{symbol}"), name, action)
+            .flex_1()
+            .min_w_0()
+            .min_h(px(54.))
+            .p_2()
+            .gap_2()
+            .rounded(px(14.))
+            .bg(rgb(self.p.panel))
+            .child(
+                center()
+                    .size(px(32.))
+                    .flex_none()
+                    .bg(rgb(self.p.soft))
+                    .rounded_full()
+                    .child(icon(symbol, 18., color)),
+            )
+            .child(bold(name, 13., self.p.fg).min_w_0().flex_1().whitespace_normal())
+    }
+
+    pub(super) fn people_form(&self, room: Option<&RoomId>, direct: bool, cx: &App) -> Div {
         let t = self.t;
         let p = self.p;
-        let mut d = col().gap_4();
+        let mut d = col().gap_3();
         if direct {
-            d = d.child(self.btn("users", t.group, show(Dialog::Group))).child(self.hint(t.search_help))
+            d = d.child(
+                col()
+                    .gap_2()
+                    .child(
+                        row()
+                            .gap_2()
+                            .when_some(self.account(), |d, account| {
+                                let user = account.user_id.clone();
+                                d.child(self.chat_action(
+                                    "notebook",
+                                    p.accent,
+                                    t.to_myself,
+                                    move |s, w, cx| s.submit_form(Command::StartDirect(user.clone()), w, cx),
+                                ))
+                            })
+                            .child(self.chat_action("users", p.ok, t.group, show(Dialog::Group))),
+                    )
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(self.chat_action("globe", p.blue, t.rooms_public, show(Dialog::Directory)))
+                            .child(self.chat_action("qr-code", p.violet, t.my_qr, Self::show_my_code)),
+                    ),
+            );
         } else if let Some(id) = room {
             d = d.child(self.name(id).to_owned()).child(self.btn(
                 "link",
@@ -22,44 +262,67 @@ impl Salve {
         } else {
             d = d.child(self.creation_photo()).child(self.field(Field::Name, "users", t.group_name))
         }
-        let busy =
-            self.form.search_after.is_none() && self.slow(|cmd| matches!(cmd, Command::FindPeople { .. }));
-        d = d.child(self.field(
-            Field::Query,
-            "search",
-            if !direct && room.is_none() { t.invite_people } else { t.people_label },
-        ));
-        if busy {
-            d = d.child(row().gap_2().child(icon("clock", 16., p.sub)).child(self.hint(t.searching_now)))
-        }
-        if !busy && self.form.searched && self.form.people.is_empty() {
-            d = d.child(self.hint(t.none));
-        }
-        for person in self.form.people.iter() {
-            if self.form.selected.iter().any(|p| p.id == person.id) {
-                continue;
-            }
-            let target = person.clone();
-            d = d.child(
-                self.hit(format!("user{}", person.id), person.name.to_string(), move |s, w, cx| {
-                    if direct {
-                        s.submit_form(Command::StartDirect(target.id.clone()), w, cx)
-                    } else {
-                        s.form.selected.push(target.clone());
-                        s.set(Field::Query, "", w, cx);
-                        s.fields[&Field::Query].update(cx, |i, cx| i.focus(w, cx))
-                    }
-                })
-                .gap_3()
-                .p_2()
-                .child(self.face(person, 42.))
+        let contacts = &self.form.contacts;
+        let local = contacts.local;
+        let count = contacts.entries.len();
+        let label: SharedString =
+            if count == 0 { t.contacts.into() } else { format!("{} ({count})", t.contacts).into() };
+        d = d.child(
+            row()
+                .gap_1()
+                .flex_wrap()
+                .child(self.choice(label, local, |s, w, cx| s.contact_scope(true, w, cx)).flex_1())
                 .child(
-                    fill()
-                        .child(bold(person.name.to_string(), 15., p.fg))
-                        .child(self.hint(person.id.to_string())),
-                )
-                .child(icon(if direct { "arrow-right" } else { "plus" }, 20., p.accent)),
-            )
+                    self.choice(t.contacts_directory, !local, |s, w, cx| s.contact_scope(false, w, cx))
+                        .flex_1(),
+                ),
+        );
+        let title = if local {
+            t.contacts_search
+        } else if !direct && room.is_none() {
+            t.invite_people
+        } else {
+            t.people_label
+        };
+        d = d.child(self.field(Field::Query, "search", title));
+        let eligible = |person: &Person| {
+            !self.account().is_some_and(|me| me.user_id == person.id)
+                && !self.form.selected.iter().any(|p| p.id == person.id)
+                && !self.desk.ignored.iter().any(|p| p.id == person.id)
+        };
+        if local {
+            let mut filtered = contacts
+                .entries
+                .iter()
+                .filter(|(key, p)| key.contains(&contacts.filter) && eligible(p))
+                .map(|(_, p)| p)
+                .peekable();
+            if filtered.peek().is_none() {
+                d = d.child(self.hint(if contacts.entries.is_empty() {
+                    t.contacts_empty
+                } else {
+                    t.contacts_no_match
+                }));
+            }
+            d = d.children(filtered.by_ref().take(contacts.shown).map(|p| self.person_option(p, direct)));
+            if filtered.next().is_some() {
+                d = d.child(self.btn("chevron-down", t.load_more, |s, _, _| s.form.contacts.shown += PAGE));
+            }
+            d = d.child(self.hint(t.contacts_info));
+        } else {
+            let busy = self.form.search_after.is_none()
+                && self.slow(|cmd| matches!(cmd, Command::FindPeople { .. }));
+            if busy {
+                d = d.child(row().gap_2().child(icon("clock", 16., p.sub)).child(self.hint(t.searching_now)))
+            }
+            if self.value(Field::Query, cx).trim().is_empty() {
+                d = d.child(self.hint(t.search_help));
+            }
+            let mut found = self.form.people.iter().filter(|p| eligible(p)).peekable();
+            if !busy && self.form.searched && found.peek().is_none() {
+                d = d.child(self.hint(t.none));
+            }
+            d = d.children(found.map(|p| self.person_option(p, direct)));
         }
         if !direct {
             let room = room.cloned();
@@ -96,6 +359,41 @@ impl Salve {
         }
         d
     }
+    fn person_option(&self, person: &Person, direct: bool) -> Div {
+        let p = self.p;
+        let target = person.clone();
+        row()
+            .gap_1()
+            .child(
+                self.hit(format!("user{}", person.id), person.name.to_string(), move |s, w, cx| {
+                    if direct {
+                        s.submit_form(Command::StartDirect(target.id.clone()), w, cx)
+                    } else {
+                        s.form.selected.push(target.clone());
+                        s.set(Field::Query, "", w, cx);
+                        s.focus_field(Field::Query, w, cx)
+                    }
+                })
+                .gap_3()
+                .p_2()
+                .min_w_0()
+                .flex_1()
+                .child(self.face(person, 42.))
+                .child(
+                    fill()
+                        .child(bold(person.name.to_string(), 15., p.fg).truncate())
+                        .child(self.hint(person.id.to_string()).truncate()),
+                )
+                .child(icon(if direct { "arrow-right" } else { "plus" }, 20., p.accent)),
+            )
+            .when(direct, |d| {
+                d.child(
+                    self.tool("info", self.t.person_profile, show(Dialog::Person(person.clone())))
+                        .id(format!("contact-{}", person.id)),
+                )
+            })
+    }
+
     pub(super) fn join_address(&mut self, w: &mut Window, cx: &mut Cx) {
         let address = self.text(Field::Topic, cx);
         if address.is_empty() {
@@ -133,6 +431,7 @@ impl Salve {
         let t = self.t;
         col()
             .gap_3()
+            .child(self.btn("globe", t.explore_public, show(Dialog::Directory)))
             .child(self.field(Field::Topic, "link", t.join_by))
             .child(self.btn("arrow-right", t.join, Self::join_address))
             .child(self.divider(t.or, self.p.sub))
@@ -147,7 +446,11 @@ impl Salve {
                 let cmd = Command::CreateCommunity {
                     name: s.text(Field::Name, cx),
                     avatar: s.form.photo.clone(),
-                    with_default_channels: s.form.defaults,
+                    default_channels: s.form.defaults.then(|| DefaultChannels {
+                        general: s.t.general_channel.into(),
+                        announcements: s.t.announcement_channel.into(),
+                        voice: s.t.voice_room.into(),
+                    }),
                 };
                 s.submit_form(cmd, w, cx)
             }))
@@ -179,22 +482,29 @@ impl Salve {
             if let Some(space) =
                 self.space(id).filter(|space| space.categories.iter().any(|c| c.id.is_some()))
             {
-                d = d.child(self.section(t.category)).child(row().gap_2().flex_wrap().children(
-                    space.categories.iter().map(|c| {
-                        let id = c.id.clone();
-                        self.choice(
-                            display_name(&c.name, t.channels).to_string(),
-                            id == self.form.category,
-                            move |s, _, _| s.form.category = id.clone(),
-                        )
-                    }),
-                ))
+                d = d.child(self.section(t.category)).child(
+                    row()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(self.choice(t.no_category, self.form.category.is_none(), |s, _, _| {
+                            s.form.category = None
+                        }))
+                        .children(space.categories.iter().filter(|c| c.id.is_some()).map(|c| {
+                            let id = c.id.clone();
+                            self.choice(
+                                display_name(&c.name, t.channels).to_string(),
+                                id == self.form.category,
+                                move |s, _, _| s.form.category = id.clone(),
+                            )
+                        })),
+                )
             }
             d = d.child(self.section(t.access)).child(
                 row().flex_wrap().gap_2().children(
                     [
                         (Access::Community, t.community),
                         (Access::InviteOnly, t.invite_only),
+                        (Access::Request, t.request_access),
                         (Access::Public, t.public),
                     ]
                     .into_iter()
@@ -234,7 +544,16 @@ impl Salve {
         }
     }
     pub(super) fn settings_title(&self, id: &RoomId) -> &'static str {
-        if self.space(id).is_some() { self.t.community_settings } else { self.t.room_settings }
+        if self.space(id).is_some() {
+            self.t.community_settings
+        } else if self
+            .room(id)
+            .is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Notes { .. }))
+        {
+            self.t.chat_settings
+        } else {
+            self.t.room_settings
+        }
     }
     fn scope_hint(&self, id: &RoomId) -> &'static str {
         if self.space(id).is_some() { self.t.community_scope } else { self.t.per_room }
@@ -276,6 +595,11 @@ impl Salve {
         let voice = self.room(id).is_some_and(|r| r.kind == RoomKind::Voice);
         let leave = if self.space(id).is_some() {
             t.leave_space
+        } else if self
+            .room(id)
+            .is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Notes { .. }))
+        {
+            t.leave_chat
         } else if voice {
             t.leave_channel
         } else {
@@ -317,7 +641,7 @@ impl Salve {
                         s.close(w, cx);
                         s.page(Page::Chat, w, cx);
                         s.drawer = false;
-                        s.desk.pane = None;
+                        s.close_panel();
                         s.send(Command::Join(target.clone()))
                     }
                 }))
@@ -352,6 +676,21 @@ impl Salve {
             }
             let muted = r.notify == NotifyMode::Muted;
             let unread = r.unread > 0 || r.marked_unread;
+            if self.chat.as_ref() == Some(id) {
+                if matches!(r.kind, RoomKind::Group | RoomKind::Text | RoomKind::Announcements) {
+                    d =
+                        d.child(self.menu("messages-square", t.threads, |s, w, cx| {
+                            s.toggle_pane(Pane::Threads, w, cx)
+                        }));
+                }
+                d = d
+                    .child(
+                        self.menu("bookmark", t.bookmarks, |s, w, cx| s.toggle_pane(Pane::Bookmarks, w, cx)),
+                    )
+                    .child(self.menu("image", t.shared_content, |s, w, cx| {
+                        s.toggle_pane(Pane::Shared(SharedFilter::PhotosAndVideos), w, cx)
+                    }));
+            }
             if self.chat.as_ref() == Some(id) && self.small() {
                 d = d.child(self.menu("search", t.search, show(Dialog::Search))).child(self.menu(
                     "pin",
@@ -360,7 +699,9 @@ impl Salve {
                 ))
             }
             if let RoomKind::Direct { with, .. } = &r.kind {
-                d = d.child(self.menu("user", t.person_profile, show(Dialog::Person(with.clone()))))
+                d = d
+                    .child(self.menu("user", t.person_profile, show(Dialog::Person(with.clone()))))
+                    .child(self.menu("users", t.group_from_direct, Self::group_with(with.clone())))
             }
             d = d
                 .child(self.menu(
@@ -382,6 +723,19 @@ impl Salve {
                     if r.favourite { t.unfavourite } else { t.favourite },
                     submit(Command::SetFavourite { room: id.clone(), favourite: !r.favourite }),
                 ))
+                .when(self.list_chat(r), |d| {
+                    d.child(self.menu(
+                        "pin",
+                        if r.chat_pinned { t.unpin_chat } else { t.pin_chat },
+                        submit(Command::SetChatPinned { room: id.clone(), pinned: !r.chat_pinned }),
+                    ))
+                    .child(self.menu("chat-lists", t.chat_lists, show(Dialog::ChatLists(Some(id.clone())))))
+                    .child(self.menu(
+                        if r.archived { "folder-open" } else { "archive" },
+                        if r.archived { t.unarchive_chat } else { t.archive_chat },
+                        submit(Command::SetArchived { room: id.clone(), archived: !r.archived }),
+                    ))
+                })
                 .child(self.menu(
                     if muted { "bell" } else { "bell-off" },
                     if muted { t.unmute } else { t.mute },
@@ -424,13 +778,15 @@ impl Salve {
             }
         }
         if perm.manage_channels && self.space(id).is_some() {
-            d = d.child(self.menu("hash", t.new_channel, show(Dialog::Channel(id.clone())))).child(self.menu(
-                "plus",
-                t.new_category,
-                show(Dialog::Category(id.clone())),
-            ))
+            d = d
+                .child(self.menu("hash", t.new_channel, show(Dialog::Channel(id.clone()))))
+                .child(self.menu("plus", t.new_category, show(Dialog::Category(id.clone()))))
+                .child(self.menu("folder-open", t.organize_channels, show(Dialog::Organize(id.clone()))))
         }
-        let direct = self.room(id).is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. }));
+        let notes = self.room(id).is_some_and(|r| r.kind.is_notes());
+        let direct = self
+            .room(id)
+            .is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. } | RoomKind::Notes { isolated: true }));
         d.when(!direct, |d| {
             d.child(self.menu("users", t.members, move |s, w, cx| {
                 s.close(w, cx);
@@ -446,7 +802,7 @@ impl Salve {
         })
         .child(self.menu("settings", self.settings_title(id), show(Dialog::Settings(id.clone()))))
         .child(self.rule())
-        .when(self.room(id).is_some(), |d| {
+        .when(!notes && self.room(id).is_some(), |d| {
             d.child(self.menu("shield-alert", t.report, show(Dialog::Report(id.clone(), None))))
         })
         .child(
@@ -455,7 +811,7 @@ impl Salve {
                 leave,
                 show(Dialog::Confirm {
                     title: leave.into(),
-                    detail: self.name(id).into(),
+                    detail: if notes { t.notes_leave.into() } else { self.name(id).into() },
                     action: Command::Leave(id.clone()),
                 }),
             )
@@ -499,7 +855,8 @@ impl Salve {
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| {
-                    (!self.desk.banned || v.state == MemberState::Banned)
+                    (v.state != MemberState::Requesting || v.can_moderate)
+                        && (!self.desk.banned || v.state == MemberState::Banned)
                         && self.role_filter.is_none_or(|r| v.role == r)
                         && (query.is_empty()
                             || v.person.id.as_str().to_lowercase().contains(&query)
@@ -570,6 +927,7 @@ impl Salve {
         let name = match v.state {
             MemberState::Joined => self.role(v.role),
             MemberState::Invited => t.invited,
+            MemberState::Requesting => t.requesting,
             MemberState::Banned => t.banned,
         };
         let (fg, bg) = match v.role {
@@ -586,10 +944,7 @@ impl Salve {
             .py_4()
             .border_b_1()
             .border_color(rgb(p.line))
-            .on_mouse_down(
-                gpui_kit::MouseButton::Right,
-                context_menu(self.weak.clone(), Dialog::Person(v.person.clone())),
-            )
+            .context_actions(self, Dialog::Person(v.person.clone()))
             .child(
                 self.person_button(&v.person, format!("member-{}", v.person.id))
                     .child(self.face(&v.person, 44.)),
@@ -632,6 +987,24 @@ impl Salve {
                 col().child(bold(v.person.name.to_string(), 17., p.fg)).child(self.hint(user.to_string())),
             ))
             .child(self.hint(self.scope_hint(id)));
+        if v.state == MemberState::Requesting {
+            d = d.child(self.hint(t.request_explain));
+            if perms.invite {
+                d = d.child(self.primary(
+                    "check",
+                    t.approve_request,
+                    submit(Command::RespondToRequest { room: id.clone(), user: user.clone(), accept: true }),
+                ));
+            }
+            if perms.kick {
+                d = d.child(self.btn(
+                    "x",
+                    t.deny_request,
+                    submit(Command::RespondToRequest { room: id.clone(), user: user.clone(), accept: false }),
+                ));
+            }
+            return d;
+        }
         if v.state == MemberState::Banned {
             if perms.ban {
                 d = d.child(self.btn(

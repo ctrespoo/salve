@@ -1,4 +1,4 @@
-# Sobrepõe a configuração gerada pelo `mas-cli config generate` (que traz chaves novas).
+# Override the fresh keys and defaults from `mas-cli config generate` only where needed.
 http:
   public_base: http://localhost:18090/
   issuer: http://localhost:18090/
@@ -19,7 +19,13 @@ matrix:
 account:
   password_registration_enabled: true
   password_registration_email_required: false
-# A política padrão recusa clientes em http://localhost; em desenvolvimento, aceita.
+# Each of the three OAuth fixtures creates a fresh account on loopback.
+# Replenish one slot per minute for reruns. Keep login limits unchanged.
+rate_limiting:
+  registration:
+    burst: 3
+    per_second: 0.016667
+# Permit clients on http://localhost only in this local lab.
 policy:
   data:
     client_registration:

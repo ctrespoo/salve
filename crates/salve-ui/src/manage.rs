@@ -4,18 +4,24 @@ use super::*;
 pub(super) enum Section {
     #[default]
     Identity,
+    Nickname,
     Privacy,
+    Directory,
     Alerts,
     Members,
 }
 
 impl Salve {
-    fn access(&self, id: &RoomId) -> Option<Access> {
+    pub(super) fn editable_group(&self, id: &RoomId) -> bool {
+        self.permissions(id).change_settings
+            && !self.room(id).is_some_and(|r| matches!(r.kind, RoomKind::Direct { .. }))
+    }
+    pub(super) fn access(&self, id: &RoomId) -> Option<Access> {
         self.room(id).and_then(|r| r.access).or_else(|| self.space(id).and_then(|c| c.access))
     }
     pub(super) fn dirty(&self, id: &RoomId, cx: &App) -> bool {
         let f = &self.form;
-        (self.permissions(id).change_settings
+        (self.editable_group(id)
             && (f.photo.is_some()
                 || f.remove_photo
                 || f.original.as_ref().is_some_and(|(n, t)| {
@@ -24,15 +30,33 @@ impl Salve {
                 })
                 || f.access.is_some_and(|a| Some(a) != self.access(id))
                 || f.history.is_some_and(|a| self.room(id).and_then(|r| r.history) != Some(a))))
+            || self.new_nickname(cx).is_some()
             || f.notify.is_some_and(|n| self.room(id).is_some_and(|r| r.notify != n))
     }
-    fn save_settings(&mut self, id: &RoomId, w: &mut Window, cx: &mut Cx) {
+    fn new_nickname(&self, cx: &App) -> Option<SharedString> {
+        let previous = self.form.nickname.as_deref()?;
+        let value = self.value(Field::Nickname, cx);
+        (value.trim() != previous.trim()).then_some(value)
+    }
+
+    pub(super) fn save_settings(&mut self, id: &RoomId, w: &mut Window, cx: &mut Cx) {
         if self.saving() {
             return;
         }
+        let nickname = match self.new_nickname(cx) {
+            Some(value) => {
+                let Some(name) = RoomNickname::new(&value) else {
+                    self.form.settings = Section::Nickname;
+                    self.focus_field(Field::Nickname, w, cx);
+                    return;
+                };
+                Some(name)
+            }
+            None => None,
+        };
         let before = self.requests.seq.get();
         self.error = None;
-        if self.permissions(id).change_settings {
+        if self.editable_group(id) {
             let name = self.text(Field::Name, cx);
             if name.is_empty() {
                 self.form.required = true;
@@ -57,6 +81,9 @@ impl Salve {
             {
                 self.send(Command::SetHistoryAccess { room: id.clone(), history })
             }
+        }
+        if let Some(name) = nickname {
+            self.send(Command::SetRoomNickname { room: id.clone(), name });
         }
         if let Some(mode) = self.form.notify
             && self.room(id).is_some_and(|r| r.notify != mode)
@@ -88,7 +115,12 @@ impl Salve {
         let f = &self.form;
         let r = self.room(id);
         let c = self.space(id);
-        let admin = self.permissions(id).change_settings;
+        let notes = r.is_some_and(|room| room.kind.is_notes());
+        let admin = self.editable_group(id);
+        let direct = r.and_then(|room| match &room.kind {
+            RoomKind::Direct { with, .. } => Some(with),
+            _ => None,
+        });
         let small = self.width < 805.;
         let dirty = self.dirty(id, cx);
         let name = r.map(|v| self.chat_title(v)).unwrap_or_else(|| self.name(id).to_string());
@@ -111,12 +143,22 @@ impl Salve {
         };
         let mut heading = "";
         for (tab, ic, text) in [
-            (Identity, "image", t.identity),
+            if direct.is_some() || notes {
+                (Identity, "user", t.chat)
+            } else {
+                (Identity, "image", t.identity)
+            },
+            (Nickname, "user", t.room_nickname),
             (Privacy, "shield-check", t.access),
+            (Directory, "globe", t.directory_settings),
             (Alerts, "bell", t.notifications),
             (Members, "users", t.members),
         ] {
-            if tab == Alerts && r.is_none() {
+            if (tab == Nickname && f.nickname.is_none())
+                || (tab == Alerts && r.is_none())
+                || (tab == Members && (direct.is_some() || notes))
+                || (tab == Directory && !admin)
+            {
                 continue;
             }
             let active = tab == f.settings;
@@ -124,15 +166,24 @@ impl Salve {
                 heading = text;
             }
             let color = if active { p.accent } else { p.sub };
-            nav = nav.child(
-                self.interactive(format!("manage-{text}"), text, move |s, w, cx| {
+            let item = self
+                .interactive(format!("manage-{text}"), text, move |s, w, cx| {
                     if tab == Identity && admin {
                         s.focus_field(Field::Name, w, cx)
+                    } else if tab == Nickname {
+                        s.focus_field(Field::Nickname, w, cx)
                     } else {
                         s.layer.focus(w, cx)
                     }
                     s.form.settings = tab;
-                    s.form.discard = false
+                    s.form.discard = false;
+                    if tab == Directory
+                        && let Some(Dialog::Settings(room)) = &s.dialog
+                        && !s.dirty(room, cx)
+                        && matches!(s.form.directory_admin, directory_admin::Editor::Closed)
+                    {
+                        s.change_directory(room.clone(), DirectoryChange::Inspect);
+                    }
                 })
                 .gap_3()
                 .px_3()
@@ -140,16 +191,50 @@ impl Salve {
                 .hover(move |d| d.bg(rgb(if active { p.tint } else { p.hover })))
                 .when(active, |d| d.bg(rgb(p.tint)))
                 .child(icon(ic, 18., color))
-                .when(!small || active, |d| d.child(bold(text, 15., color))),
-            );
+                .when(!small || (active && self.width >= 480.), |d| d.child(bold(text, 15., color)));
+            nav = nav.child(if small { self.with_tip(item, text.into()) } else { item });
         }
         let mut body =
             col().w_full().max_w(px(720.)).flex_none().gap_4().py_6().child(self.title(heading, 26.));
-        if !admin && matches!(f.settings, Identity | Privacy) {
+        if !notes && direct.is_none() && !admin && matches!(f.settings, Identity | Privacy) {
             body = body.child(self.hint(t.permission_hint))
         }
-        match f.settings {
-            Identity => {
+        match (f.settings, direct) {
+            (Identity | Members, None) if notes => {
+                if let Some(room) = r {
+                    body = body
+                        .child(
+                            row()
+                                .gap_3()
+                                .child(self.room_avatar(room, 52.))
+                                .child(self.title(self.chat_title(room), 19.).truncate()),
+                        )
+                        .child(self.hint(if room.permissions.send { t.notes_intro } else { t.notes_warning }))
+                        .child(self.btn("lock-keyhole", t.protected, show(Dialog::Protection(id.clone()))));
+                }
+            }
+            (Identity | Members, Some(peer)) => {
+                body = body
+                    .child(
+                        row()
+                            .gap_4()
+                            .rounded(px(16.))
+                            .bg(rgb(p.panel))
+                            .p_4()
+                            .child(self.face(peer, if small { 48. } else { 64. }))
+                            .child(
+                                fill()
+                                    .gap_1()
+                                    .child(self.title(peer.name.to_string(), 19.).truncate())
+                                    .child(self.hint(peer.id.as_str().to_owned())),
+                            ),
+                    )
+                    .child(self.btn("user", t.person_profile, show(Dialog::Person(peer.clone()))))
+                    .child(line(p.line))
+                    .child(self.hint(t.group_from_direct_hint))
+                    .child(self.btn("users", t.group_from_direct, Self::group_with(peer.clone())));
+            }
+            (Identity, None) => {
                 let avatar = |sz| {
                     if f.remove_photo {
                         self.avatar_fallback(id.as_str(), self.name(id), None, sz, c.is_some())
@@ -231,12 +316,69 @@ impl Salve {
                     body = body.child(self.section(t.topic)).child(self.hint(topic.to_string()))
                 }
             }
-            Privacy => {
+            (Nickname, _) => {
+                if let Some(account) = self.account() {
+                    let value = self.value(Field::Nickname, cx);
+                    let display = value.trim();
+                    let label_name = if display.is_empty() { account.user_id.as_str() } else { display };
+                    body = body
+                        .child(
+                            row()
+                                .gap_3()
+                                .bg(rgb(p.panel))
+                                .p_4()
+                                .rounded(px(16.))
+                                .child(self.avatar(
+                                    account.user_id.as_str(),
+                                    label_name,
+                                    account.avatar.as_ref(),
+                                    52.,
+                                ))
+                                .child(
+                                    fill()
+                                        .gap_1()
+                                        .child(bold(label_name.to_owned(), 18., p.fg).truncate())
+                                        .child(
+                                            label(account.user_id.as_str().to_owned(), 13., p.sub).truncate(),
+                                        ),
+                                ),
+                        )
+                        .child(self.hint(t.room_nickname_help))
+                        .child(self.field(Field::Nickname, "pencil", t.room_nickname))
+                        .when(self.new_nickname(cx).is_some() && !RoomNickname::valid(display), |d| {
+                            d.child(label(
+                                t.nickname_invalid.replace("{}", &RoomNickname::MAX_CHARS.to_string()),
+                                14.,
+                                p.bad,
+                            ))
+                        })
+                        .when(display != account.display_name.as_ref(), |d| {
+                            d.child(
+                                self.btn("rotate-ccw", t.copy_profile_name, |s, w, cx| {
+                                    if let Some(account) = s.account() {
+                                        s.set(Field::Nickname, &account.display_name, w, cx);
+                                        s.focus_field(Field::Nickname, w, cx);
+                                    }
+                                })
+                                .self_start(),
+                            )
+                        })
+                        .child(self.hint(t.room_nickname_notice));
+                }
+            }
+            (Directory, _) if admin && !dirty => {
+                body = body.child(self.room_directory(id, cx));
+            }
+            (Directory, _) => {
+                body = body.child(self.hint(if dirty { t.switch_context } else { t.permission_hint }))
+            }
+            (Privacy, _) => {
                 let access = f.access.or_else(|| self.access(id));
                 body = body.child(self.section(t.who_can_join));
                 for (value, title, help) in [
                     (Access::Community, t.community, t.local_access),
                     (Access::InviteOnly, t.invite_only, t.private_access),
+                    (Access::Request, t.request_access, t.request_access_hint),
                     (Access::Public, t.public, t.open_access),
                 ] {
                     let on = Some(value) == access;
@@ -285,7 +427,7 @@ impl Salve {
                     })
                 }
             }
-            Alerts => {
+            (Alerts, _) => {
                 body = body.child(self.hint(t.notify_scope));
                 for (value, text, help) in [
                     (NotifyMode::All, t.all, t.notify_all),
@@ -300,7 +442,7 @@ impl Salve {
                     ))
                 }
             }
-            Members => {
+            (Members, None) => {
                 body = body.child(self.hint(t.manage_members));
                 if dirty {
                     body = body.child(self.hint(t.switch_context))

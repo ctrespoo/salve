@@ -1,4 +1,4 @@
-//! A conexão `wss://` precisa passar da configuração do TLS e sempre terminar em resposta.
+//! A `wss://` connection must get past TLS setup and produce a response.
 #![cfg(windows)]
 
 use futures_util::StreamExt;
@@ -7,8 +7,8 @@ use std::{io::Read, net::TcpListener, sync::mpsc, thread, time::Duration};
 
 #[test]
 fn secure_connection_reaches_the_server_and_reports_failure() {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("porta livre");
-    let port = listener.local_addr().expect("endereço").port();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("available port");
+    let port = listener.local_addr().expect("address").port();
     let (seen, hello) = mpsc::channel();
     thread::spawn(move || {
         for stream in listener.incoming() {
@@ -33,11 +33,11 @@ fn secure_connection_reaches_the_server_and_reports_failure() {
             match events.next().await {
                 Some(EngineEvent::Disconnected { failure, .. }) => break failure,
                 Some(_) => {}
-                None => panic!("o motor parou"),
+                None => panic!("call engine stopped"),
             }
         }
     });
     assert!(failure.is_some());
-    // 0x16: registro de handshake TLS.
+    // A TLS handshake record starts with 0x16.
     assert_eq!(hello.recv_timeout(Duration::from_secs(1)), Ok(0x16));
 }

@@ -1,28 +1,28 @@
 use std::{fs::File, path::Path};
 
-/// Diz se esta é a única instância aberta da instalação em `root`. Aplicar uma atualização encerra
-/// todos os processos da pasta, inclusive uma chamada em outra janela.
+/// Whether this is the only running instance of the installation under `root`. Applying an update stops all
+/// processes in that directory, including calls in other windows.
 ///
-/// Cada instância fica com uma trava compartilhada até o processo terminar.
+/// Each process holds a shared lock for its lifetime.
 pub(crate) fn register(root: &Path) -> bool {
     let path = root.join("salve-running.lock");
     let file = match File::options().create(true).truncate(false).read(true).write(true).open(&path) {
         Ok(file) => file,
         Err(error) => {
-            log::warn!("sem trava de instância em {}: {error}", path.display());
+            log::warn!(error:? = error; "Could not lock the installation");
             return false;
         }
     };
     let alone = file.try_lock().is_ok();
     if alone && let Err(error) = file.unlock() {
-        log::warn!("não foi possível liberar a trava exclusiva: {error}");
+        log::warn!(error:? = error; "Could not release the exclusive lock");
     }
-    // Bloqueia em vez de tentar: outra instância que abre junto segura a trava exclusiva só por um
-    // instante, e sem a compartilhada esta janela ficaria invisível para as próximas.
+    // Wait for the lock. Another starting instance holds the exclusive lock only briefly. Without a shared
+    // lock, subsequent instances would miss this window.
     if let Err(error) = file.lock_shared() {
-        log::warn!("sem trava compartilhada de instância: {error}");
+        log::warn!(error:? = error; "Could not acquire a shared instance lock");
     }
-    // O sistema libera a trava quando o processo termina.
+    // The OS releases the lock when the process exits.
     std::mem::forget(file);
     alone
 }

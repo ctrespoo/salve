@@ -1,10 +1,12 @@
-//! Dono de todo o estado do motor. Recebe pedidos e eventos por uma fila, um de cada vez.
+//! Own all engine state and process queued commands and events sequentially.
 
 use super::{
-    audio::{self, SharedApm, SharedMixer, Worker},
+    audio::{self, SharedMixer, Worker},
     camera,
     mixer::Kind,
+    processing::{Processor, SharedApm},
     screen, video,
+    voice::Meter,
 };
 use crate::{Connect, ConnectionId, EngineEvent, ParticipantId, STATE_TOPIC, TrackSource};
 use futures_channel::mpsc;
@@ -30,8 +32,8 @@ use livekit::{
 };
 use livekit_signaling::SignalError;
 use salve_api::{
-    CallQuality, Failure, FailureKind, MediaDeviceId, MediaDevices, ShareAudio, SharePicker, ShareSourceId,
-    ShareState, TrackId,
+    CallQuality, Failure, FailureKind, MediaDeviceId, MediaDevices, MicrophoneProcessing, ShareAudio,
+    SharePicker, ShareSourceId, ShareState, TrackId,
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -55,7 +57,8 @@ pub(super) enum Msg {
     Leave,
     SetKey(ParticipantId, u8, Vec<u8>),
     UseSenderKey(u8),
-    Microphone(bool),
+    Microphone(Option<audio::MicPermit>),
+    Processing(MicrophoneProcessing),
     Camera(bool),
     Deafen(bool),
     RefreshShareSources,
@@ -69,7 +72,7 @@ pub(super) enum Msg {
     SelectSpeaker(Option<MediaDeviceId>),
     SelectCamera(Option<MediaDeviceId>),
     Shutdown,
-    // Avisos das tarefas e fios do próprio motor.
+    // Internal updates from engine tasks and threads.
     Joined(ConnectionId, u64, Box<Joined>),
     Room(ConnectionId, u64, Box<RoomEvent>),
     CameraOpened(u64, Box<camera::Opened>),
@@ -78,6 +81,8 @@ pub(super) enum Msg {
     ResumeShare,
     ShareEnded(u64, Failure),
     AudioLost(Direction, Failure),
+    MicEvent(u64, audio::MicEvent),
+    RemoteVoice(TrackId, u64, Option<bool>),
 }
 
 struct Task(JoinHandle<()>);
@@ -93,17 +98,18 @@ struct Link {
     publish: bool,
     encrypted: bool,
     room: Option<Room>,
-    /// Entrada em andamento ou repasse dos eventos da sala.
+    /// Pending join or room event forwarding.
     _task: Task,
-    /// Avisos de quem deixou de ouvir, depois de entrar na sala.
+    /// Deafen state announcements sent after joining.
     state: Option<(UnboundedSender<DataPacket>, Task)>,
 }
 
 impl Link {
-    /// Conta aos outros, ou só a um deles, se este aparelho está ouvindo. Com `ask`, pede o dele.
+    /// Report this device's deafen state to everyone or a specific participant. Use `ask` to request a
+    /// response.
     fn send_state(&self, deafened: bool, to: Option<ParticipantIdentity>, ask: bool) {
         let Some((queue, _)) = &self.state else { return };
-        // A fila só fecha com a conexão.
+        // The queue closes with its connection.
         let _ = queue.send(DataPacket {
             payload: if ask { vec![u8::from(deafened), 1] } else { vec![u8::from(deafened)] },
             topic: Some(STATE_TOPIC.to_owned()),
@@ -119,10 +125,12 @@ struct Remote {
     source: TrackSource,
     publication: RemoteTrackPublication,
     receiving: Option<Task>,
+    generation: u64,
 }
 
 struct Microphone {
-    /// Solto quando o microfone é desligado, o que libera o aparelho.
+    generation: u64,
+    /// Drop this handle when muting to release the microphone device.
     capture: Option<Worker>,
     source: NativeAudioSource,
     track: Option<LocalAudioTrack>,
@@ -144,10 +152,10 @@ struct Share {
     title: Arc<str>,
     target: Option<super::loopback::Target>,
     audio: ShareAudio,
-    /// As fontes sobrevivem a uma queda: é delas que saem as faixas novas.
+    /// Keep sources across network drops to create replacement tracks.
     source: Option<NativeVideoSource>,
     sound_source: Option<NativeAudioSource>,
-    /// Já caiu uma vez: se não voltar, a transmissão foi perdida.
+    /// The connection has dropped once. A failed recovery means the stream is lost.
     interrupted: bool,
     video: Option<TrackSid>,
     sound: Option<TrackSid>,
@@ -169,7 +177,7 @@ struct Actor {
     speaker: Option<(Worker, Option<String>)>,
     deafened: bool,
     microphone: Option<Microphone>,
-    microphone_wanted: bool,
+    microphone_wanted: Option<audio::MicPermit>,
     camera: Option<Camera>,
     camera_wanted: bool,
     share: Option<Share>,
@@ -181,7 +189,7 @@ struct Actor {
     closing: Vec<JoinHandle<()>>,
 }
 
-/// Os mesmos parâmetros do provedor de chaves do Element Call, para interoperar com a Web.
+/// Match Element Call key provider parameters for Web interoperability.
 fn key_provider() -> KeyProvider {
     KeyProvider::new(KeyProviderOptions {
         ratchet_window_size: 10,
@@ -218,7 +226,7 @@ fn lost_connection(detail: impl std::fmt::Display) -> Failure {
     Failure::new(FailureKind::ConnectionLost, detail.to_string())
 }
 
-/// Um SFU que respondeu com recusa ou erro não é falta de internet.
+/// Report SFU rejections and server failures separately from loss of connectivity.
 fn connect_failure(error: RoomError) -> Failure {
     let kind = match &error {
         RoomError::Engine(EngineError::Signal(
@@ -235,8 +243,8 @@ pub(super) fn run(
     events: Events,
     frames: Arc<video::Frames>,
 ) {
-    // O LiveKit e o Matrix trazem provedores TLS diferentes. Sem uma escolha, o rustls entra em
-    // pânico na primeira conexão `wss://`. Falha só quando o processo já escolheu.
+    // LiveKit and Matrix supply different TLS providers. Select one before the first `wss://` connection to
+    // avoid a rustls panic. Installation fails only if the process already chose one.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build() {
         Ok(runtime) => runtime,
@@ -258,11 +266,11 @@ pub(super) fn run(
             speaking: BTreeMap::new(),
             speaking_sent: BTreeSet::new(),
             mixer: SharedMixer::default(),
-            apm: audio::new_apm(),
+            apm: Processor::shared(MicrophoneProcessing::default()),
             speaker: None,
             deafened: false,
             microphone: None,
-            microphone_wanted: false,
+            microphone_wanted: None,
             camera: None,
             camera_wanted: false,
             share: None,
@@ -286,7 +294,7 @@ pub(super) fn run(
         actor.leave();
         for close in actor.closing.drain(..) {
             if tokio::time::timeout(Duration::from_secs(3), close).await.is_err() {
-                log::warn!("uma sala demorou a fechar");
+                log::warn!("Room shutdown timed out");
             }
         }
     });
@@ -294,12 +302,12 @@ pub(super) fn run(
 
 impl Actor {
     fn emit(&self, event: EngineEvent) {
-        // Sem leitor não há o que fazer: quem usa o motor já desistiu dele.
+        // The caller has dropped the engine and stopped reading events.
         let _ = self.events.unbounded_send(event);
     }
 
     fn problem(&self, failure: Failure) {
-        log::warn!("chamada: {failure}");
+        log::warn!(error:? = failure; "Media engine reported a call failure");
         self.emit(EngineEvent::Problem(failure));
     }
 
@@ -308,7 +316,7 @@ impl Actor {
         self.generation
     }
 
-    /// A sala em que este aparelho publica, se já entrou nela.
+    /// Room where the local device publishes, once joined.
     fn publishing(&self) -> Option<&Room> {
         self.links.values().find(|link| link.publish).and_then(|link| link.room.as_ref())
     }
@@ -325,14 +333,15 @@ impl Actor {
             Msg::SetKey(participant, index, key) => {
                 let identity = ParticipantIdentity(participant.0.to_string());
                 if !self.keys.set_key(&identity, i32::from(index), key) {
-                    self.problem(unexpected("chave de mídia recusada"));
+                    self.problem(unexpected("Media key rejected"));
                 }
             }
             Msg::UseSenderKey(index) => {
                 self.key_index = index;
                 self.apply_sender_key();
             }
-            Msg::Microphone(on) => self.set_microphone(on).await,
+            Msg::Microphone(permit) => self.set_microphone(permit).await,
+            Msg::Processing(options) => Processor::configure(&self.apm, options),
             Msg::Camera(on) => self.set_camera(on).await,
             Msg::Deafen(deafened) => {
                 self.mixer.lock().unwrap_or_else(PoisonError::into_inner).deafened = deafened;
@@ -403,11 +412,39 @@ impl Actor {
                 }
             }
             Msg::AudioLost(direction, failure) => self.audio_lost(direction, failure),
+            Msg::MicEvent(generation, event) => {
+                if self
+                    .microphone
+                    .as_ref()
+                    .is_some_and(|mic| mic.capture.is_some() && mic.generation == generation)
+                    && self.microphone_wanted.as_ref().is_some_and(audio::MicPermit::active)
+                {
+                    match event {
+                        audio::MicEvent::Lost(error) => self.audio_lost(Direction::Capture, error),
+                        audio::MicEvent::Activity(active) => {
+                            self.emit(EngineEvent::VoiceActivity { track: None, active: Some(active) })
+                        }
+                        audio::MicEvent::FiltersUnavailable => self.problem(Failure::new(
+                            FailureKind::MicrophoneProcessingUnavailable,
+                            "Cannot process microphone blocks",
+                        )),
+                    }
+                }
+            }
+            Msg::RemoteVoice(id, generation, active) => {
+                if self
+                    .remotes
+                    .get(&id)
+                    .is_some_and(|remote| remote.receiving.is_some() && remote.generation == generation)
+                {
+                    self.emit(EngineEvent::VoiceActivity { track: Some(id), active });
+                }
+            }
             Msg::Shutdown => {}
         }
     }
 
-    #[expect(deprecated, reason = "`e2ee` é a opção que não cifra os dados")]
+    #[expect(deprecated, reason = "`e2ee` encrypts media while leaving data messages available")]
     fn connect(&mut self, connect: Connect) {
         let Connect { connection, url, token, publish, encrypted } = connect;
         if self.links.contains_key(&connection) {
@@ -415,18 +452,18 @@ impl Actor {
         }
         let generation = self.next_generation();
         let mut options = RoomOptions::default();
-        // As assinaturas são escolhidas uma a uma: tela só para quem decide assistir.
+        // Manage subscriptions individually so screen sharing requires a choice to watch.
         options.auto_subscribe = false;
         if encrypted {
-            // Só a mídia: com `encryption` os dados também são cifrados, e o aviso de quem deixou de
-            // ouvir se perderia enquanto a chave não chega.
+            // Encrypt media only. Enabling data encryption as well would hide deafen notifications until
+            // the key arrives.
             options.e2ee =
                 Some(E2eeOptions { encryption_type: EncryptionType::Gcm, key_provider: self.keys.clone() });
         }
         let inbox = self.inbox.clone();
         let name = connection.clone();
         let task = Task(tokio::spawn(async move {
-            // Em tarefa própria para um pânico do SDK virar falha, e não uma espera sem fim.
+            // Isolate SDK panics in a separate task so the join returns an error.
             let attempt = tokio::spawn(async move { Room::connect(&url, &token, options).await });
             let abort = attempt.abort_handle();
             let result = match tokio::time::timeout(CONNECT_TIMEOUT, attempt).await {
@@ -434,7 +471,7 @@ impl Actor {
                 Ok(Err(crashed)) => Err(unexpected(crashed)),
                 Err(_) => {
                     abort.abort();
-                    Err(lost_connection("o servidor da chamada não respondeu"))
+                    Err(lost_connection("The call server timed out"))
                 }
             };
             let _ = inbox.send(Msg::Joined(name, generation, Box::new(result)));
@@ -447,7 +484,7 @@ impl Actor {
 
     async fn joined(&mut self, connection: ConnectionId, generation: u64, result: Joined) {
         if !self.links.get(&connection).is_some_and(|link| link.generation == generation) {
-            // Quem pediu a entrada já desistiu dela.
+            // The caller canceled the join.
             if let Ok((room, _)) = result {
                 self.close(room);
             }
@@ -467,13 +504,13 @@ impl Actor {
             }
         }));
         let Some(link) = self.links.get_mut(&connection) else { return };
-        // O envio espera o SDK, inclusive durante uma reconexão: fora do ator, e em ordem.
+        // Send in order outside the actor since the SDK may wait through a reconnect.
         let local = room.local_participant();
         let (state, mut queue) = unbounded_channel();
         let sender = Task(tokio::spawn(async move {
             while let Some(packet) = queue.recv().await {
                 if let Err(error) = local.publish_data(packet).await {
-                    log::warn!("estado não enviado: {error}");
+                    log::warn!(error:? = error; "Could not publish call status");
                 }
             }
         }));
@@ -481,7 +518,7 @@ impl Actor {
         link.room = Some(room);
         link._task = forward;
         let publish = link.publish;
-        // Quem já está lá é anunciado antes: ninguém pode parecer ausente por um instante.
+        // Announce existing participants first to prevent a brief absence in the UI.
         let present: Vec<ParticipantId> = link
             .room
             .iter()
@@ -496,8 +533,8 @@ impl Actor {
             self.start_speaker();
         }
         if publish {
-            if self.microphone_wanted {
-                self.set_microphone(true).await;
+            if let Some(permit) = self.microphone_wanted.take() {
+                self.set_microphone(Some(permit)).await;
             }
             if self.camera_wanted && self.camera.is_none() {
                 self.start_camera();
@@ -510,12 +547,12 @@ impl Actor {
         self.closing.retain(|task| !task.is_finished());
         self.closing.push(tokio::spawn(async move {
             if let Err(error) = room.close().await {
-                log::warn!("ao sair da sala: {error}");
+                log::warn!(error:? = error; "Could not leave media room");
             }
         }));
     }
 
-    /// Esquece uma conexão e tudo que veio dela. Se era a de publicação, para as capturas.
+    /// Release the connection and all its tracks. Stop capture when removing the publisher.
     fn drop_link(&mut self, connection: &ConnectionId, failure: Option<Failure>, duplicate: bool) {
         let Some(link) = self.links.remove(connection) else { return };
         let gone: Vec<TrackId> = self
@@ -529,7 +566,7 @@ impl Actor {
         }
         if link.publish {
             self.stop_local();
-            // Uma queda não encerra a transmissão; sair ou trocar de conexão, sim.
+            // Keep the share through a network interruption. Leaving or switching connections ends it.
             if failure.is_some() {
                 self.interrupt_share();
             } else {
@@ -544,9 +581,9 @@ impl Actor {
         self.emit(EngineEvent::Disconnected { connection: connection.clone(), failure, duplicate });
     }
 
-    /// Para microfone e câmera. Nada recomeça sem um novo pedido.
+    /// Stop the microphone and camera until explicitly requested again.
     fn stop_local(&mut self) {
-        self.microphone_wanted = false;
+        self.microphone_wanted = None;
         self.camera_wanted = false;
         if self.microphone.take().is_some() {
             self.emit(EngineEvent::Microphone(false));
@@ -559,7 +596,7 @@ impl Actor {
         }
     }
 
-    /// Esquece a transmissão sem retirar as faixas: a conexão já não existe.
+    /// Forget the share without unpublishing tracks after the connection has gone away.
     fn discard_share(&mut self) {
         let Some(share) = self.share.take() else { return };
         if let Some(sid) = share.video {
@@ -568,7 +605,7 @@ impl Actor {
         self.emit(EngineEvent::Share(ShareState::Off));
     }
 
-    /// A captura continua e as faixas voltam a ser publicadas quando houver onde.
+    /// Continue capture and republish tracks when a publisher is available.
     fn interrupt_share(&mut self) {
         let Some(share) = &mut self.share else { return };
         share.interrupted = true;
@@ -591,15 +628,18 @@ impl Actor {
         self.speaker = None;
         self.watched.clear();
         self.mixer.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        self.apm = audio::new_apm();
+        self.apm = Processor::shared(Processor::options(&self.apm));
         self.keys = key_provider();
         self.key_index = 0;
         self.frames.clear();
     }
 
     fn stop_receiving(&mut self, track: &TrackId) {
-        if let Some(remote) = self.remotes.get_mut(track) {
-            remote.receiving = None;
+        if let Some(remote) = self.remotes.get_mut(track)
+            && remote.receiving.take().is_some()
+            && remote.source == TrackSource::Microphone
+        {
+            self.emit(EngineEvent::VoiceActivity { track: Some(track.clone()), active: None });
         }
         self.mixer.lock().unwrap_or_else(PoisonError::into_inner).remove(track);
         self.frames.remove(track);
@@ -631,7 +671,7 @@ impl Actor {
             encrypted: publication.encryption_type() != EncryptionType::None,
         });
         if !self.trusted(connection, &publication) {
-            log::warn!("faixa sem cifra em conexão cifrada: não será recebida");
+            log::warn!("Skipping an unencrypted media track on an encrypted connection");
         } else if wanted {
             publication.set_subscribed(true);
         }
@@ -643,19 +683,22 @@ impl Actor {
                 source,
                 publication,
                 receiving: None,
+                generation: 0,
             },
         );
     }
 
-    /// Em uma conexão cifrada, mídia em claro não é recebida: o SFU poderia forjá-la.
+    /// Ignore unencrypted media on an encrypted connection. The SFU could forge a cleartext track.
     fn trusted(&self, connection: &ConnectionId, publication: &RemoteTrackPublication) -> bool {
         publication.encryption_type() != EncryptionType::None
             || self.links.get(connection).is_some_and(|link| !link.encrypted)
     }
 
     fn subscribed(&mut self, track: RemoteTrack, id: TrackId) {
+        let generation = self.next_generation();
         let Some(remote) = self.remotes.get_mut(&id) else { return };
-        // A assinatura da tela pode chegar depois de a pessoa já ter desistido de assistir.
+        remote.generation = generation;
+        // A screen subscription can arrive after the user stops watching.
         if matches!(remote.source, TrackSource::Screen | TrackSource::ScreenAudio)
             && !self.watched.contains(&remote.participant)
         {
@@ -676,9 +719,37 @@ impl Actor {
                     kind,
                 );
                 let mut stream = NativeAudioStream::new(sound.rtc_track(), audio::RATE as i32, 2);
+                let inbox = self.inbox.clone();
                 remote.receiving = Some(Task(tokio::spawn(async move {
-                    while let Some(frame) = stream.next().await {
+                    let mut meter = Meter::default();
+                    let report = |active| {
+                        let _ = inbox.send(Msg::RemoteVoice(id.clone(), generation, active));
+                    };
+                    loop {
+                        let frame = if let Some(deadline) = meter.deadline() {
+                            // Some devices stop sending packets entirely during silence.
+                            match tokio::time::timeout_at(deadline.into(), stream.next()).await {
+                                Ok(frame) => frame,
+                                Err(_) => {
+                                    if let Some(active) = meter.observe(&[], Instant::now()) {
+                                        report(Some(active));
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            stream.next().await
+                        };
+                        let Some(frame) = frame else { break };
+                        if kind == Kind::Voice
+                            && let Some(active) = meter.observe(&frame.data, Instant::now())
+                        {
+                            report(Some(active));
+                        }
                         mixer.lock().unwrap_or_else(PoisonError::into_inner).push(&id, &frame.data);
+                    }
+                    if kind == Kind::Voice {
+                        report(None);
                     }
                 })));
             }
@@ -718,7 +789,7 @@ impl Actor {
                 let track = track_id(&publication.sid());
                 let Some(source) = self.remotes.get(&track).map(|remote| remote.source) else { return };
                 if source == TrackSource::Screen {
-                    // Uma nova transmissão precisa de uma nova escolha de assistir.
+                    // Require a new decision to watch each new stream.
                     self.watched.remove(&participant);
                 }
                 self.forget(&track);
@@ -731,7 +802,7 @@ impl Actor {
                 self.stop_receiving(&track_id(&publication.sid()));
             }
             RoomEvent::TrackSubscriptionFailed { error, .. } => {
-                self.problem(unexpected(format!("não foi possível receber uma faixa: {error}")));
+                self.problem(unexpected(format!("Could not subscribe to track: {error}")));
             }
             RoomEvent::TrackMuted { participant, publication } => {
                 self.muted(&participant, &publication, true);
@@ -768,7 +839,7 @@ impl Actor {
             RoomEvent::Reconnected => {
                 self.apply_sender_key();
                 self.emit(EngineEvent::Reconnected(connection));
-                // Uma transmissão que não pôde ser publicada durante a reconexão.
+                // A share that could not be published during reconnect.
                 if publishing {
                     let _ = self.inbox.send(Msg::ResumeShare);
                 }
@@ -789,7 +860,7 @@ impl Actor {
                     link.send_state(true, Some(identity), false);
                 }
             }
-            // Só agora os dois lados se conhecem: antes, um dado de quem chega se perde.
+            // Both participants now know each other. Earlier data from a new participant could be lost.
             RoomEvent::ParticipantActive(participant) => {
                 if let Some(link) = self.links.get(&connection) {
                     link.send_state(self.deafened, Some(participant.identity()), true);
@@ -806,7 +877,7 @@ impl Actor {
             } => {
                 self.emit(EngineEvent::KeyRecovered(participant_id(&participant.identity())));
             }
-            // Os demais eventos não mudam a mídia da chamada.
+            // Other events have no effect on call media.
             _ => {}
         }
     }
@@ -830,7 +901,7 @@ impl Actor {
         }
     }
 
-    /// Quem envia não segue o provedor de chaves sozinho: cada cifrador local troca de índice.
+    /// Update each local encryptor's index explicitly when the key provider changes.
     fn apply_sender_key(&self) {
         for link in self.links.values().filter(|link| link.publish && link.encrypted) {
             let Some(room) = &link.room else { continue };
@@ -869,9 +940,9 @@ impl Actor {
     }
 
     async fn publish(&self, track: LocalTrack, options: TrackPublishOptions) -> Result<TrackSid, Failure> {
-        let room = self.publishing().ok_or_else(|| lost_connection("sem conexão para publicar"))?;
+        let room = self.publishing().ok_or_else(|| lost_connection("No publishing connection"))?;
         let publication = room.local_participant().publish_track(track, options).await.map_err(unexpected)?;
-        // A faixa nova começa no índice zero.
+        // New tracks start at index zero.
         self.apply_sender_key();
         Ok(publication.sid())
     }
@@ -880,13 +951,13 @@ impl Actor {
         if let Some(room) = self.publishing()
             && let Err(error) = room.local_participant().unpublish_track(sid).await
         {
-            log::warn!("ao retirar uma faixa: {error}");
+            log::warn!(error:? = error; "Could not unpublish media track");
         }
     }
 
-    async fn set_microphone(&mut self, on: bool) {
-        self.microphone_wanted = on;
-        if !on {
+    async fn set_microphone(&mut self, permit: Option<audio::MicPermit>) {
+        self.microphone_wanted = permit.filter(audio::MicPermit::active);
+        if self.microphone_wanted.is_none() {
             if let Some(microphone) = &mut self.microphone {
                 microphone.capture = None;
                 if let Some(track) = &microphone.track {
@@ -896,6 +967,7 @@ impl Actor {
             return self.emit(EngineEvent::Microphone(false));
         }
         let microphone = self.microphone.get_or_insert_with(|| Microphone {
+            generation: 0,
             capture: None,
             source: NativeAudioSource::new(AudioSourceOptions::default(), audio::RATE, 1, 100),
             track: None,
@@ -919,28 +991,41 @@ impl Actor {
                     }
                 }
                 Err(failure) => {
-                    // Sem faixa publicada o aparelho não pode ficar aberto.
+                    // Close the device if it has no published track.
                     self.microphone = None;
                     self.problem(failure);
                     return self.emit(EngineEvent::Microphone(false));
                 }
             }
         }
-        self.emit(EngineEvent::Microphone(true));
+        // Publication can outlive a press. The capture worker has its own
+        // permit check, so it is already silent while this future completes.
+        let on = self.microphone_wanted.as_ref().is_some_and(audio::MicPermit::active);
+        if !on
+            && let Some(microphone) = &self.microphone
+            && let Some(track) = &microphone.track
+        {
+            track.mute();
+        }
+        self.emit(EngineEvent::Microphone(on));
     }
 
-    /// Abre o aparelho escolhido. Devolve `false` se não foi possível.
+    /// Open the selected device, returning `false` on failure.
     fn restart_microphone_capture(&mut self) -> bool {
+        let generation = self.next_generation();
         let Some(microphone) = &mut self.microphone else { return false };
         microphone.capture = None;
+        microphone.generation = generation;
         let inbox = self.inbox.clone();
+        let Some(permit) = self.microphone_wanted.as_ref().filter(|p| p.active()) else { return false };
         let opened = audio::microphone(
+            permit.clone(),
             self.selected_microphone.clone(),
             microphone.source.clone(),
             Arc::clone(&self.apm),
             tokio::runtime::Handle::current(),
-            move |failure| {
-                let _ = inbox.send(Msg::AudioLost(Direction::Capture, failure));
+            move |event| {
+                let _ = inbox.send(Msg::MicEvent(generation, event));
             },
         );
         match opened {
@@ -950,7 +1035,7 @@ impl Actor {
                 if fallback {
                     self.problem(Failure::new(
                         FailureKind::DeviceNotFound,
-                        "o microfone escolhido não está disponível; usando o padrão",
+                        "The selected microphone is unavailable. Using the default.",
                     ));
                 }
                 true
@@ -989,7 +1074,7 @@ impl Actor {
         }
     }
 
-    /// Um aparelho parou de responder: tenta de novo uma vez, o que leva ao padrão se ele sumiu.
+    /// Retry an unresponsive device once. Fall back to the default if the device disappeared.
     fn audio_lost(&mut self, direction: Direction, failure: Failure) {
         self.problem(failure);
         let retry = self.audio_restarted.elapsed() > Duration::from_secs(3);
@@ -1011,7 +1096,7 @@ impl Actor {
         self.refresh_devices();
     }
 
-    /// Sem aparelho escolhido, a chamada acompanha o padrão do Windows.
+    /// Follow Windows defaults when the user has no preferred device.
     fn follow_default_devices(&mut self) {
         if self.selected_speaker.is_none()
             && let Some((_, current)) = &self.speaker
@@ -1097,7 +1182,7 @@ impl Actor {
                 if fallback {
                     self.problem(Failure::new(
                         FailureKind::DeviceNotFound,
-                        "a câmera escolhida não está disponível; usando outra",
+                        "The selected camera is unavailable. Using another camera.",
                     ));
                 }
                 let track = LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source));
@@ -1129,7 +1214,7 @@ impl Actor {
         if let Some(camera) = self.camera.take()
             && let Some(sid) = camera.published
         {
-            // Primeiro para o fio, para a prévia não reaparecer.
+            // Stop the thread first to prevent a late preview from reappearing.
             drop(camera._capture);
             self.frames.remove(&track_id(&sid));
             self.unpublish(&sid).await;
@@ -1148,9 +1233,9 @@ impl Actor {
                 Ok(sources) => sources,
                 Err(failure) => return send(SharePicker::Unavailable(failure)),
             };
-            // Primeiro a lista, depois as miniaturas, que demoram mais.
+            // Report the available sources first and the slower thumbnails later.
             send(SharePicker::Sources(sources.as_slice().into()));
-            // Uma por vez (capturadores simultâneos travam), avisando a cada miniatura pronta.
+            // Capture one thumbnail at a time to avoid hangs and report each as it becomes available.
             for index in 0..sources.len() {
                 if let Some(thumbnail) = screen::thumbnail(&sources[index].id) {
                     sources[index].thumbnail = Some(thumbnail);
@@ -1163,10 +1248,10 @@ impl Actor {
     async fn start_share(&mut self, source: Option<ShareSourceId>, audio: ShareAudio) {
         self.stop_share().await;
         if self.publishing().is_none() {
-            return self.problem(lost_connection("entre na chamada antes de transmitir"));
+            return self.problem(lost_connection("Join the call before sharing"));
         }
         let chosen = source
-            .ok_or_else(|| Failure::new(FailureKind::NotFound, "escolha a tela ou janela"))
+            .ok_or_else(|| Failure::new(FailureKind::NotFound, "Select a display or window"))
             .and_then(|source| screen::Chosen::parse(&source));
         let chosen = match chosen {
             Ok(chosen) => chosen,
@@ -1212,8 +1297,7 @@ impl Actor {
         }
     }
 
-    /// Publica o que está capturado e ainda não tem faixa, na chegada do primeiro quadro e na volta
-    /// de uma queda.
+    /// Publish capture sources that lack a track when the first frame arrives or after reconnection.
     async fn publish_share(&mut self) {
         let Some(source) =
             self.share.as_ref().filter(|share| share.video.is_none()).and_then(|share| share.source.clone())
@@ -1232,13 +1316,13 @@ impl Actor {
                 max_framerate: f64::from(screen::FPS),
             }),
             simulcast: false,
-            // Em jogos, fluidez vale mais que nitidez quando falta banda ou processador.
+            // Favor smooth motion under bandwidth or CPU pressure during game sharing.
             degradation_preference: Some(DegradationPreference::MaintainFramerate),
             ..Default::default()
         };
         let sid = match self.publish(LocalTrack::Video(track), options).await {
             Ok(sid) => sid,
-            // Caiu no meio da publicação: fica para a volta.
+            // Retry publication after a disconnection.
             Err(_)
                 if self
                     .publishing()
@@ -1280,7 +1364,7 @@ impl Actor {
                 if std::mem::replace(&mut share.audio, ShareAudio::None) != ShareAudio::None {
                     self.problem(Failure::new(
                         FailureKind::CaptureDenied,
-                        "não há como capturar o som desta fonte",
+                        "System audio capture is unavailable for this source",
                     ));
                 }
                 return;
@@ -1303,7 +1387,7 @@ impl Actor {
         let Some(share) = &mut self.share else { return };
         match published {
             Ok(sid) => share.sound = Some(sid),
-            // A tela segue sem som; o motivo é informado.
+            // Keep sharing video and report why audio is unavailable.
             Err(failure) => {
                 share.audio = ShareAudio::None;
                 share.audio_capture = None;
@@ -1324,7 +1408,7 @@ impl Actor {
 
     async fn stop_share(&mut self) {
         let Some(share) = self.share.take() else { return };
-        // Primeiro param os fios, para nada mais ser capturado.
+        // Stop the capture threads before releasing resources.
         drop(share._capture);
         drop(share.audio_capture);
         if let Some(sid) = share.video {
@@ -1360,7 +1444,7 @@ impl Actor {
                 let wanted = watching && self.trusted(&remote.connection, &remote.publication);
                 remote.publication.set_subscribed(wanted);
             }
-            // O SDK não avisa o fim de uma assinatura cancelada por nós.
+            // The SDK does not signal the end of a subscription canceled locally.
             if !watching {
                 self.stop_receiving(&track);
             }

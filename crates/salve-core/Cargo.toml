@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 salve-api.workspace = true
@@ -11,15 +13,16 @@ salve-calls.workspace = true
 matrix-sdk = { workspace = true, features = ["experimental-send-custom-to-device"] }
 matrix-sdk-ui.workspace = true
 matrix-sdk-common.workspace = true
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 matrix-sdk-base.workspace = true
 futures-channel.workspace = true
 futures-util.workspace = true
+blake3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 url.workspace = true
 image.workspace = true
 mime.workspace = true
-unicode-normalization = "0.1"
 getrandom.workspace = true
 log.workspace = true
 
@@ -38,7 +41,7 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
 js-sys.workspace = true
-web-sys = { workspace = true, features = ["Window", "Storage"] }
+web-sys = { workspace = true, features = ["Window", "Storage", "BroadcastChannel", "MessageEvent"] }
 getrandom = { workspace = true, features = ["wasm_js"] }
 getrandom02 = { package = "getrandom", version = "0.2", features = ["js"] }
 getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
@@ -47,6 +50,7 @@ uuid = { version = "1", features = ["js"] }
 [target.'cfg(windows)'.dev-dependencies]
 image.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 console_error_panic_hook = "0.1"

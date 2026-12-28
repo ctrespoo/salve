@@ -1,13 +1,12 @@
-//! Motor da Web: os pedidos vão para `js/bridge.js`, que usa o livekit-client.
+//! The Web engine delegates to livekit-client via `js/bridge.js`.
 //!
-//! O aplicativo precisa servir `js/dist/e2ee-worker.mjs` no mesmo endereço (por padrão em
-//! [`E2EE_WORKER_URL`]).
+//! Serve `js/dist/e2ee-worker.mjs` from the same origin. See [`E2EE_WORKER_URL`] for the default location.
 
 use crate::{CallEngine, Connect, ConnectionId, EngineEvent, EngineEvents, ParticipantId, TrackSource};
 use futures_channel::mpsc;
 use salve_api::{
-    CallQuality, Failure, FailureKind, Frame, MediaDevice, MediaDeviceId, MediaDevices, Rect, ShareAudio,
-    SharePicker, ShareSourceId, ShareState, TrackId, VideoMethod, VideoOutput,
+    CallQuality, Failure, FailureKind, Frame, MediaDevice, MediaDeviceId, MediaDevices, MicrophoneProcessing,
+    Rect, ShareAudio, SharePicker, ShareSourceId, ShareState, TrackId, VideoMethod, VideoOutput,
 };
 use serde::Deserialize;
 use std::{
@@ -18,7 +17,7 @@ use std::{
 };
 use wasm_bindgen::prelude::*;
 
-pub const E2EE_WORKER_URL: &str = "/salve-e2ee-worker.mjs";
+pub const E2EE_WORKER_URL: &str = "./salve-e2ee-worker.mjs";
 
 #[wasm_bindgen(module = "/js/dist/bridge.js")]
 extern "C" {
@@ -47,6 +46,8 @@ extern "C" {
     fn use_sender_key(this: &Bridge, index: u8) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch, js_name = setMicrophone)]
     fn set_microphone(this: &Bridge, on: bool) -> Result<(), JsValue>;
+    #[wasm_bindgen(method, catch, js_name = setMicrophoneProcessing)]
+    fn set_microphone_processing(this: &Bridge, echo: bool, noise: bool) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch, js_name = setCamera)]
     fn set_camera(this: &Bridge, on: bool) -> Result<(), JsValue>;
     #[wasm_bindgen(method, catch, js_name = setDeafened)]
@@ -112,6 +113,7 @@ impl From<Source> for TrackSource {
 #[serde(rename_all = "camelCase")]
 enum Kind {
     MicrophoneDenied,
+    MicrophoneProcessingUnavailable,
     CameraDenied,
     CaptureDenied,
     DeviceNotFound,
@@ -125,6 +127,7 @@ impl From<Kind> for FailureKind {
     fn from(kind: Kind) -> Self {
         match kind {
             Kind::MicrophoneDenied => Self::MicrophoneDenied,
+            Kind::MicrophoneProcessingUnavailable => Self::MicrophoneProcessingUnavailable,
             Kind::CameraDenied => Self::CameraDenied,
             Kind::CaptureDenied => Self::CaptureDenied,
             Kind::DeviceNotFound => Self::DeviceNotFound,
@@ -206,6 +209,10 @@ enum Wire {
         source: Source,
         muted: bool,
     },
+    VoiceActivity {
+        track: Option<String>,
+        active: Option<bool>,
+    },
     Speaking {
         connection: String,
         participants: Vec<String>,
@@ -254,7 +261,7 @@ enum Wire {
     },
 }
 
-/// Quem fala em cada SFU; o aplicativo recebe a união.
+/// Speakers per SFU, combined for the application.
 #[derive(Default)]
 struct Speaking {
     rooms: BTreeMap<String, Vec<String>>,
@@ -331,6 +338,9 @@ fn translate(wire: Wire, speaking: &mut Speaking) -> Option<EngineEvent> {
             source: source.into(),
             muted,
         },
+        Wire::VoiceActivity { track, active } => {
+            EngineEvent::VoiceActivity { track: track.map(TrackId::new), active }
+        }
         Wire::Speaking { connection, participants } => return speaking.update(connection, participants),
         Wire::Quality { quality } => EngineEvent::Quality(match quality {
             Quality::Unknown => CallQuality::Unknown,
@@ -362,7 +372,7 @@ fn translate(wire: Wire, speaking: &mut Speaking) -> Option<EngineEvent> {
         } else {
             SharePicker::Unavailable(Failure::new(
                 FailureKind::CaptureDenied,
-                "este navegador não compartilha a tela",
+                "This browser cannot share a screen",
             ))
         }),
         Wire::Devices { microphones, speakers, cameras, microphone, speaker, camera } => {
@@ -380,7 +390,7 @@ fn translate(wire: Wire, speaking: &mut Speaking) -> Option<EngineEvent> {
 }
 
 struct Shared {
-    /// `None` se o navegador não permitiu criar a ponte; o motivo já foi informado.
+    /// `None` when the browser could not create the bridge. The failure has already been reported.
     bridge: Option<Bridge>,
     events: mpsc::UnboundedSender<EngineEvent>,
     _on_event: Closure<dyn FnMut(String)>,
@@ -402,11 +412,11 @@ impl Drop for Shared {
 }
 
 fn report(events: &mpsc::UnboundedSender<EngineEvent>, detail: String) {
-    // Sem leitor não há a quem avisar.
+    // No receiver remains to notify.
     let _ = events.unbounded_send(EngineEvent::Problem(Failure::new(FailureKind::Unexpected, detail)));
 }
 
-/// Motor de chamadas da Web. Vive na thread principal do navegador.
+/// Web call engine. Lives on the browser main thread.
 pub struct Engine(Rc<Shared>);
 
 impl Engine {
@@ -414,7 +424,7 @@ impl Engine {
         Self::with_worker_url(E2EE_WORKER_URL)
     }
 
-    /// Para quando o trabalhador de E2EE é servido em outro caminho.
+    /// Override the default path when serving the E2EE worker elsewhere.
     pub fn with_worker_url(worker_url: &str) -> (Self, EngineEvents<EngineEvent>) {
         let (events, receiver) = mpsc::unbounded();
         let sender = events.clone();
@@ -425,7 +435,7 @@ impl Engine {
                     let _ = sender.unbounded_send(event);
                 }
             }
-            Err(error) => report(&sender, format!("aviso inválido da ponte: {error}")),
+            Err(error) => report(&sender, format!("Invalid media bridge event: {error}")),
         });
         let bridge =
             Bridge::new(&on_event, worker_url).map_err(|error| report(&events, format!("{error:?}"))).ok();
@@ -452,6 +462,11 @@ impl CallEngine for Engine {
     }
     fn set_microphone(&self, on: bool) {
         self.0.call(|bridge| bridge.set_microphone(on));
+    }
+    fn set_microphone_processing(&self, options: MicrophoneProcessing) {
+        self.0.call(|bridge| {
+            bridge.set_microphone_processing(options.echo_cancellation, options.noise_suppression)
+        });
     }
     fn set_camera(&self, on: bool) {
         self.0.call(|bridge| bridge.set_camera(on));

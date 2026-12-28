@@ -1,12 +1,8 @@
-// Interoperabilidade Windows <-> Web com E2EE contra um livekit-server local, usando o motor de
-// verdade dos dois lados. Confere pixels e áudio e mede a transmissão de tela 1080p60.
+// Hardware interop test for encrypted calls between Windows and Web against a local LiveKit server. It
+// checks pixels, audio and 1080p60 screen sharing. This test may use real devices, opens Edge and plays
+// quiet tones. Use dedicated test equipment.
 //
-//   powershell -File scripts/setup.ps1 -WithSfu
-//   cargo build -p salve-calls --example interop
-//   cargo build -p salve-calls --example interop_web --target wasm32-unknown-unknown --release
-//   cd crates/salve-calls/tests/interop && bun install && node run.mjs
-//
-// Abre uma janela do Edge (a "janela do jogo") e toca tons baixos durante um minuto.
+// See infra/dev/README.md for the synthetic call suite.
 import { execFileSync, spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
@@ -32,7 +28,7 @@ const children = [];
 const results = [];
 let ticked = Date.now();
 setInterval(() => {
-  if (Date.now() - ticked > 1500) console.log(`${stamp()} (o roteiro ficou ${Date.now() - ticked} ms sem rodar)`);
+  if (Date.now() - ticked > 1500) console.log(`${stamp()} (script stalled for ${Date.now() - ticked} ms)`);
   ticked = Date.now();
 }, 250).unref();
 const check = (name, ok, evidence) => {
@@ -60,7 +56,7 @@ onclick = async () => { const a = new AudioContext(); await a.resume(); const o 
 const http = createServer(async (request, response) => {
   const path = new URL(request.url, 'http://x').pathname;
   if (path === '/game') return response.writeHead(200, { 'content-type': types.html }).end(gameWindow);
-  // O wasm-bindgen põe a ponte JS em pkg/snippets.
+  // wasm-bindgen places the JS bridge under pkg/snippets.
   const generated = path.startsWith('/pkg/') && !path.includes('..') ? here('.' + path) : undefined;
   const file = files[path] ?? generated;
   if (!file) return response.writeHead(404).end();
@@ -69,9 +65,9 @@ const http = createServer(async (request, response) => {
   response.writeHead(200, { 'content-type': types[file.split('.').pop()] }).end(body);
 }).listen(18080, '127.0.0.1');
 
-// Eventos das páginas, para conferir o que a Web soube.
+// Record what the Web page observed.
 const webLog = [];
-// Saída do lado Windows, linha a linha, para consultar o que aconteceu depois de um ponto.
+// Keep the Windows process output so assertions can inspect messages from a given point.
 const lines = [];
 let app;
 const send = async (line, wait = 0) => {
@@ -81,7 +77,7 @@ const send = async (line, wait = 0) => {
 };
 const since = (mark, pattern) => lines.slice(mark).filter((line) => pattern.test(line));
 const last = (pattern) => [...lines].reverse().find((line) => pattern.test(line));
-// Espera o lado Windows dizer algo: publicar pode demorar com a máquina ocupada.
+// Wait for the Windows client. Publishing can be slow on a busy machine.
 const waitFor = async (mark, pattern, ms = 30000) => {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(200)) if (since(mark, pattern).length) return true;
   return false;
@@ -106,7 +102,7 @@ const cpu = (pid) =>
 const sfu = async (config, port) => {
   const child = spawn(sfuExe, ['--config', config]);
   children.push(child);
-  // Sem ler a saída padrão o servidor trava quando o buffer do pipe enche.
+  // Drain stdout so a full pipe cannot block the server.
   child.stdout.resume();
   if (process.env.SFU_LOG) child.stderr.on('data', (data) => appendFileSync(process.env.SFU_LOG, data));
   child.stderr.on('data', (data) => String(data).split('\n').filter((line) => /ERROR/.test(line)).forEach((line) => console.log('[sfu]', line)));
@@ -114,10 +110,10 @@ const sfu = async (config, port) => {
     if (await fetch(`http://127.0.0.1:${port}/`).then((reply) => reply.ok, () => false)) return;
     await sleep(500);
   }
-  throw new Error(`o livekit-server não respondeu na porta ${port}`);
+  throw new Error(`livekit-server did not respond on port ${port}`);
 };
 
-// Microfone falso da Web: um tom baixo e contínuo de 660 Hz, em vez do apito alto padrão.
+// Use a quiet, continuous 660 Hz signal for the browser microphone.
 const microphone = here('pkg/microphone.wav');
 const wav = Buffer.alloc(44 + 48000 * 2);
 wav.write('RIFF', 0);
@@ -146,7 +142,7 @@ try {
       }
     });
   }
-  // Token do servidor local, assinado aqui para não depender de outro processo.
+  // Sign the local test token here to avoid an extra process.
   const token = (identity) => {
     const part = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
     const now = Math.floor(Date.now() / 1000);
@@ -186,7 +182,7 @@ try {
     page.evaluate((args) => window.harness.connect(...args), [url, token(identity), encrypted]);
   const sample = (label) => web.evaluate((name) => window.sample(name), label);
 
-  console.log('--- fase 1: voz e câmera nos dois sentidos');
+  console.log('--- phase 1, two-way audio and camera');
   for (const identity of ['native', 'web']) {
     await send(`key ${identity} 0`);
     await command(`key ${identity} 0`);
@@ -200,51 +196,51 @@ try {
   await gesture('camera on');
   await sleep(5000);
   const camera = await frames('web:Camera');
-  check('web -> win: câmera decifrada', camera.count >= 2, camera);
+  check('Web to Windows camera decrypted', camera.count >= 2, camera);
   const voice = await heard(3000);
-  check('web -> win: voz tocada no Windows', voice.t660 > 0.0015, voice);
+  check('browser voice plays on Windows', voice.t660 > 0.0015, voice);
   await send('volume web 0', 1500);
   const hushed = await heard();
-  check('volume da pessoa em zero silencia a voz dela', hushed.t660 < 0.0005, hushed);
+  check('setting participant volume to zero silences their voice', hushed.t660 < 0.0005, hushed);
   await send('volume web 100');
   const levels = await web.evaluate(() => window.levels());
-  check('win -> web: faixa do microfone recebida', Object.keys(levels).length >= 1, levels);
+  check('Windows microphone track arrives in the browser', Object.keys(levels).length >= 1, levels);
 
-  console.log('--- fase 2: Web transmite a tela; Windows só recebe quando assiste');
+  console.log('--- phase 2, the browser shares and Windows must opt in');
   await web.evaluate(() => window.tone(550));
   await gesture('share system');
   await sleep(4000);
   const before = await frames('web:Screen');
-  check('tela não chega sem assistir', before.count === 0, before);
+  check('no screen video before watching', before.count === 0, before);
   await send('watch web', 3000);
   const screen = await frames('web:Screen');
-  check('web -> win: tela decifrada depois de assistir', screen.count >= 1, screen);
+  check('Windows decrypts browser screen video after opting in', screen.count >= 1, screen);
   const screenAudio = await heard(3000);
-  // A captura de aba automatizada costuma entregar silêncio; só a faixa é verificável aqui.
-  if (screenAudio.t550 > 0.004) check('web -> win: som da aba', true, screenAudio);
-  else console.log(`${stamp()} SEM PROVA web -> win: som da aba (captura automatizada em silêncio) ${JSON.stringify(screenAudio)}`);
-  check('web -> win: faixa do som da tela anunciada', since(0, /TrackPublished .*source: ScreenAudio/).length > 0, last(/source: ScreenAudio/));
+  // Automated tab capture often returns silence. Check only the track in this scenario.
+  if (screenAudio.t550 > 0.004) check('tab audio reaches Windows', true, screenAudio);
+  else console.log(`${stamp()} INCONCLUSIVE browser tab audio on Windows (automated capture returned silence) ${JSON.stringify(screenAudio)}`);
+  check('Windows receives the screen audio track announcement', since(0, /TrackPublished .*source: ScreenAudio/).length > 0, last(/source: ScreenAudio/));
   await send('sharevolume web 0', 1500);
   const muted = await heard();
-  check('volume da transmissão em zero silencia o som dela', muted.t550 < 0.0005, muted);
+  check('setting stream volume to zero silences its audio', muted.t550 < 0.0005, muted);
   await send('sharevolume web 100');
   await send('deafen on', 1500);
   const deaf = await heard();
-  check('ensurdecer silencia tudo', deaf.peak < 0.001, deaf);
+  check('deafen silences all audio', deaf.peak < 0.001, deaf);
   await send('deafen off', 1500);
   await send('unwatch web', 2000);
   const unwatched = await frames('web:Screen');
-  check('deixar de assistir para o recebimento', unwatched.count === 0, unwatched);
+  check('stopping playback stops receipt of the stream', unwatched.count === 0, unwatched);
   await send('watch web', 3000);
   const again = await frames('web:Screen');
-  check('assistir de novo volta a receber', again.count >= 1, again);
+  check('playback receives video again after resubscribing', again.count >= 1, again);
   await command('stopshare');
   await sleep(1000);
 
   const cameraStill = await frames('web:Camera');
-  check('câmera da Web depois de assistir e deixar de assistir', cameraStill.count >= 2, cameraStill);
+  check('browser camera after a watch cycle', cameraStill.count >= 2, cameraStill);
 
-  console.log('--- fase 3: Windows transmite uma janela 1080p animada com o som dela');
+  console.log('--- phase 3, Windows shares an animated 1080p window with its audio');
   game = await chromium.launch({
     channel: 'msedge',
     headless: false,
@@ -256,12 +252,12 @@ try {
   if (!gamePage.url().endsWith('/game')) await gamePage.goto('http://127.0.0.1:18080/game');
   await gamePage.click('canvas');
   await send('sources', 10000);
-  check('lista de fontes com miniaturas', lines.some((line) => /^picker \d+ sources, [1-9]/.test(line)), since(0, /^picker/));
+  check('picker includes source thumbnails', lines.some((line) => /^picker \d+ sources, [1-9]/.test(line)), since(0, /^picker/));
   const sharing = lines.length;
   await send('share application salve-test-window');
   await waitFor(sharing, /Share\(On/);
   await sleep(2000);
-  check('win: transmissão ligada com som do programa', lines.some((line) => /Share\(On .*Application/.test(line)), last(/Share\(/));
+  check('Windows shares with application audio', lines.some((line) => /Share\(On .*Application/.test(line)), last(/Share\(/));
   await command('watch native');
   await sleep(6000);
   const cpuBefore = cpu(app.pid);
@@ -269,55 +265,55 @@ try {
   const video = await web.evaluate(() => window.sample('native:Screen', 10000));
   const cores = (cpu(app.pid) - cpuBefore) / ((Date.now() - measureStart) / 1000);
   const magenta = (rgb) => rgb && rgb[0] > 200 && rgb[1] < 60 && rgb[2] > 200;
-  check('win -> web: janela transmitida chega decifrada', magenta(video?.rgb), video);
-  check('win -> web: 1080p com pelo menos 30 quadros por segundo', video?.fps >= 30, { ...video, coresOfCpuOnSender: cores.toFixed(2) });
+  check('browser decrypts the shared Windows source', magenta(video?.rgb), video);
+  check('Windows to browser 1080p video at 30 fps or more', video?.fps >= 30, { ...video, coresOfCpuOnSender: cores.toFixed(2) });
   const preview = await frames('me:Screen', 1500);
-  check('win: prévia local', preview.count >= 1, preview);
+  check('Windows local preview', preview.count >= 1, preview);
   const game880 = await web.evaluate(() => window.levels());
-  check('win -> web: som do programa', Object.values(game880).some((one) => one.t880 > 0.004), game880);
+  check('Windows application audio in the browser', Object.values(game880).some((one) => one.t880 > 0.004), game880);
 
-  console.log('--- fase 4: rotação de chaves');
+  console.log('--- phase 4, key rotation');
   const cameraBefore = await frames('web:Camera');
-  check('câmera da Web segue chegando', cameraBefore.count >= 2, cameraBefore);
-  console.log('câmera na origem', JSON.stringify(await sample('me:Camera')));
+  check('browser camera keeps delivering frames', cameraBefore.count >= 2, cameraBefore);
+  console.log('camera at the source', JSON.stringify(await sample('me:Camera')));
   await send('key native 1');
   await command('key native 1');
   await send('use 1', 2000);
   const rotated = await sample('native:Screen');
-  check('rotação no Windows: a Web continua decifrando', rotated?.fps > 10, rotated);
+  check('browser continues decrypting after Windows rotates keys', rotated?.fps > 10, rotated);
   await send('key native 2');
   await send('use 2', 2500);
   const lost = await sample('native:Screen');
-  check('rotação no Windows: sem a chave nova a Web para', !lost || lost.fps < 1, lost);
+  check('browser stops without the new Windows key', !lost || lost.fps < 1, lost);
   await command('key native 2');
   await sleep(2500);
   const back = await sample('native:Screen');
-  check('rotação no Windows: com a chave volta', back?.fps > 10, back);
+  check('browser resumes with the new Windows key', back?.fps > 10, back);
   await send('key web 1');
   await command('key web 1');
   await command('use 1');
   await sleep(2000);
   const rotatedWeb = await frames('web:Camera');
-  check('rotação na Web: o Windows continua decifrando', rotatedWeb.count >= 2, rotatedWeb);
+  check('Windows continues decrypting after Web rotates keys', rotatedWeb.count >= 2, rotatedWeb);
   await command('key web 2');
   await command('use 2');
   await sleep(2500);
   const lostWeb = await frames('web:Camera');
-  check('rotação na Web: sem a chave nova o Windows para', lostWeb.count === 0, lostWeb);
+  check('Windows stops without the new browser key', lostWeb.count === 0, lostWeb);
   await send('key web 2', 2500);
   const backWeb = await frames('web:Camera');
-  check('rotação na Web: com a chave volta', backWeb.count >= 2, backWeb);
+  check('Windows resumes with the new browser key', backWeb.count >= 2, backWeb);
 
-  console.log('--- fase 5: janela fechada');
+  console.log('--- phase 5, close the window');
   const mark = lines.length;
   await game.close();
   game = null;
   await sleep(4000);
-  check('janela fechada encerra só a transmissão', since(mark, /ShareSourceClosed/).length === 1 && since(mark, /Share\(Off\)/).length === 1 && since(mark, /Share\((Starting|On)/).length === 0, since(mark, /Share|Problem|Disconnected/));
+  check('closing the window ends only screen sharing', since(mark, /ShareSourceClosed/).length === 1 && since(mark, /Share\(Off\)/).length === 1 && since(mark, /Share\((Starting|On)/).length === 0, since(mark, /Share|Problem|Disconnected/));
   const still = await frames('web:Camera');
-  check('a chamada continua', still.count >= 2, still);
+  check('the call continues', still.count >= 2, still);
 
-  console.log('--- fase 6: segundo SFU');
+  console.log('--- phase 6, second SFU');
   await sfu(here('livekit-b.yaml'), 17890);
   const other = await openPage('web2');
   for (const line of ['key web2 0', 'key native 2']) await command(line, other);
@@ -327,27 +323,27 @@ try {
   await gesture('camera on', other);
   await sleep(4000);
   const second = await frames('web2:Camera');
-  check('segundo SFU: recebe quem publica lá', second.count >= 2, second);
+  check('publishers from the second SFU are received', second.count >= 2, second);
 
-  console.log('--- desligar e religar');
+  console.log('--- disconnect and reconnect');
   const off = lines.length;
   const webMark = webLog.length;
   await send('mic off', 2000);
-  check('win -> web: microfone silenciado', webLog.slice(webMark).some((line) => /TrackMuted .*muted: true/.test(line)), webLog.slice(webMark));
+  check('browser observes a muted Windows microphone', webLog.slice(webMark).some((line) => /TrackMuted .*muted: true/.test(line)), webLog.slice(webMark));
   await send('mic on', 1000);
   await gesture('camera off');
   await gesture('mic off');
   await sleep(3000);
-  check('web -> win: câmera e microfone desligados', since(off, /TrackUnpublished .*web\"\).*Camera/).length === 1 && since(off, /TrackMuted .*muted: true/).length === 1, since(off, /TrackUnpublished|TrackMuted/));
+  check('Windows observes browser camera and microphone off', since(off, /TrackUnpublished .*web\"\).*Camera/).length === 1 && since(off, /TrackMuted .*muted: true/).length === 1, since(off, /TrackUnpublished|TrackMuted/));
 
-  console.log('--- fase 7: casos adversos');
+  console.log('--- phase 7, failure cases');
   const race = lines.length;
   await command('camera on');
   await command('camera off');
   await sleep(5000);
   const published = since(race, /TrackPublished .*web\"\).*Camera/).length;
   const unpublished = since(race, /TrackUnpublished .*web\"\).*Camera/).length;
-  check('web: ligar e desligar a câmera em seguida termina desligada', published === unpublished, { published, unpublished });
+  check('rapid browser camera on and off ends with camera off', published === unpublished, { published, unpublished });
   const plain = await openPage('plain');
   const intruder = lines.length;
   await connectWeb(plain, 'plain', 'ws://127.0.0.1:17880', false);
@@ -358,8 +354,8 @@ try {
   const clear = await frames('plain:Camera');
   const clearVoice = await heard(2500);
   const announced = since(intruder, /TrackPublished .*plain.*encrypted: false/).length;
-  check('mídia em claro em conexão cifrada é anunciada e não é recebida no Windows', announced === 2 && clear.count === 0 && clearVoice.t660 < 0.0005, { announced, clear, clearVoice });
-  check('mídia em claro em conexão cifrada não é recebida na Web', !(await sample('plain:Camera')), await sample('plain:Camera'));
+  check('Windows sees publication but rejects plaintext media in an encrypted call', announced === 2 && clear.count === 0 && clearVoice.t660 < 0.0005, { announced, clear, clearVoice });
+  check('Web rejects plaintext media in an encrypted call', !(await sample('plain:Camera')), await sample('plain:Camera'));
   const errors = [];
   plain.on('pageerror', (error) => errors.push(error.message));
   await plain.evaluate(() => {
@@ -367,27 +363,27 @@ try {
     window.harness = null;
   });
   await sleep(2000);
-  check('descartar o motor da Web desconecta sem erros', errors.length === 0 && since(intruder, /ParticipantLeft .*plain/).length === 1, { errors });
+  check('dropping the browser engine disconnects cleanly', errors.length === 0 && since(intruder, /ParticipantLeft .*plain/).length === 1, { errors });
   const broken = await openPage('broken');
   const failed = webLog.length;
   await connectWeb(broken, 'broken', 'ws://127.0.0.1:17880');
   await sleep(5000);
   const outcome = webLog.slice(failed).filter((line) => /Disconnected .*broken.*Some/.test(line));
-  check('trabalhador de E2EE que não carrega vira falha, não espera infinita', outcome.length === 1, outcome);
+  check('an unavailable E2EE worker fails promptly', outcome.length === 1, outcome);
 
-  console.log('--- saída');
+  console.log('--- exit');
   await send('leave', 2000);
-  check('sair desconecta as duas salas', since(0, /Disconnected \{ connection: ConnectionId\("[ab]"\), failure: None/).length === 2, since(0, /Disconnected/));
+  check('leaving disconnects both rooms', since(0, /Disconnected \{ connection: ConnectionId\("[ab]"\), failure: None/).length === 2, since(0, /Disconnected/));
   await send('quit', 1500);
 } catch (error) {
-  check('o roteiro terminou', false, String(error.stack ?? error));
+  check('script finished', false, String(error.stack ?? error));
 } finally {
   await game?.close();
   await browser?.close();
   for (const child of children) child.kill();
   http.close();
   const failed = results.filter((one) => !one.ok);
-  console.log(`\n${results.length - failed.length}/${results.length} verificações passaram`);
+  console.log(`\n${results.length - failed.length}/${results.length} checks passed`);
   failed.forEach((one) => console.log(` falhou: ${one.name}`));
   process.exit(failed.length || results.length === 0 ? 1 : 0);
 }

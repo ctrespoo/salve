@@ -1,4 +1,4 @@
-//! A [`Platform`] do Windows.
+//! Windows implementation of [`Platform`].
 
 use crate::{
     audio::Audio, files, media::VideoCache, notify::Notifier, recorder::MicRecorder, settings::Settings,
@@ -6,8 +6,8 @@ use crate::{
 };
 use futures_channel::mpsc::UnboundedSender;
 use salve_api::{
-    Failure, FileFilter, LocalFuture, MediaDeviceId, Platform, PlatformKind, Player, PlayerStatus, Recorder,
-    Sound, Updater, Upload,
+    Failure, FileFilter, LocalFuture, MediaDeviceId, NotificationId, Platform, PlatformKind, Player,
+    PlayerStatus, Recorder, Sound, Updater, Upload,
 };
 use std::{
     path::{Path, PathBuf},
@@ -35,6 +35,14 @@ impl Player for DesktopPlayer {
         self.audio.pause_voice();
     }
 
+    fn resume(&self) {
+        self.audio.resume_voice();
+    }
+
+    fn stop(&self) {
+        self.audio.stop_voice();
+    }
+
     fn status(&self) -> Option<PlayerStatus> {
         self.audio.voice_status()
     }
@@ -46,6 +54,7 @@ impl Player for DesktopPlayer {
 
 pub struct Desktop {
     settings: Settings,
+    startup: std::cell::Cell<Option<bool>>,
     audio: Rc<Audio>,
     player: Rc<DesktopPlayer>,
     notifier: Notifier,
@@ -53,7 +62,7 @@ pub struct Desktop {
 }
 
 impl Desktop {
-    /// `home` guarda as preferências; `cache`, o que pode ser apagado a cada abertura.
+    /// `home` stores preferences. `cache` holds disposable data.
     pub fn new(
         home: &Path,
         cache: &Path,
@@ -62,6 +71,7 @@ impl Desktop {
     ) -> Self {
         let audio = Rc::new(Audio::new());
         Self {
+            startup: std::cell::Cell::new(crate::startup::enabled()),
             settings: Settings::load(home.join("settings.json")),
             player: Rc::new(DesktopPlayer {
                 audio: Rc::clone(&audio),
@@ -79,16 +89,69 @@ impl Platform for Desktop {
         PlatformKind::Windows
     }
 
+    fn web_client_url(&self) -> Option<String> {
+        let mut url = url::Url::parse(option_env!("SALVE_PUBLIC_URL")?).ok()?;
+        if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+            return None;
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        url.path_segments_mut().ok()?.pop_if_empty().push("web").push("");
+        Some(url.into())
+    }
+
     fn version(&self) -> &str {
         env!("CARGO_PKG_VERSION")
     }
 
     fn read_setting(&self, key: &str) -> Option<String> {
-        self.settings.get(key)
+        self.settings.get(key).or_else(|| if key == "language" { system::locale() } else { None })
     }
 
-    fn write_setting(&self, key: &str, value: &str) {
-        self.settings.set(key, value);
+    fn write_setting(&self, key: &str, value: &str) -> bool {
+        if key == "language" {
+            crate::tray::set_language(salve_i18n::Language::from_setting(Some(value)));
+        }
+        self.settings.set(key, value)
+    }
+
+    fn set_app_badge(&self, badge: salve_api::AppBadge) {
+        crate::tray::set_badge(badge);
+    }
+
+    fn take_quiet_toggle(&self) -> bool {
+        crate::tray::take_quiet_toggle()
+    }
+
+    fn tray_enabled(&self) -> Option<bool> {
+        crate::tray::enabled()
+    }
+
+    fn set_tray_enabled(&self, enabled: bool) -> bool {
+        if !crate::tray::set_enabled(enabled) {
+            return false;
+        }
+        if !self.write_setting("tray", if enabled { "1" } else { "0" }) {
+            crate::tray::set_enabled(!enabled);
+            return false;
+        }
+        true
+    }
+
+    fn hide_to_tray(&self) -> bool {
+        crate::tray::hide()
+    }
+
+    fn startup_enabled(&self) -> Option<bool> {
+        self.startup.get()
+    }
+
+    fn set_startup_enabled(&self, enabled: bool) -> bool {
+        if !crate::startup::set_enabled(enabled) {
+            return false;
+        }
+        self.startup.set(Some(enabled));
+        true
     }
 
     fn open_url(&self, url: &str) {
@@ -123,13 +186,25 @@ impl Platform for Desktop {
         Rc::<DesktopPlayer>::clone(&self.player)
     }
 
-    fn start_recording(&self) -> LocalFuture<Result<Box<dyn Recorder>, Failure>> {
-        let recorder = MicRecorder::start().map(|recorder| Box::new(recorder) as Box<dyn Recorder>);
+    fn start_recording(
+        &self,
+        processing: salve_api::MicrophoneProcessing,
+    ) -> LocalFuture<Result<Box<dyn Recorder>, Failure>> {
+        let recorder = MicRecorder::start(processing.noise_suppression)
+            .map(|recorder| Box::new(recorder) as Box<dyn Recorder>);
         Box::pin(std::future::ready(recorder))
     }
 
-    fn notify(&self, title: &str, body: &str) {
-        self.notifier.show(title, body);
+    fn notify(&self, id: NotificationId, title: &str, body: &str) {
+        self.notifier.show(id, title, body);
+    }
+
+    fn take_notification(&self) -> Option<NotificationId> {
+        self.notifier.take_selection()
+    }
+
+    fn clear_notifications(&self) {
+        self.notifier.clear();
     }
 
     fn utc_offset_minutes(&self, timestamp_ms: i64) -> i32 {

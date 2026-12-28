@@ -1,4 +1,4 @@
-# Registro do lk-jwt-service como application service (só desenvolvimento).
+# Register lk-jwt-service as an application service for local development only.
 id: lk-jwt-service
 as_token: "salve-dev-as-token"
 hs_token: "salve-dev-hs-token"

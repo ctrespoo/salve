@@ -1,4 +1,5 @@
-//! Comunidades: Spaces com categorias (Spaces filhos) e canais, na ordem de `m.space.child`.
+//! Communities are Spaces with child Spaces as categories and rooms as channels, ordered by
+//! `m.space.child`.
 
 use crate::{
     error::{self, Result},
@@ -22,13 +23,13 @@ use std::{
     sync::Arc,
 };
 
-/// Tipo de sala de voz usado pelo Element (MSC3417): o Salve cria e reconhece o mesmo.
+/// Match Element's voice room type (MSC3417) when creating and identifying rooms.
 pub(crate) const CALL_ROOM_TYPE: &str = "org.matrix.msc3417.call";
 
-/// Entradas ao mesmo tempo ao aceitar uma comunidade.
+/// Concurrent joins when accepting a community invitation.
 const PARALLEL_JOINS: usize = 4;
 
-/// Campo do Salve em `m.space.child` que marca um canal de avisos.
+/// Salve's `m.space.child` field for announcement channels.
 pub(crate) const ANNOUNCEMENTS_HINT: &str = "chat.salve.announcements";
 
 fn announces(json: &str) -> bool {
@@ -50,7 +51,7 @@ pub(crate) struct Child {
 }
 
 fn sort(children: &mut [Child]) {
-    // Sem `order` vai para o fim, como define a especificação.
+    // The specification puts entries without `order` last.
     children.sort_by(|a, b| {
         (a.order.is_none(), &a.order, a.added_ms, &a.id).cmp(&(
             b.order.is_none(),
@@ -61,12 +62,12 @@ fn sort(children: &mut [Child]) {
     });
 }
 
-/// Filhos segundo o estado local de um Space do qual a conta participa.
+/// Children from local state for a joined Space.
 pub(crate) async fn local_children(room: &SdkRoom) -> Vec<Child> {
     let events = match room.get_state_events_static::<SpaceChildEventContent>().await {
         Ok(events) => events,
         Err(error) => {
-            log::warn!("filhos de {} ilegíveis: {error}", room.room_id());
+            log::warn!(error:? = error; "Could not read child rooms");
             return Vec::new();
         }
     };
@@ -82,14 +83,14 @@ pub(crate) async fn local_children(room: &SdkRoom) -> Vec<Child> {
             }),
             _ => None,
         })
-        // `via` vazio marca um filho removido.
+        // An empty `via` marks a removed child.
         .filter(|child| !child.via.is_empty())
         .collect();
     sort(&mut children);
     children
 }
 
-/// O que a hierarquia do servidor conta sobre uma sala, mesmo sem participar dela.
+/// Room details from the provider's hierarchy, available even before joining.
 struct Summary {
     name: Option<String>,
     space: bool,
@@ -98,11 +99,11 @@ struct Summary {
     children: Vec<Child>,
 }
 
-/// Pede a hierarquia de um Space ao servidor, com os descendentes visíveis.
+/// Request a Space hierarchy and its visible descendants from the provider.
 async fn fetch_hierarchy(session: &Session, space: &SdkRoomId) -> Result<Vec<(OwnedRoomId, Summary)>> {
     let mut found = Vec::new();
     let mut from = None;
-    // Limite de páginas: protege contra um servidor que nunca termina.
+    // Bound pagination in case the provider never finishes.
     for _ in 0..10 {
         let mut request = get_hierarchy::v1::Request::new(space.to_owned());
         request.limit = Some(UInt::from(100_u32));
@@ -145,13 +146,13 @@ async fn fetch_hierarchy(session: &Session, space: &SdkRoomId) -> Result<Vec<(Ow
 
 #[derive(Default)]
 pub(crate) struct SpaceTree {
-    /// Hierarquia por comunidade, pedida de novo quando o Space muda.
+    /// Cached hierarchies per community. Refresh when the Space changes.
     hierarchies: HashMap<OwnedRoomId, HashMap<OwnedRoomId, Summary>>,
-    /// Canal → comunidade a que pertence.
+    /// Channel to parent community.
     channels: HashMap<OwnedRoomId, OwnedRoomId>,
-    /// Canais que entraram ou saíram da árvore na última atualização.
+    /// Channels added to or removed from the tree in the last update.
     moved: HashSet<OwnedRoomId>,
-    /// Categorias em que já se tentou entrar.
+    /// Categories this session has already tried to join.
     tried: HashSet<OwnedRoomId>,
 }
 
@@ -160,7 +161,7 @@ impl SpaceTree {
         self.channels.contains_key(room)
     }
 
-    /// Nome do canal segundo a hierarquia, para antes de a sala sincronizar.
+    /// Channel name from the hierarchy until room state arrives.
     pub(crate) fn name_of(&self, room: &SdkRoomId) -> Option<&str> {
         let hierarchy = self.hierarchies.get(self.channels.get(room)?)?;
         hierarchy.get(room)?.name.as_deref()
@@ -181,7 +182,7 @@ impl SpaceTree {
             .rooms()
             .into_iter()
             .filter(|room| matches!(room.state(), RoomState::Joined | RoomState::Invited))
-            // Recém-aceita, pode ainda não ter o estado que diz que é um Space.
+            // The first sync after joining may not yet identify this as a Space.
             .filter(|room| room.is_space() || session.joining.borrow().contains_key(room.room_id()))
             .collect();
         let mut children = HashMap::new();
@@ -197,7 +198,7 @@ impl SpaceTree {
         roots.sort_by_key(|space| space.room_id());
         for root in roots {
             let id = root.room_id().to_owned();
-            // Durante a entrada ela ainda é o convite.
+            // The invitation remains visible until the join completes.
             let joined = root.state() == RoomState::Joined && !session.joining.borrow().contains_key(&id);
             let own = children.get(&id).map_or(&[][..], Vec::as_slice);
             if joined && self.needs_hierarchy(&id, own, &children, all, dirty) {
@@ -205,7 +206,7 @@ impl SpaceTree {
                     Ok(rooms) => {
                         self.hierarchies.insert(id.clone(), rooms.into_iter().collect());
                     }
-                    Err(failure) => log::warn!("hierarquia de {id} indisponível: {failure}"),
+                    Err(failure) => log::warn!(error:? = failure; "Space hierarchy unavailable"),
                 }
             }
             let categories = self.categories(session, &id, own, &children, &mut channels).await;
@@ -261,14 +262,14 @@ impl SpaceTree {
                 continue;
             }
             let joined = local.as_ref().is_some_and(|room| room.state() == RoomState::Joined);
-            // Categorias são só organização: entra nelas para ver o que contêm.
+            // Join organizational categories to discover their contents.
             if !joined
                 && summary.is_some_and(|summary| joinable(session, &summary.join_rule))
                 && self.tried.insert(child.id.clone())
                 && let Err(error) =
                     session.client.join_room_by_id_or_alias((&*child.id).into(), &child.via).await
             {
-                log::warn!("categoria {} não aberta: {error}", child.id);
+                log::warn!(error:? = error; "Could not open category");
             }
             let name = match (&local, summary) {
                 (Some(room), _) if joined => rooms::room_name(room).await,
@@ -296,14 +297,14 @@ impl SpaceTree {
         categories
     }
 
-    /// `None` quando não há como saber o nome (sala oculta para esta conta).
+    /// `None` when this account cannot see the room name.
     async fn channel(&self, session: &Session, root: &OwnedRoomId, child: &Child) -> Option<Channel> {
         let id = &child.id;
         let local = session.client.get_room(id);
         let summary = self.hierarchies.get(root).and_then(|rooms| rooms.get(id));
         let joined = local.as_ref().is_some_and(|room| room.state() == RoomState::Joined);
         let invited = local.as_ref().is_some_and(|room| room.state() == RoomState::Invited);
-        // Recém-ingressado, o canal ainda não sincronizou: sem nome nem tipo, vale o da hierarquia.
+        // Use the hierarchy's name and type for a newly joined channel until it syncs.
         let synced = joined && local.as_ref().is_some_and(|room| room.create_content().is_some());
         let (name, kind, restricted, open) = match (&local, summary) {
             (Some(room), _) if synced || (joined && summary.is_none()) => {
@@ -317,7 +318,10 @@ impl SpaceTree {
                 };
                 let restricted = matches!(
                     room.join_rule(),
-                    Some(matrix_sdk::ruma::events::room::join_rules::JoinRule::Invite)
+                    Some(
+                        matrix_sdk::ruma::events::room::join_rules::JoinRule::Invite
+                            | matrix_sdk::ruma::events::room::join_rules::JoinRule::Knock
+                    )
                 );
                 (rooms::room_name(room).await, kind, restricted, false)
             }
@@ -329,7 +333,8 @@ impl SpaceTree {
                 } else {
                     ChannelKind::Text
                 };
-                let restricted = matches!(summary.join_rule, JoinRuleSummary::Invite);
+                let restricted =
+                    matches!(summary.join_rule, JoinRuleSummary::Invite | JoinRuleSummary::Knock);
                 let name = summary.name.clone().unwrap_or_default().into();
                 (name, kind, restricted, joinable(session, &summary.join_rule))
             }
@@ -340,6 +345,12 @@ impl SpaceTree {
             ChannelAccess::Joined
         } else if open || invited {
             ChannelAccess::CanJoin
+        } else if local.as_ref().is_some_and(|r| r.state() == RoomState::Knocked) {
+            ChannelAccess::Requested
+        } else if summary.is_some_and(|s| {
+            matches!(s.join_rule, JoinRuleSummary::Knock | JoinRuleSummary::KnockRestricted(_))
+        }) {
+            ChannelAccess::CanRequest
         } else {
             ChannelAccess::NeedsInvite
         };
@@ -347,7 +358,7 @@ impl SpaceTree {
     }
 }
 
-/// Se a regra de entrada deixa esta conta entrar sem convite.
+/// Whether this account can join without an invitation.
 fn joinable(session: &Session, rule: &JoinRuleSummary) -> bool {
     match rule {
         JoinRuleSummary::Public => true,
@@ -384,7 +395,7 @@ async fn community(session: &Session, room: &SdkRoom, categories: Vec<Category>)
     }
 }
 
-/// Categorias e canais de um Space, em qualquer profundidade, vistos pelo estado local.
+/// Categories and channels at any depth, as seen in local Space state.
 pub(crate) async fn descendants(session: &Session, space: &SdkRoom) -> Vec<SdkRoom> {
     let mut seen = HashSet::new();
     let mut queue = vec![space.clone()];
@@ -405,7 +416,7 @@ pub(crate) async fn descendants(session: &Session, space: &SdkRoom) -> Vec<SdkRo
     found
 }
 
-/// Entra nas categorias e nos canais abertos de uma comunidade recém-aceita.
+/// Join the categories and open channels of a newly accepted community.
 pub(crate) async fn join_open_rooms(session: &Session, space: &SdkRoomId) -> Result<()> {
     let rooms = fetch_hierarchy(session, space).await?;
     let via: HashMap<OwnedRoomId, Vec<OwnedServerName>> = rooms
@@ -413,7 +424,7 @@ pub(crate) async fn join_open_rooms(session: &Session, space: &SdkRoomId) -> Res
         .flat_map(|(_, summary)| &summary.children)
         .map(|child| (child.id.clone(), child.via.clone()))
         .collect();
-    // Juntos, para um provedor lento não multiplicar a espera: as entradas não dependem umas das outras.
+    // Independent joins can run concurrently to reduce delays on slow providers.
     let missing = rooms.iter().filter(|(id, summary)| {
         let joined = session.client.get_room(id).is_some_and(|room| room.state() == RoomState::Joined);
         id != space && !joined && joinable(session, &summary.join_rule)
@@ -424,7 +435,7 @@ pub(crate) async fn join_open_rooms(session: &Session, space: &SdkRoomId) -> Res
             let servers = via.get(id).map_or(&[][..], Vec::as_slice);
             match session.client.join_room_by_id_or_alias((&**id).into(), servers).await {
                 Ok(_) => session.await_sync(id).await,
-                Err(error) => log::warn!("canal {id} não aberto: {error}"),
+                Err(error) => log::warn!(error:? = error; "Could not open channel"),
             }
         })
         .await;

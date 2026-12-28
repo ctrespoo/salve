@@ -1,4 +1,4 @@
-//! Mídia: identificadores opacos, download (decifrando se preciso), envio e miniaturas.
+//! Opaque media IDs, downloads, decryption, uploads and thumbnails.
 
 use crate::{
     error::{self, Result},
@@ -14,12 +14,12 @@ use matrix_sdk::{
 use salve_api::{Failure, FailureKind, MediaId, Outcome, Upload};
 use std::{cell::RefCell, collections::HashMap, io::Cursor};
 
-/// Lado máximo da miniatura gerada no envio.
+/// Maximum thumbnail dimension on upload.
 const THUMBNAIL_SIDE: u32 = 800;
-/// Acima disso a imagem não é decodificada: estourar a memória encerraria o aplicativo.
+/// Skip decoding larger images to avoid exhausting memory.
 const MAX_DECODED_PIXELS: u64 = 64_000_000;
 
-/// Como baixar cada [`MediaId`] já mostrado à interface.
+/// Download instructions for each [`MediaId`] exposed to the UI.
 #[derive(Default)]
 pub(crate) struct MediaRegistry {
     entries: RefCell<HashMap<MediaId, (MediaSource, Option<u32>)>>,
@@ -36,17 +36,21 @@ impl MediaRegistry {
         id
     }
 
-    /// Avatar pequeno, gerado pelo servidor.
+    /// Small server-generated avatar.
     pub(crate) fn avatar(&self, url: &OwnedMxcUri) -> MediaId {
         self.insert('a', &MediaSource::Plain(url.clone()), Some(128))
     }
 
-    /// O arquivo inteiro.
+    pub(crate) fn sticker(&self, url: &OwnedMxcUri) -> MediaId {
+        self.insert('s', &MediaSource::Plain(url.clone()), Some(160))
+    }
+
+    /// Full file.
     pub(crate) fn file(&self, source: &MediaSource) -> MediaId {
         self.insert('f', source, None)
     }
 
-    /// Miniatura do servidor, possível só para mídia sem cifra.
+    /// Server thumbnails are only available for unencrypted media.
     pub(crate) fn server_thumbnail(&self, url: &MxcUri) -> MediaId {
         self.insert('t', &MediaSource::Plain(url.to_owned()), Some(THUMBNAIL_SIDE))
     }
@@ -59,7 +63,7 @@ impl Session {
         let format = side.map_or(MediaFormat::File, |side| {
             let side = UInt::from(side);
             let mut settings = MediaThumbnailSettings::new(side, side);
-            // Avatar é quadrado: cortar, em vez de entregar na proporção do original.
+            // Crop avatars to a square.
             if id.as_str().starts_with('a') {
                 settings.method = Method::Crop;
             }
@@ -75,7 +79,7 @@ pub(crate) fn mime_of(upload: &Upload) -> mime::Mime {
     upload.mime.parse().unwrap_or(mime::APPLICATION_OCTET_STREAM)
 }
 
-/// Recusa antes de enviar o que o provedor não aceitaria.
+/// Enforce the provider's size limit before uploading.
 pub(crate) async fn check_size(client: &Client, size: usize) -> Result<()> {
     let limit = u64::from(client.load_or_fetch_max_upload_size().await.map_err(error::sdk)?);
     if size as u64 > limit {
@@ -87,7 +91,7 @@ pub(crate) async fn check_size(client: &Client, size: usize) -> Result<()> {
     Ok(())
 }
 
-/// Envia uma mídia pública (avatares).
+/// Upload publicly visible media such as avatars.
 pub(crate) async fn upload(client: &Client, file: &Upload) -> Result<OwnedMxcUri> {
     check_size(client, file.bytes.len()).await?;
     let response =
@@ -101,7 +105,7 @@ pub(crate) struct Picture {
     pub(crate) thumbnail: Option<Thumbnail>,
 }
 
-/// Mede a imagem e, se for grande, gera a miniatura. `None` se não for uma imagem legível.
+/// Read dimensions and generate a thumbnail for large images. Return `None` for unreadable input.
 pub(crate) async fn picture(file: &Upload) -> Option<Picture> {
     let bytes = std::sync::Arc::clone(&file.bytes);
     #[cfg(not(target_family = "wasm"))]
@@ -110,17 +114,22 @@ pub(crate) async fn picture(file: &Upload) -> Option<Picture> {
     return measure(&bytes);
 }
 
-fn measure(bytes: &[u8]) -> Option<Picture> {
+pub(crate) fn decode(bytes: &[u8], limit: u64) -> Option<DynamicImage> {
     let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut decoder = reader.into_decoder().ok()?;
-    // A miniatura perde os metadados: a rotação da câmera precisa ser aplicada.
+    // Apply camera orientation before discarding image metadata.
     let orientation = decoder.orientation().ok()?;
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_DECODED_PIXELS {
+    if u64::from(width) * u64::from(height) > limit {
         return None;
     }
     let mut picture = DynamicImage::from_decoder(decoder).ok()?;
     picture.apply_orientation(orientation);
+    Some(picture)
+}
+
+fn measure(bytes: &[u8]) -> Option<Picture> {
+    let picture = decode(bytes, MAX_DECODED_PIXELS)?;
     let (width, height) = (picture.width(), picture.height());
     let thumbnail = (width.max(height) > THUMBNAIL_SIDE).then(|| shrink(&picture)).flatten();
     Some(Picture { width, height, thumbnail })

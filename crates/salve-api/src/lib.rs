@@ -1,8 +1,6 @@
-//! Contrato entre a interface e os serviços do Salve.
-//!
-//! Só há dados simples aqui: nenhum tipo do SDK Matrix, do LiveKit ou do GPUI atravessa esta
-//! fronteira. A interface envia [`Command`]s e desenha os retratos recebidos em [`Event`]s.
-//! Windows, Web e as futuras versões móveis implementam os mesmos contratos.
+//! Shared types for Salve's user interface and services.
+//! The UI submits operations through [`Command`] and renders snapshots from [`Event`]. Only portable data
+//! crosses this boundary. Matrix SDK, LiveKit and GPUI types stay in their respective implementations.
 
 mod backend;
 mod calls;
@@ -10,9 +8,15 @@ mod command;
 mod event;
 mod failure;
 mod ids;
+mod keywords;
+mod location;
 mod platform;
+mod polls;
 mod rooms;
 mod session;
+pub mod spoiler;
+mod stickers;
+pub mod text;
 mod timeline;
 
 pub use backend::*;
@@ -21,7 +25,11 @@ pub use command::*;
 pub use event::*;
 pub use failure::*;
 pub use ids::*;
+pub use keywords::*;
+pub use location::*;
 pub use platform::*;
+pub use polls::*;
 pub use rooms::*;
 pub use session::*;
+pub use stickers::*;
 pub use timeline::*;

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1600 1120">
+  <defs>
+    <g id="tile" fill="none" stroke="#ad81b7" stroke-opacity=".135" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+      <!-- Bunting, a paper lantern, corn, a campfire and a straw hat. -->
+      <path d="M14 14Q68 56 146 26M21 20l-9 30 14-5 9 16 8-30m12 3-4 31 13-9 12 12 2-30m12 0 4 31 11-14 16 8-7-29"/>
+      <g transform="translate(218 59) rotate(10)">
+        <path d="M-32-14 0-48l32 34-20 47h-24Zm0 0h64m-32-34L-11-14l6 47m5-81 11 34-6 47M-10 37q-10 9-5 19m25-19q10 11 4 20M0 35v23"/>
+      </g>
+      <g transform="translate(332 58) rotate(25)">
+        <path d="M-11 27Q-23-26-4-38 9-47 15-27q8 26-10 60Zm-3-35q13-6 29-2M-13-22q12-5 27-3M-8-33q-4 34 3 51m11-52q7 21-3 52M-4 36Q-31 15-27-8-8 0-4 36Zm4 0q7-24 26-36 4 30-26 36Z"/>
+      </g>
+      <path d="M37 220l54 22m-54-3 57-20M47 211q-22-18 0-47l5 17q17-15 10-40 22 15 19 42l10-12q9 22-12 41m-17 0q-15-7 2-27 13 18 4 27"/>
+      <path d="M98 116h25m14 0h26m-33-35v26m0 16v26m-23-56 13 13m21 20 12 12m-44 0 12-12m18-20 14-13"/>
+      <circle cx="130" cy="116" r="4"/>
+      <g transform="translate(201 202) rotate(-15)">
+        <path d="M-28 3Q-28-35-4-32q33 2 29 35m-50-16q28 5 51 0M-27 0q-48 5-21 15 43 15 93 1 31-10-20-16-22 7-52 0Z"/>
+        <path d="M-39 7h4m9 4h6m11 3h6m14-1h7m13-5h6M-12-20l3-7M4-19l3-6"/>
+      </g>
+      <path d="M310 119q14 11 20 0l9-9q14-9 26 1m-90 47q9-9 8-15 19 10 8 20t2 19M128 211q17-13 11-25m-9 51 11-5M263 232l8-17"/>
+      <g transform="translate(347 196)">
+        <path d="m0-40 9 26 28-2-20 18 10 28L1 16l-23 17 5-27-22-16 29-3Zm-1 18 4 15 13-1M-4 49v10m-29-5 8-10m44-2 9 10"/>
+      </g>
+      <circle cx="42" cy="102" r="5"/><circle cx="60" cy="122" r="3.5"/><circle cx="187" cy="126" r="3"/><circle cx="215" cy="147" r="4.5"/><circle cx="278" cy="44" r="4"/><circle cx="381" cy="32" r="7"/>
+      <path d="m150 62 6-12m3 22 10-9m95 24 14 13m0-13-15 13m-61 143v17m-9-9h17"/>
+    </g>
+    <g id="row">
+      <use xlink:href="#tile"/>
+      <use xlink:href="#tile" x="400"/>
+      <use xlink:href="#tile" x="800"/>
+      <use xlink:href="#tile" x="1200"/>
+      <use xlink:href="#tile" x="1600"/>
+    </g>
+  </defs>
+  <use xlink:href="#row"/>
+  <use xlink:href="#row" x="-200" y="280"/>
+  <use xlink:href="#row" y="560"/>
+  <use xlink:href="#row" x="-200" y="840"/>
+</svg>

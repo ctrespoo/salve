@@ -1,5 +1,5 @@
-//! `formatted_body` recebido vira o Markdown que a interface desenha. O `body` continua valendo
-//! quando o HTML é só ele mesmo renderizado: assim quem escreveu edita o que digitou.
+//! Convert incoming `formatted_body` to Markdown for display. Keep `body` when the HTML is just a rendering
+//! of it so authors can edit what they originally typed.
 
 use matrix_sdk::ruma::{
     MatrixToUri, OwnedUserId,
@@ -9,17 +9,17 @@ use matrix_sdk::ruma::{
 };
 use std::collections::HashMap;
 
-/// Nomes de quem os links citam pelo identificador em vez do nome.
+/// Names for links whose labels are user IDs.
 pub(crate) type Names = HashMap<OwnedUserId, String>;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Style {
     Markdown,
-    /// Para prévias e resultados de busca, que não desenham Markdown.
+    /// Plain text for previews and search results.
     Plain,
 }
 
-/// Texto de uma mensagem de texto; `None` para os outros tipos.
+/// Message text or `None` for other types of content.
 pub(crate) fn text(kind: &MessageType, style: Style, names: &Names) -> Option<String> {
     let (body, formatted) = match kind {
         MessageType::Text(text) => (&text.body, &text.formatted),
@@ -29,27 +29,38 @@ pub(crate) fn text(kind: &MessageType, style: Style, names: &Names) -> Option<St
     };
     let body = without_quote(body);
     let html = formatted.as_ref().filter(|formatted| formatted.format.as_str() == "org.matrix.custom.html");
+    if style == Style::Plain
+        && let Some(preview) = super::spoilers::preview(kind)
+    {
+        return Some(preview);
+    }
     let text = html.and_then(|html| rich(body, &html.body, style, names));
     let text = text.unwrap_or_else(|| body.to_owned());
     Some(match kind {
-        MessageType::Emote(_) => format!("* {text}"),
+        MessageType::Emote(_) if style == Style::Plain => format!("* {text}"),
         _ => text,
     })
 }
 
-/// Respostas de clientes antigos repetem a mensagem citada no começo do texto.
+/// Older clients prepend the quoted message to replies.
 pub(crate) fn without_quote(body: &str) -> &str {
     if body.starts_with("> <") { body.split_once("\n\n").map_or(body, |(_, rest)| rest) } else { body }
 }
 
-/// Marcas demais em um HTML: ele é ignorado. A árvore é destruída com recursão e um aninhamento
-/// hostil estouraria a pilha.
-const TAGS: usize = 2_000;
+/// Reject documents with too many tags. Tree destruction is recursive and hostile nesting could overflow
+/// the stack.
+pub(super) const TAGS: usize = 2_000;
 
-/// O HTML convertido, se ele diz algo que o `body` não diz.
+/// Use the converted HTML when it carries information missing from `body`.
 fn rich(body: &str, html: &str, style: Style, names: &Names) -> Option<String> {
     if html.matches('<').count() > TAGS {
         return None;
+    }
+    // Previews should show the visible words, including for messages we
+    // sent ourselves. Only the editable body needs the original delimiters.
+    if style == Style::Plain {
+        let text = convert(html, Style::Plain, names);
+        return (!text.is_empty()).then_some(text);
     }
     let markdown = convert(html, Style::Markdown, names);
     let own = match TextMessageEventContent::markdown(body).formatted {
@@ -59,10 +70,15 @@ fn rich(body: &str, html: &str, style: Style, names: &Names) -> Option<String> {
     if markdown.is_empty() || markdown == own.trim() {
         return None;
     }
-    Some(match style {
-        Style::Markdown => markdown,
-        Style::Plain => convert(html, Style::Plain, names),
-    })
+    Some(markdown)
+}
+
+pub(super) fn caption_source(kind: &MessageType) -> Option<std::sync::Arc<str>> {
+    let html = &crate::spoilers::caption_html(kind)?.body;
+    if html.matches('<').count() > TAGS {
+        return None;
+    }
+    Some(crate::spoilers::source(convert(html, Style::Markdown, &Names::new())))
 }
 
 fn convert(html: &str, style: Style, names: &Names) -> String {
@@ -74,7 +90,7 @@ fn convert(html: &str, style: Style, names: &Names) -> String {
     writer.out.trim().to_owned()
 }
 
-/// Protege o que o Markdown leria como marcação. Endereços ficam como estão.
+/// Escape Markdown punctuation outside URLs.
 fn escape(text: &str, line_start: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for (index, word) in text.split_inclusive(' ').enumerate() {
@@ -112,8 +128,7 @@ fn attribute(element: &ElementData, name: &str) -> Option<String> {
     attrs.iter().find(|attr| &*attr.name.local == name).map(|attr| attr.value.to_string())
 }
 
-/// Todo o texto de um trecho, sem marcação.
-/// Sem recursão: é o que resta para o trecho fundo demais.
+/// Extract all text in a subtree iteratively. Use this fallback when nesting exceeds the limit.
 fn raw_text(node: &NodeRef) -> String {
     let mut out = String::new();
     let mut pending = vec![node.clone()];
@@ -130,7 +145,7 @@ fn raw_text(node: &NodeRef) -> String {
     out
 }
 
-/// Aninhamento máximo: um HTML hostil não pode estourar a pilha.
+/// Bound recursion even for hostile HTML input.
 const DEPTH: usize = 32;
 
 struct Writer<'a> {
@@ -144,7 +159,7 @@ impl Writer<'_> {
         self.style == Style::Markdown
     }
 
-    /// O que os filhos escrevem, à parte.
+    /// Render the children into a separate buffer.
     fn inner(&self, node: &NodeRef, depth: usize) -> String {
         let mut writer = Writer { style: self.style, names: self.names, out: String::new() };
         for child in node.children() {
@@ -153,7 +168,7 @@ impl Writer<'_> {
         writer.out
     }
 
-    /// Separa um bloco do que veio antes.
+    /// Separate a new block from preceding content.
     fn gap(&mut self) {
         self.out.truncate(self.out.trim_end().len());
         if !self.out.is_empty() {
@@ -167,7 +182,7 @@ impl Writer<'_> {
         self.gap();
     }
 
-    /// Ênfase: os espaços ficam fora das marcas, senão o Markdown não as reconhece.
+    /// Markdown only recognizes emphasis when whitespace sits outside the delimiters.
     fn wrap(&mut self, mark: &str, text: &str) {
         let inner = text.trim();
         if inner.is_empty() || !self.markdown() {
@@ -198,8 +213,11 @@ impl Writer<'_> {
         }
         let depth = depth + 1;
         match &*element.name.local {
-            // A citação da resposta aparece à parte.
+            // Display the reply quote separately.
             "mx-reply" => {}
+            "span" if attribute(element, "data-mx-spoiler").is_some() => {
+                self.wrap("||", &self.inner(node, depth));
+            }
             "br" => {
                 self.out.truncate(self.out.trim_end_matches(' ').len());
                 self.out.push('\n');
@@ -209,7 +227,7 @@ impl Writer<'_> {
             "del" | "s" | "strike" => self.wrap("~~", &self.inner(node, depth)),
             "code" if self.markdown() => {
                 let code = raw_text(node);
-                // Com crase dentro, o Markdown pede cerca maior e um espaço de folga.
+                // A backtick in the code requires a longer delimiter and padding.
                 let (open, close) = if code.contains('`') { ("`` ", " ``") } else { ("`", "`") };
                 self.out.extend([open, &code, close]);
             }
@@ -270,7 +288,7 @@ impl Writer<'_> {
             _ => None,
         });
         if let Some(user) = mention {
-            // O nome vai como está, sem escapes: é assim que as menções são reconhecidas.
+            // Preserve the exact display name for mention detection.
             let label = raw_text(node);
             let label = label.trim().trim_start_matches('@');
             if label.is_empty() {
@@ -368,8 +386,21 @@ mod tests {
     }
 
     #[test]
+    fn previews_strip_formatting_without_changing_source_or_plain_messages() {
+        for (body, visible) in
+            [("**Olá!**", "Olá!"), ("See *you* ~~later~~", "See you later"), ("Use `a_b`", "Use a_b")]
+        {
+            let kind = MessageType::text_markdown(body);
+            assert_eq!(text(&kind, Style::Plain, &Names::new()).as_deref(), Some(visible));
+            assert_eq!(text(&kind, Style::Markdown, &Names::new()).as_deref(), Some(body));
+        }
+        let literal = MessageType::text_plain("**literal**");
+        assert_eq!(text(&literal, Style::Plain, &Names::new()).as_deref(), Some("**literal**"));
+    }
+
+    #[test]
     fn hostile_html_does_not_crash() {
-        // O que cabe em um evento, na menor pilha que o núcleo tem (Web).
+        // Exercise a full event on the smallest supported stack (Web).
         let test = || {
             for tag in ["<b>", "<code><b>", "<pre><b>", "<a href=\"https://matrix.to/#/@ana:x\"><b>"] {
                 for depth in [1_900, 20_000] {
@@ -379,7 +410,7 @@ mod tests {
             read("x", "<ol start=\"4294967295\"><li>a</li><li>b</li></ol>");
         };
         let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(test);
-        thread.expect("thread").join().expect("sem pânico");
+        thread.expect("thread").join().expect("no panic");
     }
 
     #[test]

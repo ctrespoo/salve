@@ -1,5 +1,5 @@
-//! Busca, foco, fixadas, menções, presença, ajustes de conversa, encaminhamento e ignorados.
-//! Rode com `SALVE_E2E=localhost:18008`.
+//! Search, navigation, pins, mentions, presence, chat preferences, forwarding and ignored users. Set
+//! `SALVE_E2E=localhost:18008`.
 #![cfg(windows)]
 #![allow(dead_code)]
 
@@ -13,7 +13,7 @@ use support::{Device, PASSWORD, Raw, data_dir, register, say, see, server, step}
 fn found(device: &mut Device, command: Command) -> FoundMessages {
     match device.ok(command) {
         Outcome::Messages(found) => found,
-        other => panic!("esperava mensagens, veio {other:?}"),
+        other => panic!("expected messages, got {other:?}"),
     }
 }
 
@@ -51,14 +51,14 @@ fn png(width: u32, height: u32) -> Upload {
     let picture =
         image::RgbImage::from_fn(width, height, |x, y| image::Rgb([(x % 256) as u8, (y % 256) as u8, 7]));
     let mut bytes = std::io::Cursor::new(Vec::new());
-    picture.write_to(&mut bytes, image::ImageFormat::Png).expect("PNG em memória");
+    picture.write_to(&mut bytes, image::ImageFormat::Png).expect("in-memory PNG");
     Upload { file_name: "foto.png".into(), mime: "image/png".into(), bytes: bytes.into_inner().into() }
 }
 
 #[test]
-#[ignore = "precisa do ambiente de infra/dev"]
+#[ignore = "requires infra/dev"]
 fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
-    let tag = std::time::UNIX_EPOCH.elapsed().expect("relógio").as_secs() % 1_000_000;
+    let tag = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() % 1_000_000;
     let (ana_name, rui_name, bia_name) = (format!("ana{tag}c"), format!("rui{tag}c"), format!("bia{tag}c"));
     let (mut ana, ana_account) = register("ana", &ana_name);
     let (mut rui, rui_account) = register("rui", &rui_name);
@@ -69,27 +69,24 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     let mut ana_raw = Raw::login(&ana_name);
     let rui_raw = Raw::login(&rui_name);
 
-    step("presença");
+    step("presence");
     let direct = ana.room(Command::StartDirect(rui_id.clone()));
-    rui.wait("convite", |state| state.room(&direct).map(|_| ()));
+    rui.wait("invitation", |state| state.room(&direct).map(|_| ()));
     rui.ok(Command::Join(direct.clone()));
     let online = |room: &Room| matches!(room.kind, RoomKind::Direct { presence: Presence::Online, .. });
-    ana.wait("presença online", |state| state.room(&direct).filter(|room| online(room)).map(|_| ()));
-    rui.wait("presença online", |state| state.room(&direct).filter(|room| online(room)).map(|_| ()));
+    ana.wait("online presence", |state| state.room(&direct).filter(|room| online(room)).map(|_| ()));
+    rui.wait("online presence", |state| state.room(&direct).filter(|room| online(room)).map(|_| ()));
     ana.ok(Command::WatchMembers(direct.clone()));
-    ana.wait("presença do membro", |state| {
+    ana.wait("member presence", |state| {
         let members = state.members.get(&direct)?;
         members.iter().all(|member| member.presence == Presence::Online).then_some(())
     });
     ana.ok(Command::UnwatchMembers(direct.clone()));
 
-    step("sala aberta, permissões e ajustes");
-    let community = ana.room(Command::CreateCommunity {
-        name: "Praça".into(),
-        avatar: None,
-        with_default_channels: false,
-    });
-    ana.wait("comunidade", |state| {
+    step("public room, permissions and settings");
+    let community =
+        ana.room(Command::CreateCommunity { name: "Praça".into(), avatar: None, default_channels: None });
+    ana.wait("community", |state| {
         state.community(&community).filter(|c| c.access == Some(Access::InviteOnly)).map(|_| ())
     });
     let open = ana.room(Command::CreateChannel {
@@ -99,8 +96,8 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
         kind: ChannelKind::Text,
         access: Access::Public,
     });
-    // O retrato pode sair antes de o estado inteiro da sala nova chegar.
-    let room = ana.wait("canal", |state| {
+    // A snapshot can arrive before the new room has received its full state.
+    let room = ana.wait("channel", |state| {
         state.room(&open).filter(|room| room.permissions.pin && room.access.is_some()).cloned()
     });
     assert!(room.permissions.enable_encryption && room.permissions.mention_everyone);
@@ -112,11 +109,11 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     };
     rui.room(Command::JoinByAddress(link.clone()));
     bia.room(Command::JoinByAddress(link));
-    let guest = rui.wait("canal", |state| state.room(&open).cloned());
+    let guest = rui.wait("channel", |state| state.room(&open).cloned());
     assert!(!guest.permissions.pin && !guest.permissions.enable_encryption);
     assert!(!guest.permissions.mention_everyone);
 
-    step("menções, reações e leitura");
+    step("mentions, reactions and read receipts");
     ana.ok(Command::OpenTimeline(open.clone()));
     rui.ok(Command::OpenTimeline(open.clone()));
     bia.ok(Command::OpenTimeline(open.clone()));
@@ -132,11 +129,11 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     assert!(seen.mentions_me);
     assert_eq!(seen.mentions.iter().map(|p| &p.id).collect::<Vec<_>>(), [&rui_id]);
     let for_bia = see(&mut bia, &open, &cite);
-    assert!(for_bia.mentions_me, "@sala vale para todos");
-    rui.wait("aviso com menção", |state| {
+    assert!(for_bia.mentions_me, "a room mention reaches every member");
+    rui.wait("mention notification", |state| {
         state.notifications.iter().any(|n| n.room == open && n.mention).then_some(())
     });
-    let event = seen.event.clone().expect("evento");
+    let event = seen.event.clone().expect("event");
     let path = format!("/rooms/{}/event/{}", open.as_str(), event.as_str());
     let stored = ana_raw.get(&path);
     assert_eq!(stored["content"]["m.mentions"]["user_ids"], json!([rui_id.as_str()]), "{stored}");
@@ -144,7 +141,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     let html = stored["content"]["formatted_body"].as_str().expect("HTML");
     assert!(html.contains("https://matrix.to/#/@"), "{html}");
 
-    // Como o Element escreve: só o nome no texto e a pessoa no link.
+    // The format used by Element puts only the name in the text and the user ID in the link.
     let pill = format!("<a href=\"https://matrix.to/#/{}\">{rui_name}</a>: chegou", rui_id.as_str());
     ana_raw.message(
         &open,
@@ -160,7 +157,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     assert_eq!(&*element.mentions[0].name, rui_name.as_str());
 
     rui.ok(Command::ToggleReaction { room: open.clone(), message: seen.id, key: "👍".into() });
-    ana.wait("quem reagiu", |state| {
+    ana.wait("reaction sender", |state| {
         let message = state.text(&open, &cite)?;
         let reaction = message.reactions.first()?;
         (&*reaction.people[0].name == rui_name.as_str() && !reaction.mine).then_some(())
@@ -168,52 +165,63 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     say(&mut ana, &open, "quem leu?");
     see(&mut rui, &open, "quem leu?");
     rui.ok(Command::MarkRead(open.clone()));
-    ana.wait("quem leu", |state| {
+    ana.wait("read by", |state| {
         let message = state.text(&open, "quem leu?")?;
-        message.read_by.iter().any(|p| p.id == rui_id).then_some(())
+        message.read_by.iter().any(|receipt| receipt.person.id == rui_id).then_some(())
     });
 
-    step("divisor de novas e m.fully_read");
+    step("unread divider and m.fully_read");
     rui.ok(Command::CloseTimeline(open.clone()));
     say(&mut ana, &open, "nova 1");
     say(&mut ana, &open, "nova 2");
-    rui.wait("não lidas", |state| state.room(&open).filter(|r| r.unread >= 2).map(|_| ()));
+    rui.wait("unread", |state| state.room(&open).filter(|r| r.unread >= 2).map(|_| ()));
     rui.ok(Command::OpenTimeline(open.clone()));
-    let last = see(&mut rui, &open, "nova 2").event.expect("evento");
+    let last = see(&mut rui, &open, "nova 2").event.expect("event");
     assert!(has_divider(&rui, &open), "{:?}", rui.state.timelines[&open].items);
     rui.ok(Command::MarkRead(open.clone()));
-    rui.wait("divisor some", |state| {
+    rui.wait("divider disappears", |state| {
         (!state.timelines[&open].items.contains(&TimelineItem::NewMessages)).then_some(())
     });
     let fully_read = format!("/user/{}/rooms/{}/account_data/m.fully_read", rui_raw.user, open.as_str());
     assert_eq!(rui_raw.get(&fully_read)["event_id"], json!(last.as_str()));
-    rui.wait("zerado", |state| state.room(&open).filter(|r| r.unread == 0).map(|_| ()));
+    rui.wait("reset", |state| state.room(&open).filter(|r| r.unread == 0).map(|_| ()));
 
-    step("não lida, favorita e avisos");
+    step("unread, favorite and notifications");
     rui.ok(Command::SetUnread { room: open.clone(), unread: true });
-    rui.wait("marcada", |state| state.room(&open).filter(|r| r.marked_unread).map(|_| ()));
+    rui.wait("marked", |state| state.room(&open).filter(|r| r.marked_unread).map(|_| ()));
     rui.ok(Command::MarkRead(open.clone()));
-    rui.wait("desmarcada", |state| state.room(&open).filter(|r| !r.marked_unread).map(|_| ()));
+    rui.wait("unmarked", |state| state.room(&open).filter(|r| !r.marked_unread).map(|_| ()));
     rui_raw.account_data(&open, "m.marked_unread", &json!({ "unread": true }));
-    rui.wait("marcada em outro aparelho", |state| state.room(&open).filter(|r| r.marked_unread).map(|_| ()));
+    rui.wait("marked on another device", |state| state.room(&open).filter(|r| r.marked_unread).map(|_| ()));
     rui.ok(Command::SetUnread { room: open.clone(), unread: false });
     for favourite in [true, false] {
         rui.ok(Command::SetFavourite { room: open.clone(), favourite });
-        rui.wait("favorita", |state| state.room(&open).filter(|r| r.favourite == favourite).map(|_| ()));
+        rui.wait("favorite", |state| state.room(&open).filter(|r| r.favourite == favourite).map(|_| ()));
     }
     for mode in [NotifyMode::Muted, NotifyMode::MentionsOnly, NotifyMode::All] {
         rui.ok(Command::SetNotifications { room: open.clone(), mode });
-        rui.wait("modo", |state| state.room(&open).filter(|r| r.notify == mode).map(|_| ()));
+        rui.wait("mode", |state| state.room(&open).filter(|r| r.notify == mode).map(|_| ()));
     }
 
-    step("busca");
+    step("search");
     let old = ana_raw.text(&open, "Ação antiga no começo");
+    let replaced = ana_raw.text(&open, "ação substituída antes da busca");
     for number in 0..110 {
-        ana_raw.text(&open, &format!("enchimento {number}"));
+        ana_raw.text(&open, &format!("filler {number}"));
     }
     for number in 0..26 {
         ana_raw.text(&open, &format!("acao recente {number}"));
     }
+    // Place the replacement on the first page and the original on a later page.
+    ana_raw.message(
+        &open,
+        json!({
+            "msgtype": "m.text",
+            "body": "* nova versão",
+            "m.new_content": {"msgtype": "m.text", "body": "nova versão"},
+            "m.relates_to": {"rel_type": "m.replace", "event_id": replaced.as_str()}
+        }),
+    );
     say(&mut ana, &open, "texto antes de editar");
     let target = see(&mut ana, &open, "texto antes de editar");
     ana.ok(Command::EditMessage {
@@ -226,12 +234,12 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     let edited = search(&mut rui, &open, "cedilha", None);
     assert_eq!(texts(&edited), ["ÇEDILHA depois de editar"]);
     let before = search(&mut rui, &open, "antes de editar", None);
-    assert!(before.items.is_empty(), "o texto substituído não aparece: {before:?}");
+    assert!(before.items.is_empty(), "superseded text still found in {before:?}");
     let first = search(&mut rui, &open, "AÇÃO", None);
     assert_eq!(first.items.len(), 26, "{:?}", texts(&first));
-    assert_eq!(texts(&first)[0], "acao recente 25", "da mais nova para a mais antiga");
+    assert_eq!(texts(&first)[0], "acao recente 25", "newest first");
     assert_eq!(&*first.items[0].sender.name, ana_name.as_str());
-    // Uma busca nova não pode reaproveitar as edições vistas pela anterior.
+    // A fresh search must not reuse edits from an earlier one.
     let current = see(&mut ana, &open, "ÇEDILHA depois de editar");
     let again = |text: &str| Command::EditMessage {
         room: open.clone(),
@@ -244,15 +252,21 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     assert_eq!(texts(&search(&mut rui, &open, "outra vez", None)), ["editada outra vez"]);
     ana.ok(again("ÇEDILHA depois de editar"));
     see(&mut rui, &open, "ÇEDILHA depois de editar");
-    let next = first.next.expect("ainda há histórico");
+    // Changing filters or running a second search must preserve pending edits for the first one.
+    let gallery = found(
+        &mut rui,
+        Command::BrowseShared { room: open.clone(), filter: SharedFilter::PhotosAndVideos, from: None },
+    );
+    assert!(gallery.items.is_empty());
+    let next = first.next.expect("more history available");
     let second = search(&mut rui, &open, "AÇÃO", Some(next));
     assert_eq!(texts(&second), ["Ação antiga no começo"]);
     assert_eq!(second.items[0].event, old);
     assert_eq!(second.next, None);
     assert!(search(&mut rui, &open, "  ", None).items.is_empty());
 
-    step("foco em mensagem antiga");
-    // Um aparelho recém-conectado ainda não tem o histórico.
+    step("focus on an earlier message");
+    // A new device has not received the history yet.
     let mut phone = Device::start("celular", &data_dir("celular"));
     phone.ok(Command::SignInWithPassword {
         server: server(),
@@ -261,11 +275,11 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     });
     phone.signed_in();
     phone.online();
-    phone.wait("canal", |state| state.room(&open).map(|_| ()));
+    phone.wait("channel", |state| state.room(&open).map(|_| ()));
     phone.ok(Command::OpenTimeline(open.clone()));
     see(&mut phone, &open, "ÇEDILHA depois de editar");
     phone.ok(Command::FocusMessage { room: open.clone(), event: old.clone() });
-    let focused = phone.wait("foco", |state| {
+    let focused = phone.wait("focus", |state| {
         let timeline = state.timelines.get(&open)?;
         (timeline.focus.as_ref() == Some(&old) && state.text(&open, "Ação antiga no começo").is_some())
             .then(|| Arc::clone(timeline))
@@ -278,70 +292,70 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
         seen = phone.state.messages(&open).last().and_then(|message| message.event.clone());
         phone.ok(Command::LoadNewer(open.clone()));
         pages += 1;
-        assert!(pages < 20, "não voltou ao presente");
-        // O retrato novo chega depois da resposta.
+        assert!(pages < 20, "did not return to live view");
+        // The updated snapshot arrives after the response.
         std::thread::sleep(std::time::Duration::from_millis(400));
         phone.ok(Command::SetTyping { room: open.clone(), typing: false });
     }
-    let latest = phone.wait("presente", |state| {
+    let latest = phone.wait("live view", |state| {
         state.text(&open, "ÇEDILHA depois de editar")?;
         state.timelines.get(&open).cloned()
     });
     assert_eq!(latest.newer, History::Complete);
-    let seen = seen.expect("passou por alguma página");
-    assert!(phone.state.messages(&open).any(|m| m.event.as_ref() == Some(&seen)), "sem buraco: {pages}");
+    let seen = seen.expect("processed at least one page");
+    assert!(phone.state.messages(&open).any(|m| m.event.as_ref() == Some(&seen)), "no gap in {pages} pages");
     phone.ok(Command::FocusMessage { room: open.clone(), event: old.clone() });
     phone.ok(Command::FocusLatest(open.clone()));
-    phone.wait("presente de novo", |state| {
+    phone.wait("back to live view", |state| {
         let timeline = state.timelines.get(&open)?;
         (timeline.focus.is_none() && state.text(&open, "ÇEDILHA depois de editar").is_some()).then_some(())
     });
     phone.ok(Command::FocusMessage { room: open.clone(), event: old.clone() });
-    phone.wait("foco", |state| state.timelines[&open].focus.as_ref().map(|_| ()));
+    phone.wait("focus", |state| state.timelines[&open].focus.as_ref().map(|_| ()));
     say(&mut phone, &open, "escrevi do passado");
-    phone.wait("envio volta ao presente", |state| {
+    phone.wait("sending returns to live view", |state| {
         (state.timelines[&open].focus.is_none() && state.text(&open, "escrevi do passado").is_some())
             .then_some(())
     });
     let missing = EventId::new("$inexistente");
-    phone.call(Command::FocusMessage { room: open.clone(), event: missing }).expect_err("não existe");
+    phone.call(Command::FocusMessage { room: open.clone(), event: missing }).expect_err("missing");
 
     phone.assert_one_reply_each();
     phone.ok(Command::SignOut);
 
-    step("fixadas e link");
+    step("pinned messages and a link");
     ana.ok(Command::SetPinned { room: open.clone(), event: old.clone(), pinned: true });
     let edited_event = edited.items[0].event.clone();
     ana.ok(Command::SetPinned { room: open.clone(), event: edited_event, pinned: true });
-    ana.wait("fixadas", |state| state.room(&open).filter(|r| r.pinned.len() == 2).map(|_| ()));
-    ana.wait("mensagem fixada", |state| {
+    ana.wait("pins", |state| state.room(&open).filter(|r| r.pinned.len() == 2).map(|_| ()));
+    ana.wait("pinned message", |state| {
         state.text(&open, "ÇEDILHA depois de editar").filter(|m| m.pinned).map(|_| ())
     });
     let pinned = found(&mut rui, Command::LoadPinned(open.clone()));
     assert_eq!(texts(&pinned), ["ÇEDILHA depois de editar", "Ação antiga no começo"]);
     ana.ok(Command::SetPinned { room: open.clone(), event: old.clone(), pinned: false });
-    ana.wait("desafixada", |state| state.room(&open).filter(|r| r.pinned.len() == 1).map(|_| ()));
+    ana.wait("unpinned", |state| state.room(&open).filter(|r| r.pinned.len() == 1).map(|_| ()));
     let Outcome::Link(link) = rui.ok(Command::MakeMessageLink { room: open.clone(), event: old.clone() })
     else {
-        panic!("esperava um link")
+        panic!("expected a link")
     };
     assert!(link.starts_with("https://matrix.to/#/!") && link.contains(&old.as_str()[1..8]), "{link}");
     assert_eq!(rui.room(Command::JoinByAddress(link)), open);
 
-    step("encaminhar de sala cifrada para aberta");
+    step("forward from an encrypted room to an open one");
     let group =
         ana.room(Command::CreateGroup { name: "Segredo".into(), avatar: None, invite: vec![rui_id.clone()] });
-    rui.wait("convite", |state| state.room(&group).map(|_| ()));
+    rui.wait("invitation", |state| state.room(&group).map(|_| ()));
     rui.ok(Command::Join(group.clone()));
-    ana.wait("rui entrou", |state| state.room(&group).filter(|r| r.member_count == 2).map(|_| ()));
+    ana.wait("Rui joined", |state| state.room(&group).filter(|r| r.member_count == 2).map(|_| ()));
     ana.ok(Command::OpenTimeline(group.clone()));
     let photo = png(1200, 900);
     ana.ok(Command::SendFile { room: group.clone(), file: photo.clone(), caption: None, reply_to: None });
-    let sent = ana.wait("foto", |state| {
+    let sent = ana.wait("photo", |state| {
         state.messages(&group).find(|m| matches!(m.body, Body::Image(_)) && m.event.is_some()).cloned()
     });
-    ana.ok(Command::Forward { from: group.clone(), message: sent.id, to: vec![open.clone()] });
-    let forwarded = bia.wait("foto encaminhada", |state| {
+    ana.ok(Command::Forward { from: group.clone(), messages: vec![sent.id], to: vec![open.clone()] });
+    let forwarded = bia.wait("forwarded photo", |state| {
         state.messages(&open).find_map(|m| match &m.body {
             Body::Image(media) => m.event.clone().map(|event| (event, media.clone())),
             _ => None,
@@ -352,54 +366,54 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     let text = stored.to_string();
     assert!(stored["content"]["url"].is_string() && stored["content"]["file"].is_null(), "{text}");
     assert!(stored["content"]["info"]["thumbnail_file"].is_null(), "{text}");
-    assert!(!text.contains("\"key_ops\"") && !text.contains("\"iv\""), "sem chaves: {text}");
-    let Outcome::Media(bytes) = bia.ok(Command::LoadMedia(forwarded.1.id)) else { panic!("mídia") };
+    assert!(!text.contains("\"key_ops\"") && !text.contains("\"iv\""), "missing keys for {text}");
+    let Outcome::Media(bytes) = bia.ok(Command::LoadMedia(forwarded.1.id)) else { panic!("media") };
     assert_eq!(&*bytes, &*photo.bytes);
 
-    step("busca e fixada apagada em sala cifrada");
+    step("search and a deleted pin in an encrypted room");
     rui.ok(Command::OpenTimeline(group.clone()));
     say(&mut ana, &group, "Segredo Guardado");
     see(&mut rui, &group, "Segredo Guardado");
     assert_eq!(texts(&search(&mut rui, &group, "segredo guardado", None)), ["Segredo Guardado"]);
     let doomed = see(&mut ana, &group, "Segredo Guardado");
-    let doomed_event = doomed.event.clone().expect("evento");
+    let doomed_event = doomed.event.clone().expect("event");
     ana.ok(Command::SetPinned { room: group.clone(), event: doomed_event, pinned: true });
     ana.ok(Command::DeleteMessage { room: group.clone(), message: doomed.id, reason: None });
-    rui.wait("fixada apagada", |state| {
+    rui.wait("deleted pin", |state| {
         state.room(&group).filter(|r| r.pinned.len() == 1)?;
         state.text(&group, "Segredo Guardado").is_none().then_some(())
     });
     let pinned = found(&mut rui, Command::LoadPinned(group.clone()));
     assert_eq!(texts(&pinned), ["Deleted"]);
 
-    step("denúncia");
+    step("report");
     rui.ok(Command::Report { room: open.clone(), event: Some(old.clone()), reason: "teste".into() });
     rui.ok(Command::Report { room: open.clone(), event: None, reason: "teste".into() });
 
-    step("ignorar e perfil");
+    step("ignore user and profile");
     say(&mut bia, &open, "sou a bia");
     see(&mut rui, &open, "sou a bia");
     rui.ok(Command::SetIgnored { user: bia_id.clone(), ignored: true });
-    rui.wait("lista", |state| (state.ignored.len() == 1 && state.ignored[0].id == bia_id).then_some(()));
-    rui.wait("mensagem some", |state| {
+    rui.wait("list", |state| (state.ignored.len() == 1 && state.ignored[0].id == bia_id).then_some(()));
+    rui.wait("message disappears", |state| {
         (state.text(&open, "sou a bia").is_none() && state.text(&open, "escrevi do passado").is_some())
             .then_some(())
     });
-    let Outcome::Profile(profile) = rui.ok(Command::LoadProfile(bia_id.clone())) else { panic!("perfil") };
+    let Outcome::Profile(profile) = rui.ok(Command::LoadProfile(bia_id.clone())) else { panic!("profile") };
     assert!(profile.ignored && !profile.verified, "{profile:?}");
     assert!(profile.shared_rooms.contains(&open));
     rui.ok(Command::SetIgnored { user: bia_id.clone(), ignored: false });
-    rui.wait("lista vazia", |state| state.ignored.is_empty().then_some(()));
-    rui.wait("mensagem volta", |state| state.text(&open, "sou a bia").map(|_| ()));
-    let Outcome::Profile(profile) = rui.ok(Command::LoadProfile(ana_id.clone())) else { panic!("perfil") };
+    rui.wait("empty list", |state| state.ignored.is_empty().then_some(()));
+    rui.wait("message reappears", |state| state.text(&open, "sou a bia").map(|_| ()));
+    let Outcome::Profile(profile) = rui.ok(Command::LoadProfile(ana_id.clone())) else { panic!("profile") };
     assert_eq!(profile.presence, Presence::Online);
     assert!(profile.shared_rooms.contains(&direct) && profile.shared_rooms.contains(&group));
 
-    step("ignorar duas pessoas em seguida");
+    step("ignore two users in a row");
     let both =
         [&bia_id, &ana_id].map(|user| rui.send(Command::SetIgnored { user: user.clone(), ignored: true }));
     for request in both {
-        rui.result(request).expect("ignorar");
+        rui.result(request).expect("ignore");
     }
     std::thread::sleep(std::time::Duration::from_secs(2));
     let path = format!("/user/{}/account_data/m.ignored_user_list", rui_raw.user);
@@ -409,29 +423,29 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     for user in [&bia_id, &ana_id] {
         rui.ok(Command::SetIgnored { user: user.clone(), ignored: false });
     }
-    rui.wait("ninguém", |state| state.ignored.is_empty().then_some(()));
+    rui.wait("nobody", |state| state.ignored.is_empty().then_some(()));
 
-    step("nome, foto, configurações e criptografia");
+    step("name, avatar, settings and encryption");
     let avatar = Some(png(300, 100));
     ana.ok(Command::SetRoomAvatar { room: open.clone(), image: avatar });
-    let avatar = ana.wait("foto da sala", |state| state.room(&open)?.avatar.clone());
-    let Outcome::Media(bytes) = ana.ok(Command::LoadMedia(avatar)) else { panic!("mídia") };
-    let small = image::load_from_memory(&bytes).expect("imagem");
-    assert_eq!(small.width(), small.height(), "avatar quadrado");
+    let avatar = ana.wait("room avatar", |state| state.room(&open)?.avatar.clone());
+    let Outcome::Media(bytes) = ana.ok(Command::LoadMedia(avatar)) else { panic!("media") };
+    let small = image::load_from_memory(&bytes).expect("image");
+    assert_eq!(small.width(), small.height(), "square avatar");
     ana.ok(Command::SetRoomAvatar { room: open.clone(), image: None });
-    ana.wait("sem foto", |state| state.room(&open).filter(|r| r.avatar.is_none()).map(|_| ()));
+    ana.wait("no photo", |state| state.room(&open).filter(|r| r.avatar.is_none()).map(|_| ()));
     ana.ok(Command::UpdateRoom {
         room: open.clone(), name: Some("praça".into()), topic: None, access: None
     });
     ana.ok(Command::SetHistoryAccess { room: open.clone(), history: HistoryAccess::SinceJoined });
-    ana.wait("histórico", |state| {
+    ana.wait("history", |state| {
         state.room(&open).filter(|r| r.history == Some(HistoryAccess::SinceJoined)).map(|_| ())
     });
     bia.ok(Command::SetDisplayName("Bia B.".into()));
     ana.ok(Command::Ban { room: open.clone(), user: bia_id.clone(), reason: None });
     ana.ok(Command::Unban { room: open.clone(), user: bia_id.clone() });
     ana.ok(Command::EnableEncryption(open.clone()));
-    ana.wait("cifrada", |state| {
+    ana.wait("encrypted", |state| {
         state.room(&open).filter(|r| r.encryption == Encryption::Encrypted).map(|_| ())
     });
     let expected = |seen: &[Notice]| {
@@ -454,23 +468,23 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     while !expected(&notices(&ana, &open)) {
         ana.ok(Command::SetTyping { room: open.clone(), typing: false });
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(started.elapsed().as_secs() < 30, "avisos: {:?}", notices(&ana, &open));
+        assert!(started.elapsed().as_secs() < 30, "notifications received {:?}", notices(&ana, &open));
     }
 
-    step("convite recusado");
+    step("rejected invitation");
     let refused =
         ana.room(Command::CreateGroup { name: "Recusa".into(), avatar: None, invite: vec![bia_id.clone()] });
     ana.ok(Command::OpenTimeline(refused.clone()));
-    bia.wait("convite", |state| state.room(&refused).map(|_| ()));
+    bia.wait("invitation", |state| state.room(&refused).map(|_| ()));
     bia.ok(Command::Leave(refused.clone()));
     let started = std::time::Instant::now();
     while !notices(&ana, &refused).contains(&Notice::InviteDeclined) {
         ana.ok(Command::SetTyping { room: refused.clone(), typing: false });
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(started.elapsed().as_secs() < 30, "avisos: {:?}", notices(&ana, &refused));
+        assert!(started.elapsed().as_secs() < 30, "notifications received {:?}", notices(&ana, &refused));
     }
 
-    step("presença de quem sai");
+    step("presence after leaving");
     rui.ok(Command::SignOut);
     ana.wait("offline", |state| {
         let room = state.room(&direct)?;
@@ -482,5 +496,246 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     bia.assert_one_reply_each();
     ana.ok(Command::SignOut);
     bia.ok(Command::SignOut);
-    step("tudo certo");
+    step("done");
+}
+
+#[test]
+#[ignore = "requires infra/dev"]
+fn encrypted_spoilers_keep_hidden_words_out_of_mentions_previews_and_search() {
+    let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let (mut lia, _) = register("spoiler-author", &format!("lia{tag}"));
+    let (mut bia, guest) = register("spoiler-reader", &format!("bia{tag}"));
+    let room = lia.room(Command::StartDirect(guest.user_id.clone()));
+    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
+    bia.ok(Command::Join(room.clone()));
+    for client in [&mut lia, &mut bia] {
+        client.wait("joined", |state| (state.room(&room)?.member_count == 2).then_some(()));
+        client.ok(Command::OpenTimeline(room.clone()));
+    }
+    let text = format!("Final ||a vitória foi de {} e da Lia|| hoje", guest.user_id);
+    say(&mut lia, &room, &text);
+    let expected = "Final [Spoiler] hoje";
+    let msg = bia.wait("decrypted spoiler", |state| {
+        state.messages(&room).find(|m| !m.mine && m.event.is_some()).cloned()
+    });
+    assert!(!msg.mentions_me && msg.mentions.is_empty());
+    assert!(
+        matches!(&msg.body, Body::Spoiler {preview, source} if &**preview == expected && **source == text)
+    );
+    bia.wait("hidden inbox preview", |state| {
+        let last = state.room(&room)?.latest.as_ref()?;
+        (last.event == msg.event && matches!(&last.content, PreviewContent::Text(s) if &**s == expected))
+            .then_some(())
+    });
+    assert!(search(&mut bia, &room, "vitória", None).items.is_empty());
+    assert_eq!(texts(&search(&mut bia, &room, "Final", None)), [expected]);
+    let mine = lia.wait("own spoiler", |state| {
+        state.messages(&room).find(|m| m.event == msg.event).map(|m| m.id.clone())
+    });
+    lia.ok(Command::EditMessage {
+        room: room.clone(),
+        message: mine,
+        text: "Final ||outra versão|| amanhã".into(),
+        mentions: Mentions::default(),
+    });
+    bia.wait("replacement stays hidden", |state| {
+        state
+            .messages(&room)
+            .find(|m| {
+                m.edited
+                    && matches!(&m.body, Body::Spoiler {preview,source}
+            if &**preview == "Final [Spoiler] amanhã" && source.contains("outra versão"))
+            })
+            .map(|_| ())
+    });
+}
+
+#[test]
+#[ignore = "requires infra/dev"]
+fn jump_by_date_uses_the_first_decrypted_message_and_skips_state_and_reactions() {
+    let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let (mut lia, _) = register("date-author", &format!("lia{tag}"));
+    let (mut bia, guest) = register("date-reader", &format!("bia{tag}"));
+    let room = lia.room(Command::StartDirect(guest.user_id));
+    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
+    bia.ok(Command::Join(room.clone()));
+    for client in [&mut lia, &mut bia] {
+        client.wait("joined", |state| (state.room(&room)?.member_count == 2).then_some(()));
+        client.ok(Command::OpenTimeline(room.clone()));
+    }
+    say(&mut lia, &room, "one");
+    let first = see(&mut bia, &room, "one");
+    bia.ok(Command::ToggleReaction { room: room.clone(), message: first.id, key: "🌿".into() });
+    say(&mut lia, &room, "two");
+    let second = see(&mut bia, &room, "two");
+    let mut lookup = |timestamp_ms| {
+        let Outcome::MessageAt(event) = bia.ok(Command::FindByDate { room: room.clone(), timestamp_ms })
+        else {
+            panic!("expected a date lookup")
+        };
+        event
+    };
+    assert_eq!(lookup(0), first.event);
+    assert_eq!(lookup(first.timestamp_ms as u64), first.event);
+    assert_eq!(lookup(first.timestamp_ms as u64 + 1), second.event);
+    assert_eq!(lookup(second.timestamp_ms as u64 + 86_400_000), None);
+}
+
+#[test]
+#[ignore = "requires infra/dev"]
+fn encrypted_photo_caption_can_be_added_edited_hidden_and_removed_without_losing_the_photo() {
+    let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let (mut lia, _) = register("photo-author", &format!("lia{tag}"));
+    let (mut bia, guest) = register("photo-reader", &format!("bia{tag}"));
+    let room = lia.room(Command::StartDirect(guest.user_id));
+    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
+    bia.ok(Command::Join(room.clone()));
+    for client in [&mut lia, &mut bia] {
+        client.wait("joined", |state| (state.room(&room)?.member_count == 2).then_some(()));
+        client.ok(Command::OpenTimeline(room.clone()));
+    }
+    let photo = png(65, 33);
+    lia.ok(Command::SendFile {
+        room: room.clone(),
+        file: photo.clone(),
+        caption: Some("Placar ||2 a 1||".into()),
+        reply_to: None,
+    });
+    let first = bia.wait("encrypted image", |state| {
+        state.messages(&room).find(|m| matches!(m.body, Body::Image(_))).cloned()
+    });
+    let Body::Image(original) = first.body else { panic!("image") };
+    assert_eq!(original.caption.as_deref(), Some("Placar [Spoiler]"));
+    assert_eq!(original.spoiler_source.as_deref(), Some("Placar ||2 a 1||"));
+    assert_eq!(texts(&search(&mut bia, &room, "placar", None)), ["Placar [Spoiler]"]);
+    assert!(search(&mut bia, &room, "2 a 1", None).items.is_empty());
+    for (text, visible, source) in [
+        ("Nova legenda", Some("Nova legenda"), None),
+        (
+            "https://salve.invalid/ ||https://hidden.invalid/||",
+            Some("https://salve.invalid/ [Spoiler]"),
+            Some("https://salve.invalid/ ||https://hidden.invalid/||"),
+        ),
+        ("", None, None),
+        ("O vencedor foi ||o azul||", Some("O vencedor foi [Spoiler]"), Some("O vencedor foi ||o azul||")),
+    ] {
+        let message = lia.wait("editable media", |state| {
+            state
+                .messages(&room)
+                .find(|m| m.event == first.event && m.can_edit && m.change.is_none())
+                .map(|m| m.id.clone())
+        });
+        lia.ok(Command::EditMessage {
+            room: room.clone(),
+            message,
+            text: text.into(),
+            mentions: Mentions::default(),
+        });
+        let media = bia.wait("updated caption", |state| {
+            state.messages(&room).find_map(|m| match &m.body {
+                Body::Image(v) if m.event == first.event && m.edited && v.caption.as_deref() == visible => {
+                    Some(v.clone())
+                }
+                _ => None,
+            })
+        });
+        assert_eq!(media.spoiler_source.as_deref(), source);
+        assert!(search(&mut bia, &room, "placar", None).items.is_empty());
+        let gallery = found(
+            &mut bia,
+            Command::BrowseShared { room: room.clone(), filter: SharedFilter::PhotosAndVideos, from: None },
+        );
+        assert_eq!(gallery.items.len(), 1);
+        assert_eq!(gallery.items[0].content, PreviewContent::Image);
+        assert_eq!(gallery.items[0].attachment.as_ref().unwrap().caption.as_deref(), visible);
+        let links = found(
+            &mut bia,
+            Command::BrowseShared { room: room.clone(), filter: SharedFilter::Links, from: None },
+        );
+        if text.starts_with("https://") {
+            assert_eq!(texts(&links), ["https://salve.invalid/ [Spoiler]"]);
+            assert!(links.items[0].attachment.is_none());
+            assert!(search(&mut bia, &room, "hidden.invalid", None).items.is_empty());
+        } else {
+            assert!(links.items.is_empty());
+        }
+        assert_eq!(media.file_name, original.file_name);
+        let Outcome::Media(bytes) = bia.ok(Command::LoadMedia(media.id)) else { panic!("download") };
+        assert_eq!(bytes.len(), photo.bytes.len());
+        assert!(bytes.as_ref() == photo.bytes.as_ref());
+    }
+}
+
+#[test]
+#[ignore = "requires infra/dev"]
+fn encrypted_emote_keeps_its_type_across_replies_edits_and_spoilers() {
+    let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let (mut lia, _) = register("action-author", &format!("lia{tag}"));
+    let (mut bia, guest) = register("action-reader", &format!("bia{tag}"));
+    let room = lia.room(Command::StartDirect(guest.user_id));
+    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
+    bia.ok(Command::Join(room.clone()));
+    for client in [&mut lia, &mut bia] {
+        client.wait("joined", |state| (state.room(&room)?.member_count == 2).then_some(()));
+        client.ok(Command::OpenTimeline(room.clone()));
+    }
+    say(&mut bia, &room, "Oi!");
+    let original = see(&mut lia, &room, "Oi!");
+    lia.ok(Command::SendEmote {
+        room: room.clone(),
+        text: "acena de volta".into(),
+        mentions: Mentions::default(),
+        reply_to: original.event.clone(),
+    });
+    let incoming = see(&mut bia, &room, "acena de volta");
+    assert!(incoming.emote);
+    assert_eq!(incoming.reply_to.as_ref().map(|r| &r.event), original.event.as_ref());
+    let mine = lia.wait("own editable action", |state| {
+        state.messages(&room).find(|m| m.can_edit && m.event == incoming.event).map(|m| m.id.clone())
+    });
+    lia.ok(Command::EditMessage {
+        room: room.clone(),
+        message: mine,
+        text: "comemora ||o gol||".into(),
+        mentions: Mentions::default(),
+    });
+    bia.wait("edited action", |state| {
+        state.messages(&room).find(|m| m.event == incoming.event && m.edited && m.emote &&
+            matches!(&m.body,Body::Spoiler{preview,source} if &**preview == "comemora [Spoiler]" && &**source == "comemora ||o gol||")).map(|_|())
+    });
+    assert!(search(&mut bia, &room, "gol", None).items.is_empty());
+}
+
+#[test]
+#[ignore = "requires infra/dev"]
+fn encrypted_location_is_a_static_reply_with_a_searchable_label_and_private_preview() {
+    let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let (mut lia, _) = register("place-author", &format!("lia{tag}"));
+    let (mut bia, guest) = register("place-reader", &format!("bia{tag}"));
+    let room = lia.room(Command::StartDirect(guest.user_id));
+    bia.wait("invitation", |state| state.room(&room).map(|_| ()));
+    bia.ok(Command::Join(room.clone()));
+    for client in [&mut lia, &mut bia] {
+        client.wait("joined", |state| (state.room(&room)?.member_count == 2).then_some(()));
+        client.ok(Command::OpenTimeline(room.clone()));
+    }
+    say(&mut bia, &room, "Onde?");
+    let original = see(&mut lia, &room, "Onde?");
+    let place = Place { point: GeoPoint::new(-22.91, -43.17).unwrap(), label: "Quiosque".into() };
+    lia.ok(Command::SendLocation {
+        room: room.clone(),
+        place: place.clone(),
+        reply_to: original.event.clone(),
+    });
+    let reply = bia.wait("decrypted location", |state| {
+        state
+            .messages(&room)
+            .find(|m| matches!(&m.body, Body::Location(point) if point == &place))
+            .map(|m| m.reply_to.as_ref().map(|r| r.event.clone()))
+    });
+    assert_eq!(reply, original.event);
+    bia.wait("generic location preview", |state| {
+        matches!(state.room(&room)?.latest.as_ref()?.content, PreviewContent::Location).then_some(())
+    });
+    assert_eq!(texts(&search(&mut bia, &room, "Quiosque", None)), ["Quiosque"]);
 }

@@ -1,3 +1,9 @@
+//! The demo uses fictional accounts and simulated media.
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(any(test, feature = "driver"))),
+    windows_subsystem = "windows"
+)]
+
 use futures_channel::mpsc::{UnboundedSender, unbounded};
 use salve_api::*;
 use std::{
@@ -16,23 +22,29 @@ mod service;
 use data::*;
 use service::Demo;
 
-fn flag(name: &str) -> bool {
-    std::env::args().skip(1).any(|a| a == name)
-        || std::env::var("SALVE_DEMO").is_ok_and(|s| s.split_whitespace().any(|a| a == name))
-}
+#[path = "demo/options.rs"]
+mod options;
+use options::flag;
+#[path = "demo/samples.rs"]
+mod samples;
+use samples::sample;
 
 fn main() {
+    if !cfg!(feature = "driver") && std::env::var_os("GPUI_KIT_DRIVER").is_some() {
+        eprintln!("Build the demo with --features driver before running it on a hidden desktop.");
+        std::process::exit(2);
+    }
     gpui_kit::application().with_assets(salve_ui::Assets).run(|cx| {
         let (tx, events) = unbounded();
         let backend = Rc::new(Demo::new(tx));
-        // "lento": latência de 3 s por comando, sem bloquear eventos ou comandos paralelos.
-        if flag("lento")
-            || flag("eco")
-            || flag("recusar")
-            || flag("envio")
-            || flag("sync-tardio")
-            || flag("canais-tardios")
-            || flag("fila-lenta")
+        // `slow` delays each command by three seconds while other commands and events keep flowing.
+        if flag("slow")
+            || flag("echo")
+            || flag("refuse")
+            || flag("send-failure")
+            || flag("late-sync")
+            || flag("late-channels")
+            || flag("slow-queue")
         {
             let demo = Rc::downgrade(&backend);
             cx.spawn(async move |cx| {
@@ -46,18 +58,18 @@ fn main() {
         }
         backend.boot();
         if [
-            "publicar",
-            "queda-total",
-            "queda-rede",
-            "retomar",
-            "perder",
-            "voltar-rede",
-            "miniaturas",
-            "fim",
-            "recusou",
-            "expirou",
-            "atendeu",
-            "reconectar",
+            "publish",
+            "disconnect",
+            "network-drop",
+            "resume",
+            "lose",
+            "network-return",
+            "thumbnails",
+            "end",
+            "declined",
+            "timed-out",
+            "answered",
+            "reconnect",
         ]
         .into_iter()
         .any(flag)
@@ -73,22 +85,22 @@ fn main() {
         }
         let platform = Rc::new(Desktop {
             start: Instant::now(),
-            update: Rc::new(Update(Cell::new(flag("atualizacao")))),
+            update: Rc::new(Update(Cell::new(flag("update")))),
             player: Rc::new(Playback::default()),
         });
         let done_platform = platform.clone();
         let done =
             move |cx: &mut gpui_kit::App| salve_ui::open(done_platform, Connected { backend, events }, cx);
-        if flag("abertura") {
+        if flag("splash") {
             use salve_ui::SplashState::*;
             let start = Instant::now();
             salve_ui::open_splash(
                 platform,
                 Box::new(move || match start.elapsed().as_millis() {
-                    _ if flag("indefinido") => Downloading { percent: None },
-                    _ if flag("baixando") => Downloading { percent: Some(64) },
-                    _ if flag("procurando") => Checking,
-                    _ if flag("reiniciando") => Restarting,
+                    _ if flag("indeterminate") => Downloading { percent: None },
+                    _ if flag("downloading") => Downloading { percent: Some(64) },
+                    _ if flag("checking") => Checking,
+                    _ if flag("restarting") => Restarting,
                     0..1500 => Checking,
                     1500..2200 => Downloading { percent: None },
                     ms @ 2200..5200 => Downloading { percent: Some(((ms - 2200) / 30) as u8) },
@@ -115,10 +127,7 @@ impl Updater for Update {
         if self.0.get() {
             UpdateState::Ready {
                 version: "0.2.0".into(),
-                notes: Some(
-                    "Melhoramos a leitura do chat durante transmissões e corrigimos a seleção de janelas."
-                        .into(),
-                ),
+                notes: Some(sample("Melhoramos a leitura do chat durante transmissões e corrigimos a seleção de janelas.").into()),
             }
         } else {
             UpdateState::UpToDate
@@ -140,7 +149,7 @@ impl Player for Playback {
     fn play_audio(&self, id: &str, _: &str, _: Arc<[u8]>, from_ms: u64) {
         self.0.replace(Some((
             Instant::now(),
-            PlayerStatus { id: id.into(), position_ms: from_ms, playing: true },
+            PlayerStatus { id: id.into(), position_ms: from_ms, state: PlayerState::Playing },
         )));
     }
     fn open_video(&self, id: &str, _: &str, _: Arc<[u8]>) {
@@ -148,15 +157,26 @@ impl Player for Playback {
     }
     fn pause(&self) {
         if let Some(mut s) = self.status() {
-            s.playing = false;
+            s.state = PlayerState::Paused;
             self.0.replace(Some((Instant::now(), s)));
         }
     }
+    fn resume(&self) {
+        if let Some(mut s) = self.status() {
+            s.state = PlayerState::Playing;
+            self.0.replace(Some((Instant::now(), s)));
+        }
+    }
+    fn stop(&self) {
+        self.0.take();
+    }
     fn status(&self) -> Option<PlayerStatus> {
         let (start, mut s) = self.0.borrow().clone()?;
-        if s.playing {
+        if s.state == PlayerState::Playing {
             s.position_ms += start.elapsed().as_millis() as u64;
-            s.playing = s.position_ms < 12000;
+            if s.position_ms >= 12000 {
+                s.state = PlayerState::Ended;
+            }
         }
         Some(s)
     }
@@ -197,7 +217,7 @@ impl Recorder for Mic {
 }
 impl Platform for Desktop {
     fn set_output_device(&self, device: Option<&MediaDeviceId>) {
-        if flag("saida") {
+        if flag("output") {
             eprintln!("output {device:?}")
         }
     }
@@ -208,25 +228,29 @@ impl Platform for Desktop {
         if flag("web") { PlatformKind::Web } else { PlatformKind::Windows }
     }
     fn version(&self) -> &str {
-        "0.1.0"
+        env!("CARGO_PKG_VERSION")
     }
     fn read_setting(&self, key: &str) -> Option<String> {
         match key {
             "scale" if flag("200") => Some("200".into()),
-            "reduced" if flag("reduzido") => Some("1".into()),
-            "theme" if flag("claro") => Some("light".into()),
-            "language" if flag("en") => Some("en".into()),
+            "reduced" if flag("reduced") => Some("1".into()),
+            "theme" if flag("light") => Some("light".into()),
+            "chat_art" => {
+                ["coast", "forest", "festival"].into_iter().find(|key| flag(key)).map(str::to_string)
+            }
+            "language" => Some(options::language().tag().into()),
             _ => None,
         }
     }
-    fn write_setting(&self, key: &str, v: &str) {
-        println!("{key} = {v}")
+    fn write_setting(&self, key: &str, v: &str) -> bool {
+        println!("{key} = {v}");
+        !flag("no-storage")
     }
     fn open_url(&self, url: &str) {
         println!("URL {url}")
     }
     fn pick_files(&self, _: FileFilter, _: bool) -> LocalFuture<Result<Vec<Upload>, Failure>> {
-        if flag("arquivo") {
+        if flag("file") {
             return ready(vec![Upload {
                 file_name: "tempos.csv".into(),
                 mime: "text/csv".into(),
@@ -252,10 +276,13 @@ impl Platform for Desktop {
     fn player(&self) -> Rc<dyn Player> {
         self.player.clone()
     }
-    fn start_recording(&self) -> LocalFuture<Result<Box<dyn Recorder>, Failure>> {
+    fn start_recording(
+        &self,
+        _processing: salve_api::MicrophoneProcessing,
+    ) -> LocalFuture<Result<Box<dyn Recorder>, Failure>> {
         ready(Box::new(Mic(Instant::now(), Cell::default(), Cell::default())))
     }
-    fn notify(&self, title: &str, body: &str) {
+    fn notify(&self, _: NotificationId, title: &str, body: &str) {
         println!("{title} · {body}")
     }
     fn utc_offset_minutes(&self, _: i64) -> i32 {
@@ -292,11 +319,11 @@ impl Frames {
             images.insert(i.to_string(), Arc::from(data.into_inner()));
         }
         for (name, svg) in [
-            ("laje", include_str!("../../../design/arte/laje.svg")),
-            ("floresta", include_str!("../../../design/arte/floresta.svg")),
-            ("pista", include_str!("../../../design/arte/pista.svg")),
-            ("cafe", include_str!("../../../design/arte/cafe.svg")),
-            ("onda", include_str!("../../../design/arte/onda.svg")),
+            ("laje", include_str!("../../../design/art/laje.svg")),
+            ("floresta", include_str!("../../../design/art/floresta.svg")),
+            ("pista", include_str!("../../../design/art/pista.svg")),
+            ("cafe", include_str!("../../../design/art/cafe.svg")),
+            ("onda", include_str!("../../../design/art/onda.svg")),
         ] {
             let tree = resvg::usvg::Tree::from_str(svg, &Default::default()).expect("svg");
             let mut pixmap = resvg::tiny_skia::Pixmap::new(160, 160).expect("pixmap");
@@ -326,11 +353,11 @@ impl Frames {
 }
 impl VideoOutput for Frames {
     fn method(&self) -> VideoMethod {
-        if flag("cobertura") { VideoMethod::Overlay } else { VideoMethod::Frames }
+        if flag("overlay") { VideoMethod::Overlay } else { VideoMethod::Frames }
     }
     fn latest_frame(&self, t: &TrackId) -> Option<Frame> {
         if t.as_str() == "sem-imagem"
-            || (flag("primeiro-quadro") && t.as_str() == "race" && self.start.elapsed().as_secs() < 6)
+            || (flag("first-frame") && t.as_str() == "race" && self.start.elapsed().as_secs() < 6)
         {
             return None;
         }

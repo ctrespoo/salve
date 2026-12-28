@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use thiserror::Error;
 
-/// Motivo de falha que a interface traduz. `detail` é técnico e serve ao diagnóstico.
+/// A failure the UI can localize. `detail` is reserved for diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 #[error("{kind:?}: {detail}")]
 pub struct Failure {
@@ -19,11 +19,17 @@ impl Failure {
 pub enum FailureKind {
     Offline,
     ProviderNotFound,
-    /// O provedor não oferece o que o Salve precisa (por exemplo, sincronização moderna).
+    /// The address is unsafe for sending Matrix credentials.
+    InvalidProviderUrl,
+    /// The provider lacks a required capability, such as modern sync.
     ProviderUnsupported,
     WrongCredentials,
+    /// This action requires account management at the identity provider.
+    ManageAtProvider,
     AccountDisabled,
     UserNameTaken,
+    AliasTaken,
+    InvalidAlias,
     InvalidUserName,
     WeakPassword,
     RegistrationClosed,
@@ -34,27 +40,48 @@ pub enum FailureKind {
         retry_after_secs: Option<u32>,
     },
     PermissionDenied,
+    /// The requested change no longer matches the Matrix hierarchy.
+    SpaceChanged,
+    /// The destination was added but the move may need to be resumed.
+    SpaceMoveIncomplete,
+    ContactLimit {
+        limit: usize,
+    },
+    BookmarkLimit {
+        limit: usize,
+    },
     NotFound,
+    InvalidSticker,
+    PresenceUnconfirmed,
+    /// The selected files would exceed the memory or count budget for one draft.
+    AttachmentLimit {
+        max_files: usize,
+        max_bytes: u64,
+    },
     FileTooLarge {
         limit_bytes: Option<u64>,
     },
     WrongRecoveryKey,
     VerificationMismatch,
-    /// O provedor da conta não informa um serviço de chamadas.
+    /// The account provider does not advertise a calling service.
     CallsUnavailable,
-    /// A pessoa ou o sistema negou o microfone.
+    /// The voice recording could not be opened or decoded.
+    PlaybackFailed,
+    KeywordLimit,
+    /// The user or system denied microphone access.
     MicrophoneDenied,
+    MicrophoneProcessingUnavailable,
     CameraDenied,
     CaptureDenied,
     DeviceNotFound,
-    /// A janela transmitida foi fechada.
+    /// The shared window was closed.
     ShareSourceClosed,
-    /// A conexão caiu e a transmissão não pôde voltar.
+    /// Screen sharing could not resume after a connection loss.
     ShareLost,
     ConnectionLost,
-    /// O provedor respondeu com erro. A internet está bem.
+    /// The server returned an error while the network remained reachable.
     ServerUnavailable,
-    /// Este aparelho entrou na chamada em outra janela.
+    /// This device joined the same call from another window.
     OpenedElsewhere,
     Storage,
     Unexpected,

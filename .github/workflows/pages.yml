@@ -1,0 +1,51 @@
+name: Publish site and Web client
+on:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - run: rustup default stable
+      - run: ./scripts/web.ps1 -Pages
+        shell: pwsh
+      - run: npm ci --prefix crates/salve-calls/tests/interop --ignore-scripts --no-audit --no-fund
+      - run: node scripts/test-site.mjs
+        env:
+          BROWSER_CHANNEL: chrome
+      - run: node scripts/test-offline.mjs
+        env:
+          BROWSER_CHANNEL: chrome
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: dist/pages
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - name: Publish verified files
+        id: publish
+        uses: actions/deploy-pages@v4

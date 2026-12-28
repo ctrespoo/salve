@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="pt-BR" prefix="og: https://ogp.me/ns#">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <meta name="theme-color" content="#141927">
+  <meta name="description" content="Do papo a dois à sala de voz da turma. Mensagens, áudios e tela compartilhada em um só lugar. Grátis e de código aberto.">
+  <title>Salve · Conversas e comunidades</title>
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Salve">
+  <meta property="og:title" content="Salve · Do papo à resenha">
+  <meta property="og:description" content="Manda um áudio, reúne os amigos em canais e compartilha a tela. Grátis e de código aberto, no Windows e no navegador.">
+  <meta property="og:locale" content="pt_BR">
+  <meta property="og:url" content="https://ctrespoo.github.io/salve/">
+  <meta property="og:image" content="https://ctrespoo.github.io/salve/assets/site.png">
+  <meta property="og:image:alt" content="Página do Salve com uma pessoa de fones de ouvido na laje ao pôr do sol.">
+  <meta property="og:image:width" content="1440">
+  <meta property="og:image:height" content="900">
+  <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
+  <link rel="preload" href="./assets/Manrope.ttf" as="font" type="font/ttf" crossorigin>
+  <link rel="stylesheet" href="./site.css">
+  <script defer src="./site.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+    <symbol id="windows" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" d="M2 4.8 10.4 3.6V11H2zM12 3.4 22 2v9H12zM2 12.6h8.4v7.8L2 19.2zM12 12.6h10V22l-10-1.4z"/></symbol>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M6 18 18 6M7 6h11v11"/></symbol>
+  </svg>
+  <header class="wrap">
+    <a href="./" class="logo"><img src="./assets/logo-dark.svg" width="146" height="43" alt="Salve"></a>
+    <nav>
+      <a href="#tour" data-en="Features">Recursos</a>
+      <a href="#faq" data-en="FAQ">Dúvidas</a>
+      <a href="https://github.com/ctrespoo/salve">GitHub <svg aria-hidden="true"><use href="#external"/></svg></a>
+    </nav>
+    <div class="actions">
+      <button id="language" hidden><svg aria-hidden="true"><use href="#globe"/></svg><span>EN</span></button>
+      <a class="button small" href="./web/"><span data-en="Sign in">Entrar</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+    </div>
+  </header>
+  <main>
+    <section class="hero wrap">
+      <div class="lead">
+        <h1><span data-en="One chat.">Do papo</span><br><em data-en="Your people.">à resenha.</em></h1>
+        <p data-en="Send a voice note, drop into your friends’ voice room or share your screen for the next round. All in one app.">Manda um áudio, entra na sala de voz da turma ou compartilha a tela pra jogar junto. Tudo no mesmo app.</p>
+        <div class="buttons">
+          <a id="browser" class="button sun" href="./web/"><span data-en="Open in browser">Abrir no navegador</span><svg aria-hidden="true"><use href="#arrow"/></svg></a>
+          <a id="windows-download" class="button outline" href="https://github.com/ctrespoo/salve/releases/latest/download/Salve-win-Setup.exe"><svg aria-hidden="true"><use href="#windows"/></svg><span data-en="Download for Windows">Baixar para Windows</span></a>
+        </div>
+        <small data-en="Free and open source. Bring your Matrix account.">Grátis e de código aberto. Use sua conta Matrix.</small>
+      </div>
+      <div class="art" aria-hidden="true">
+        <img src="./assets/lajes.png" width="720" height="960" alt="" fetchpriority="high">
+        <div class="bubble"><span data-en="Game tonight?">Bora jogar hoje?</span><span class="ticks">✓✓</span></div>
+        <div class="reply"><span data-en="I’m in!">Bora!</span> <span>🙌</span></div>
+      </div>
+    </section>
+    <section id="tour">
+      <div class="wrap">
+        <h2 data-en="One place to catch up.">A turma toda num só lugar.</h2>
+        <div class="switcher" hidden>
+          <button aria-pressed="true" data-panel="chat" data-en="Chats">Conversas</button>
+          <button aria-pressed="false" data-panel="community" data-en="Communities">Comunidades</button>
+          <button aria-pressed="false" data-panel="stream" data-en="Screen sharing">Compartilhar tela</button>
+        </div>
+        <div aria-live="polite">
+          <figure id="chat">
+            <figcaption data-en="Chat privately or in a group. Share photos, record a voice note or start a poll from your phone or computer.">Conversa no privado ou no grupo. Manda fotos, grava um áudio ou abre uma enquete pelo celular ou pelo computador.</figcaption>
+            <picture>
+              <source media="(max-width: 640px)" width="390" height="780" srcset="./assets/chat-phone.png">
+              <img src="./assets/chat.png" width="1440" height="900" loading="lazy" alt="Conversa com foto, áudio e resposta" data-alt="Chat with a photo, a voice note and a reply">
+            </picture>
+          </figure>
+          <figure id="community">
+            <figcaption data-en="Keep plans, announcements and game nights in separate channels. See who’s in voice and join when you like.">Separa os planos, os avisos e a jogatina por canal. Vê quem já está na sala de voz e entra quando quiser.</figcaption>
+            <picture>
+              <source media="(max-width: 640px)" width="390" height="780" srcset="./assets/community-phone.png">
+              <img src="./assets/community.png" width="1440" height="900" loading="lazy" alt="Canais de uma comunidade" data-alt="Channels in a community">
+            </picture>
+          </figure>
+          <figure id="stream">
+            <figcaption data-en="Show a window or share your screen while you talk. Friends can watch and keep chatting. Calls require a compatible Matrix provider.">Mostra uma janela ou a tela inteira enquanto vocês conversam. Quem assiste continua no chat. As chamadas dependem de um provedor Matrix compatível.</figcaption>
+            <picture>
+              <source media="(max-width: 640px)" width="390" height="780" srcset="./assets/stream-phone.png">
+              <img src="./assets/stream.png" width="1440" height="900" loading="lazy" alt="Uma corrida compartilhada com o grupo" data-alt="A race shared with friends">
+            </picture>
+          </figure>
+        </div>
+        <div class="benefits">
+          <article>
+            <img loading="lazy" src="./assets/laje.svg" width="52" height="52" alt="">
+            <h3 data-en="Keep your number private">Seu número fica com você</h3>
+            <p data-en="Just met someone? Share your Matrix ID or show your profile QR code to start a chat.">Conheceu alguém agora? Passe seu ID Matrix ou mostre o QR Code do seu perfil para começar uma conversa.</p>
+          </article>
+          <article>
+            <img loading="lazy" src="./assets/cafe.svg" width="52" height="52" alt="">
+            <h3 data-en="Where were we meeting?">Onde era o encontro?</h3>
+            <p data-en="Can’t remember which group shared the address? Search across conversations on your device or save the message for later.">Esqueceu em qual grupo mandaram o endereço? Busque em todas as conversas no seu aparelho ou salve a mensagem para depois.</p>
+          </article>
+          <article>
+            <img loading="lazy" src="./assets/pista.svg" width="52" height="52" alt="">
+            <h3 data-en="Drop in when you like">Entre quando quiser</h3>
+            <p data-en="See who’s in the voice channel and watch a friend’s game without ringing the whole group.">Veja quem está na sala de voz e entre para assistir à partida de um amigo sem ligar para o grupo inteiro.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+    <section class="wrap faq" id="faq">
+      <h2 data-en="Before you join">Antes de entrar</h2>
+      <div>
+        <details>
+          <summary data-en="What’s a Matrix account?">O que é uma conta Matrix?</summary>
+          <p data-en="Matrix is an open network. Choose Create account to start on matrix.org. Already have a Matrix ID on a different server? Choose Advanced and paste your ID. You can chat across servers, just like email.">Matrix é uma rede aberta. Toque em Criar conta para começar no matrix.org. Se já tem conta em outro servidor, abra Avançado e cole seu ID Matrix. Você pode conversar com gente de outros servidores, como no e-mail.</p>
+        </details>
+        <details>
+          <summary data-en="Can I bring my WhatsApp or Discord chats?">Posso trazer minhas conversas do WhatsApp ou do Discord?</summary>
+          <p data-en="Salve connects to Matrix. Friends on those apps need Matrix accounts to join you here. You can invite them with a room link.">O Salve conecta você à rede Matrix. Para conversar aqui, seus amigos desses aplicativos também precisam de uma conta Matrix. Você pode convidá-los pelo link de uma sala.</p>
+        </details>
+        <details>
+          <summary data-en="Who can read my messages?">Quem pode ler minhas mensagens?</summary>
+          <p data-en="Salve encrypts new direct chats and private groups end to end. In unencrypted channels, servers can read messages. Check the lock in each conversation.">O Salve cria conversas diretas e grupos privados com criptografia de ponta a ponta. Em canais sem criptografia, os servidores podem ler as mensagens. Confira o cadeado da conversa.</p>
+        </details>
+        <details>
+          <summary data-en="Where can I use Salve?">Onde posso usar o Salve?</summary>
+          <p data-en="On Windows 10 or 11 (64-bit) and in modern browsers. The GitHub Pages version uses provider sign-in. For password-only providers, use Windows. Native phone apps are still in the plans.">No Windows 10 ou 11 de 64 bits e em navegadores modernos. A versão do GitHub Pages usa a página de login do provedor. Se o seu provedor só aceitar senha, use o app do Windows. Os apps de celular ainda estão nos planos.</p>
+        </details>
+        <details>
+          <summary data-en="Can I use Salve on my phone?">Dá para usar o Salve no celular?</summary>
+          <p data-en="Open Salve in a compatible browser. Look for Add to Home Screen or Install app in the browser menu. On iPhone, use Share. In Settings → About Salve, you can also save the app files for offline use. Calls and new messages need a connection.">Abra o Salve em um navegador compatível. No menu, procure Adicionar à tela inicial ou Instalar aplicativo. No iPhone, toque em Compartilhar. Em Configurações → Sobre o Salve, você também pode salvar o app para abrir sem internet. Chamadas e mensagens novas precisam de conexão.</p>
+        </details>
+        <details>
+          <summary data-en="What does it cost?">Quanto custa?</summary>
+          <p data-en="Salve is free software under the MIT license. Each Matrix provider sets its own terms, file size limits and calling options.">O Salve é gratuito e tem código aberto sob a licença MIT. Cada provedor Matrix define suas condições, limites de arquivo e recursos de chamada.</p>
+        </details>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <img src="./assets/logo-dark.svg" width="106" height="32" alt="Salve">
+    <span data-en="Made in Brazil for everyone.">Feito no Brasil pra todo mundo.</span>
+    <a href="https://github.com/ctrespoo/salve" data-en="Source code">Código aberto</a>
+    <a href="./info.html#privacy" data-en="Privacy">Privacidade</a>
+    <a href="./info.html#licenses" data-en="Licenses">Licenças</a>
+    <a href="./web/" data-en="Open Salve">Abrir o Salve</a>
+  </footer>
+</body>
+</html>

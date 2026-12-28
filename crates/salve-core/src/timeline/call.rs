@@ -1,4 +1,4 @@
-//! Desfecho de uma ligação que tocou: atendida, perdida ou recusada.
+//! Outcome of a ringing call, whether answered, missed or declined.
 
 use crate::queue;
 use matrix_sdk::{
@@ -16,12 +16,12 @@ use salve_api::CallOutcome;
 use serde_json::Value;
 use std::sync::Arc;
 
-/// Quanto um toque vale quando o aviso não diz.
+/// Default ring duration when the notification omits it.
 const LIFETIME_MS: i64 = 30_000;
 
-/// O que um evento posterior diz sobre a ligação.
+/// What a subsequent event tells us about the call.
 enum Signal {
-    /// Daqui em diante é outra ligação.
+    /// Later events belong to a different call.
     Ring,
     Joined(bool),
     Declined,
@@ -50,14 +50,14 @@ struct Ring<'a> {
     declined: bool,
 }
 
-/// O desfecho e, enquanto ainda toca, até quando.
+/// Call outcome and expiry if still ringing.
 fn resolve<'a>(
     ring: Ring<'_>,
     later: impl Iterator<Item = (&'a str, Signal)>,
     now_ms: i64,
 ) -> (CallOutcome, Option<i64>) {
     let started = (CallOutcome::Started, None);
-    // Um aviso sem toque não tem quem atender.
+    // A silent notification requires no answer.
     if ring.content["notification_type"] != "ring" {
         return started;
     }
@@ -83,7 +83,7 @@ fn resolve<'a>(
     }
 }
 
-/// O desfecho de um toque da linha do tempo.
+/// Resolve a ringing notification on the timeline.
 pub(super) fn outcome(
     items: &Vector<Arc<TimelineItem>>,
     ring: &EventTimelineItem,
@@ -99,7 +99,7 @@ pub(super) fn outcome(
         .map(|event| {
             let signal = match event.content() {
                 TimelineItemContent::RtcNotification { .. } => Signal::Ring,
-                // Só estado: evita abrir o JSON de cada mensagem depois da ligação.
+                // Check state first to avoid parsing every message after the call.
                 TimelineItemContent::OtherState(_) => raw(event).map_or(Signal::Other, |raw| signal(&raw)),
                 _ => Signal::Other,
             };
@@ -114,18 +114,18 @@ pub(super) fn outcome(
     resolve(ring, later, now_ms)
 }
 
-/// As ligações de uma sala, para a lista de conversas.
+/// Room call information for the conversation list.
 #[derive(Default)]
 pub(crate) struct Calls {
-    /// Desfecho da ligação mais recente.
+    /// Outcome of the latest call.
     pub(crate) latest: Option<CallOutcome>,
-    /// Perdidas desde a última leitura.
+    /// Missed calls since the last read.
     pub(crate) missed: u32,
-    /// Quando o toque em curso vence.
+    /// When the active ring expires.
     pub(crate) expires: Option<i64>,
 }
 
-/// Lê o que o aparelho guardou da sala. Ligações anteriores a `since_ms` não são novidade.
+/// Read cached room events. Calls before `since_ms` are already seen.
 pub(crate) async fn calls(room: &SdkRoom, me: &UserId, since_ms: i64, now_ms: i64) -> Calls {
     let mut calls = Calls::default();
     let Ok((cache, _handles)) = queue::event_cache(room).await else { return calls };
@@ -159,7 +159,7 @@ pub(crate) async fn calls(room: &SdkRoom, me: &UserId, since_ms: i64, now_ms: i6
         let caller = event["sender"].as_str().unwrap_or_default();
         let later = events[index + 1..].iter().map(|event| {
             let signal = match signal(event) {
-                // Só vale a recusa deste toque.
+                // Only a rejection of this ring counts.
                 Signal::Declined if event["content"]["m.relates_to"]["event_id"] != id => Signal::Other,
                 signal => signal,
             };

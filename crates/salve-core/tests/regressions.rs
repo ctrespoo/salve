@@ -1,4 +1,4 @@
-//! Defeitos achados usando o aplicativo. Rode com `SALVE_E2E=localhost:18008`.
+//! Regressions found during manual testing. Set `SALVE_E2E=localhost:18008`.
 #![cfg(windows)]
 #![allow(dead_code)]
 
@@ -17,15 +17,19 @@ use std::{
 };
 use support::{Device, PASSWORD, Raw, data_dir, register, request, say, see, server, step};
 
-/// Nomes únicos por execução: o Synapse é compartilhado e guarda o que já foi criado.
+/// Use unique names on each run because the shared Synapse instance retains state.
 fn unique(name: &str) -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let tag = std::time::UNIX_EPOCH.elapsed().expect("relógio").as_secs() % 10_000_000;
+    let tag = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() % 10_000_000;
     format!("{name}{tag}x{}", NEXT.fetch_add(1, Ordering::SeqCst))
 }
 
 fn community(name: &str, with_default_channels: bool) -> Command {
-    Command::CreateCommunity { name: name.into(), avatar: None, with_default_channels }
+    Command::CreateCommunity {
+        name: name.into(),
+        avatar: None,
+        default_channels: with_default_channels.then(Default::default),
+    }
 }
 
 fn channel_names(device: &Device, community: &RoomId) -> Vec<String> {
@@ -39,33 +43,33 @@ fn pause(seconds: u64) {
 }
 
 #[test]
-#[ignore = "precisa do ambiente de infra/dev"]
+#[ignore = "requires infra/dev"]
 fn community_with_default_channels() {
     let name = unique("dona");
     let (mut ana, _) = register("ana", &name);
 
-    step("comunidade com canais iniciais");
+    step("community with initial channels");
     let command = community("Clube", true);
     let club = ana.room(command);
-    ana.wait("três canais", |state| {
+    ana.wait("three channels", |state| {
         let community = state.community(&club)?;
         let channels: usize = community.categories.iter().map(|c| c.channels.len()).sum();
         (channels == 3).then_some(())
     });
-    ana.wait("salas dos canais", |state| (state.rooms.len() == 3).then_some(()));
+    ana.wait("channel rooms", |state| (state.rooms.len() == 3).then_some(()));
     pause(2);
-    ana.wait("nada", |_| Some(()));
+    ana.wait("nothing", |_| Some(()));
     let rooms: Vec<_> =
         ana.state.rooms.iter().map(|room| (room.name.to_string(), room.kind.clone())).collect();
-    assert_eq!(rooms.len(), 3, "sala sobrando: {rooms:?}");
+    assert_eq!(rooms.len(), 3, "unexpected room in {rooms:?}");
     let raw = Raw::login(&name);
     assert_eq!(raw.get("/joined_rooms")["joined_rooms"].as_array().map(Vec::len), Some(4));
 }
 
-/// Repassa tudo ao Synapse e recusa o enésimo `createRoom`.
+/// Proxy requests to Synapse and reject the nth `createRoom`.
 fn failing_proxy(upstream: String, fail: u32) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("porta livre");
-    let address = format!("localhost:{}", listener.local_addr().expect("porta").port());
+    let listener = TcpListener::bind("127.0.0.1:0").expect("available port");
+    let address = format!("localhost:{}", listener.local_addr().expect("port").port());
     let creations = Arc::new(AtomicU32::new(0));
     std::thread::spawn(move || {
         for client in listener.incoming().flatten() {
@@ -95,7 +99,7 @@ fn forward(mut client: TcpStream, upstream: &str, creations: &AtomicU32, fail: u
             length = value.trim().parse().ok()?;
         }
         create |= first && line.contains("/createRoom");
-        // A descoberta apontaria o cliente direto para o Synapse, por fora do repasse.
+        // Discovery would direct the client to Synapse and bypass the proxy.
         if first && line.contains("/.well-known/") {
             let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             return client.write_all(response.as_bytes()).ok();
@@ -107,7 +111,7 @@ fn forward(mut client: TcpStream, upstream: &str, creations: &AtomicU32, fail: u
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
-    // O login devolve o endereço do Synapse, por onde o cliente passaria por fora.
+    // The server address in the login response would bypass the proxy.
     let login = head.contains("/login");
     if create && creations.fetch_add(1, Ordering::SeqCst) + 1 == fail {
         let error = r#"{"errcode":"M_FORBIDDEN","error":"falha de teste"}"#;
@@ -131,7 +135,7 @@ fn forward(mut client: TcpStream, upstream: &str, creations: &AtomicU32, fail: u
 }
 
 #[test]
-#[ignore = "precisa do ambiente de infra/dev"]
+#[ignore = "requires infra/dev"]
 fn a_channel_that_fails_is_reported_and_leaves_no_nameless_room() {
     let name = unique("falha");
     let upstream = server().replace("localhost", "127.0.0.1");
@@ -147,12 +151,12 @@ fn a_channel_that_fails_is_reported_and_leaves_no_nameless_room() {
     ana.online();
 
     let command = community("Meio", true);
-    // Os canais são criados juntos: o recusado é o que chegar por último.
+    // Channel creation runs concurrently. Reject whichever request arrives last.
     let outcome = ana.ok(command);
     let Outcome::Community { id: club, missing } = outcome else { panic!("{outcome:?}") };
     assert_eq!(missing.len(), 1, "{missing:?}");
     pause(3);
-    ana.wait("nada", |_| Some(()));
+    ana.wait("nothing", |_| Some(()));
     assert_eq!(channel_names(&ana, &club).len(), 2);
     assert!(ana.state.rooms.iter().all(|room| !room.name.is_empty()), "{:?}", ana.state.rooms);
     let raw = Raw::login(&name);
@@ -160,40 +164,40 @@ fn a_channel_that_fails_is_reported_and_leaves_no_nameless_room() {
 }
 
 #[test]
-#[ignore = "precisa do ambiente de infra/dev"]
+#[ignore = "requires infra/dev"]
 fn who_accepts_sees_the_members_and_the_channel_names() {
     let (ana_name, rui_name) = (unique("ana"), unique("rui"));
     let (mut ana, ana_account) = register("ana", &ana_name);
     let (mut rui, rui_account) = register("rui", &rui_name);
     let both = [ana_account.user_id, rui_account.user_id.clone()];
 
-    step("grupo");
+    step("group");
     let group = ana.room(Command::CreateGroup {
         name: "Pedal".into(),
         avatar: None,
         invite: vec![rui_account.user_id.clone()],
     });
-    rui.wait("convite", |state| state.room(&group).map(|_| ()));
-    // A lista aberta durante o convite não pode ficar valendo depois de aceitar.
+    rui.wait("invitation", |state| state.room(&group).map(|_| ()));
+    // Refresh the list opened during the invitation after the user accepts.
     rui.ok(Command::WatchMembers(group.clone()));
     rui.ok(Command::UnwatchMembers(group.clone()));
     rui.ok(Command::Join(group.clone()));
     rui.ok(Command::OpenTimeline(group.clone()));
     rui.ok(Command::WatchMembers(group.clone()));
     pause(5);
-    rui.wait("membros", |state| state.members.contains_key(&group).then_some(()));
+    rui.wait("members", |state| state.members.contains_key(&group).then_some(()));
     let listed: Vec<_> = rui.state.members[&group].iter().map(|m| (m.person.id.clone(), m.state)).collect();
     assert_eq!(listed.len(), 2, "{listed:?}");
     assert!(both.iter().all(|id| listed.contains(&(id.clone(), MemberState::Joined))), "{listed:?}");
 
-    step("comunidade");
+    step("community");
     let command = community("Bairro", true);
     let club = ana.room(command);
-    ana.wait("canais", |state| (state.rooms.len() == 4).then_some(()));
+    ana.wait("channels", |state| (state.rooms.len() == 4).then_some(()));
     ana.ok(Command::Invite { room: club.clone(), users: vec![rui_account.user_id] });
-    rui.wait("convite", |state| state.community(&club).map(|_| ()));
+    rui.wait("invitation", |state| state.community(&club).map(|_| ()));
     rui.ok(Command::Join(club.clone()));
-    rui.wait("canais na lista", |state| (state.rooms.len() == 4).then_some(()));
+    rui.wait("channels listed", |state| (state.rooms.len() == 4).then_some(()));
     let check = |device: &Device| {
         let names = channel_names(device, &club);
         assert_eq!(names.len(), 3, "{names:?}");
@@ -203,36 +207,36 @@ fn who_accepts_sees_the_members_and_the_channel_names() {
     };
     check(&rui);
     pause(5);
-    rui.wait("nada", |_| Some(()));
+    rui.wait("nothing", |_| Some(()));
     check(&rui);
 }
 
 fn complete(device: &mut Device, room: &RoomId, what: &str) {
     device.ok(Command::OpenTimeline(room.clone()));
     pause(2);
-    device.wait("linha do tempo", |state| state.timelines.get(room).map(|_| ()));
+    device.wait("timeline", |state| state.timelines.get(room).map(|_| ()));
     if device.state.timelines[room].history != History::Complete {
         device.ok(Command::LoadOlder(room.clone()));
     }
-    device.wait(&format!("início de {what}"), |state| {
+    device.wait(&format!("beginning of {what}"), |state| {
         (state.timelines[room].history == History::Complete).then_some(())
     });
 }
 
 #[test]
-#[ignore = "precisa do ambiente de infra/dev"]
+#[ignore = "requires infra/dev"]
 fn short_conversations_reach_their_start() {
     let (ana_name, rui_name) = (unique("ana"), unique("rui"));
     let (mut ana, _) = register("ana", &ana_name);
     let (mut rui, rui_account) = register("rui", &rui_name);
 
-    step("grupo novo");
+    step("new group");
     let group = ana.room(Command::CreateGroup { name: "Novo".into(), avatar: None, invite: vec![] });
-    complete(&mut ana, &group, "grupo novo");
+    complete(&mut ana, &group, "new group");
 
-    step("conversa privada com poucas mensagens");
+    step("short direct chat");
     let direct = ana.room(Command::StartDirect(rui_account.user_id));
-    rui.wait("convite", |state| state.room(&direct).map(|_| ()));
+    rui.wait("invitation", |state| state.room(&direct).map(|_| ()));
     rui.ok(Command::Join(direct.clone()));
     ana.ok(Command::OpenTimeline(direct.clone()));
     for text in ["um", "dois", "três"] {
@@ -240,15 +244,15 @@ fn short_conversations_reach_their_start() {
     }
     see(&mut ana, &direct, "três");
     complete(&mut ana, &direct, "conversa");
-    complete(&mut rui, &direct, "conversa de quem entrou");
+    complete(&mut rui, &direct, "new member's chat");
 
-    step("canal novo");
+    step("new channel");
     let command = community("Praça", true);
     let club = ana.room(command);
-    let general = ana.wait("canal", |state| state.channel(&club, "geral").map(|c| c.id.clone()));
-    complete(&mut ana, &general, "canal novo");
+    let general = ana.wait("channel", |state| state.channel(&club, "geral").map(|c| c.id.clone()));
+    complete(&mut ana, &general, "new channel");
 
-    step("histórico longo: cada pedido traz mais até o começo");
+    step("long history loads page by page to the beginning");
     let raw = Raw::login(&ana_name);
     let long = RoomId::new(
         request("POST", "/createRoom", &raw.token, &json!({ "name": "Longa" }))["room_id"].as_str().unwrap(),
@@ -265,22 +269,22 @@ fn short_conversations_reach_their_start() {
     });
     late.signed_in();
     late.online();
-    late.wait("sala", |state| state.room(&long).map(|_| ()));
+    late.wait("room", |state| state.room(&long).map(|_| ()));
     late.ok(Command::OpenTimeline(long.clone()));
     pause(3);
     for _ in 0..8 {
-        late.wait("linha do tempo", |state| state.timelines.get(&long).map(|_| ()));
+        late.wait("timeline", |state| state.timelines.get(&long).map(|_| ()));
         if late.state.timelines[&long].history == History::Complete {
             break;
         }
         let before = late.state.messages(&long).count();
         late.ok(Command::LoadOlder(long.clone()));
-        late.wait("mais mensagens ou o começo", |state| {
+        late.wait("older messages or the beginning", |state| {
             let grew = state.messages(&long).count() > before;
             (grew || state.timelines[&long].history == History::Complete).then_some(())
         });
     }
-    late.wait("começo", |state| {
+    late.wait("start of history", |state| {
         (state.timelines[&long].history == History::Complete && state.messages(&long).count() == 120)
             .then_some(())
     });
@@ -289,16 +293,16 @@ fn short_conversations_reach_their_start() {
 fn png() -> Upload {
     let picture = image::RgbImage::from_pixel(32, 32, image::Rgb([10, 120, 200]));
     let mut bytes = std::io::Cursor::new(Vec::new());
-    picture.write_to(&mut bytes, image::ImageFormat::Png).expect("PNG em memória");
+    picture.write_to(&mut bytes, image::ImageFormat::Png).expect("in-memory PNG");
     Upload { file_name: "foto.png".into(), mime: "image/png".into(), bytes: bytes.into_inner().into() }
 }
 
 fn now_ms() -> i64 {
-    i64::try_from(std::time::UNIX_EPOCH.elapsed().expect("relógio").as_millis()).expect("hora")
+    i64::try_from(std::time::UNIX_EPOCH.elapsed().expect("clock").as_millis()).expect("time")
 }
 
 #[test]
-#[ignore = "precisa do ambiente de infra/dev"]
+#[ignore = "requires infra/dev"]
 fn the_list_orders_by_activity_and_shows_previews() {
     let ana_name = unique("ana");
     let (mut ana, _) = register("ana", &ana_name);
@@ -306,10 +310,10 @@ fn the_list_orders_by_activity_and_shows_previews() {
     let token = raw.token.clone();
     let create = |name: &str| {
         let response = request("POST", "/createRoom", &token, &json!({ "name": name }));
-        RoomId::new(response["room_id"].as_str().expect("sala"))
+        RoomId::new(response["room_id"].as_str().expect("room"))
     };
 
-    step("conversa com muitas mensagens e eventos sem prévia no fim");
+    step("long conversation ending with events without previews");
     let busy = create("Café das seis");
     for number in 0..60 {
         raw.text(&busy, &format!("m{number}"));
@@ -319,7 +323,7 @@ fn the_list_orders_by_activity_and_shows_previews() {
         request("PUT", &path, &raw.token, &json!({ "topic": format!("assunto {number}") }));
     }
 
-    step("grupo novo vai para o topo, com a hora da criação");
+    step("a new group appears first with its creation time");
     pause(1);
     let before = now_ms() - 30_000;
     let group = ana.room(Command::CreateGroup { name: "Pedal".into(), avatar: Some(png()), invite: vec![] });
@@ -328,9 +332,9 @@ fn the_list_orders_by_activity_and_shows_previews() {
         room.avatar.as_ref()?;
         (state.rooms.first()?.id == group && room.active_ms >= before).then_some(())
     };
-    ana.wait("grupo com foto no topo", ordered);
+    ana.wait("group with photo at the top", ordered);
 
-    step("primeiro login em outro aparelho");
+    step("first login on a different device");
     let mut late = Device::start("late", &data_dir("late"));
     late.ok(Command::SignInWithPassword {
         server: server(),
@@ -339,7 +343,7 @@ fn the_list_orders_by_activity_and_shows_previews() {
     });
     late.signed_in();
     late.online();
-    late.wait("grupo no topo e prévia na outra", |state| {
+    late.wait("group at the top and preview in the other chat", |state| {
         ordered(state)?;
         let preview = state.room(&busy)?.latest.as_ref()?;
         (preview.content == PreviewContent::Text("m59".into())).then_some(())
@@ -347,7 +351,7 @@ fn the_list_orders_by_activity_and_shows_previews() {
 }
 
 #[test]
-#[ignore = "precisa do ambiente de infra/dev"]
+#[ignore = "requires infra/dev"]
 fn formatted_messages_arrive_as_markdown() {
     let (ana_name, rui_name) = (unique("ana"), unique("rui"));
     let (mut ana, ana_account) = register("ana", &ana_name);
@@ -358,18 +362,18 @@ fn formatted_messages_arrive_as_markdown() {
         avatar: None,
         invite: vec![rui_account.user_id],
     });
-    rui.wait("convite", |state| state.room(&group).map(|_| ()));
+    rui.wait("invitation", |state| state.room(&group).map(|_| ()));
     rui.ok(Command::Join(group.clone()));
     rui.ok(Command::OpenTimeline(group.clone()));
     ana.ok(Command::OpenTimeline(group.clone()));
 
-    step("texto do próprio Salve volta como foi escrito");
+    step("Salve preserves its own outgoing text");
     let typed = "**negrito** e 2 * 3\n\n- um\n- dois";
     say(&mut ana, &group, typed);
     see(&mut rui, &group, typed);
 
-    step("HTML de ponte");
-    // Sala cifrada aceita evento em claro pela API: é o que interessa conferir aqui.
+    step("Bridged HTML");
+    // The server accepts plaintext events in encrypted rooms. Check how the client handles one.
     let mut raw = Raw::login(&ana_name);
     let user = ana_account.user_id.as_str();
     let html = format!(
@@ -388,7 +392,7 @@ fn formatted_messages_arrive_as_markdown() {
     let markdown = "Lista 🎉\n\n- pão\n- café\n\n```\nlet a = 1;\n```\n\n> disse ela\n\n@Ana Lima ok";
     let message = see(&mut rui, &group, markdown);
     assert_eq!(&*message.mentions[0].name, "Ana Lima");
-    rui.wait("prévia sem marcação", |state| {
+    rui.wait("preview without markup", |state| {
         let preview = state.room(&group)?.latest.as_ref()?;
         let PreviewContent::Text(text) = &preview.content else { return None };
         (text.contains("Lista 🎉")
@@ -399,7 +403,7 @@ fn formatted_messages_arrive_as_markdown() {
     });
 }
 
-/// Um toque como o Salve e o Element Call mandam: participação, aviso novo e aviso antigo.
+/// Reproduce a ring from Salve or Element Call with membership and both notification formats.
 struct Ringer {
     raw: Raw,
     room: RoomId,
@@ -410,7 +414,7 @@ impl Ringer {
     fn send(&mut self, kind: &str, content: &Value) -> String {
         self.sent += 1;
         let path = format!("/rooms/{}/send/{kind}/{}{}", self.room.as_str(), now_ms(), self.sent);
-        request("PUT", &path, &self.raw.token, content)["event_id"].as_str().expect("evento").to_owned()
+        request("PUT", &path, &self.raw.token, content)["event_id"].as_str().expect("event").to_owned()
     }
 
     fn member(raw: &Raw, room: &RoomId, joined: bool) -> String {
@@ -423,7 +427,7 @@ impl Ringer {
         } else {
             json!({})
         };
-        request("PUT", &path, &raw.token, &content)["event_id"].as_str().expect("estado").to_owned()
+        request("PUT", &path, &raw.token, &content)["event_id"].as_str().expect("state").to_owned()
     }
 
     fn ring(&mut self, lifetime: u64) -> String {
@@ -448,7 +452,7 @@ impl Ringer {
 }
 
 fn expect_calls(device: &mut Device, room: &RoomId, expected: &[CallOutcome]) {
-    device.wait(&format!("chamadas {expected:?}"), |state| {
+    device.wait(&format!("calls {expected:?}"), |state| {
         let items = state.timelines.get(room)?.items.iter();
         let found: Vec<CallOutcome> = items
             .filter_map(|item| match item {
@@ -461,7 +465,7 @@ fn expect_calls(device: &mut Device, room: &RoomId, expected: &[CallOutcome]) {
 }
 
 #[test]
-#[ignore = "precisa do ambiente de infra/dev"]
+#[ignore = "requires infra/dev"]
 fn unanswered_calls_are_missed_or_declined() {
     use CallOutcome::{Declined, Missed, Started};
     let (ana_name, rui_name) = (unique("ana"), unique("rui"));
@@ -474,42 +478,42 @@ fn unanswered_calls_are_missed_or_declined() {
         &raw.token,
         &json!({ "name": "Toques", "preset": "trusted_private_chat", "invite": [rui_account.user_id.as_str()] }),
     );
-    let room = RoomId::new(response["room_id"].as_str().expect("sala"));
-    rui.wait("convite", |state| state.room(&room).map(|_| ()));
+    let room = RoomId::new(response["room_id"].as_str().expect("room"));
+    rui.wait("invitation", |state| state.room(&room).map(|_| ()));
     rui.ok(Command::Join(room.clone()));
     let rui_raw = Raw::login(&rui_name);
     let mut ana = Ringer { raw, room: room.clone(), sent: 0 };
 
-    step("tocou e ninguém atendeu, com a conversa fechada");
+    step("unanswered call with the chat closed");
     ana.ring(4_000);
     pause(6);
     ana.hang_up();
-    rui.wait("menção da perdida", |state| state.room(&room).filter(|r| r.mentions > 0).map(|_| ()));
+    rui.wait("missed call mention", |state| state.room(&room).filter(|r| r.mentions > 0).map(|_| ()));
     pause(2);
-    rui.wait("nada", |_| Some(()));
+    rui.wait("nothing", |_| Some(()));
     rui.ok(Command::OpenTimeline(room.clone()));
     expect_calls(&mut rui, &room, &[Missed]);
     rui.ok(Command::MarkRead(room.clone()));
-    rui.wait("contador zerado", |state| {
+    rui.wait("counter reset", |state| {
         state.room(&room).filter(|r| r.mentions == 0 && r.unread == 0).map(|_| ())
     });
     pause(5);
-    rui.wait("nada", |_| Some(()));
-    assert_eq!(rui.state.room(&room).map(|r| r.mentions), Some(0), "o contador não volta");
+    rui.wait("nothing", |_| Some(()));
+    assert_eq!(rui.state.room(&room).map(|r| r.mentions), Some(0), "count stays cleared");
 
-    step("com a conversa aberta, passa de tocando a perdida sozinha");
+    step("a ringing call transitions to missed while the chat is open");
     ana.ring(5_000);
     expect_calls(&mut rui, &room, &[Missed, Started]);
     expect_calls(&mut rui, &room, &[Missed, Missed]);
     ana.hang_up();
 
-    step("quem ligou desistiu antes");
+    step("caller hung up early");
     ana.ring(30_000);
     expect_calls(&mut rui, &room, &[Missed, Missed, Started]);
     ana.hang_up();
     expect_calls(&mut rui, &room, &[Missed, Missed, Missed]);
 
-    step("recusada");
+    step("refused");
     let notification = ana.ring(30_000);
     let decline = json!({ "m.relates_to": { "rel_type": "m.reference", "event_id": notification } });
     let mut callee = Ringer { raw: rui_raw, room: room.clone(), sent: 100 };
@@ -517,7 +521,7 @@ fn unanswered_calls_are_missed_or_declined() {
     expect_calls(&mut rui, &room, &[Missed, Missed, Missed, Declined]);
     ana.hang_up();
 
-    step("atendida");
+    step("answered");
     ana.ring(4_000);
     Ringer::member(&callee.raw, &room, true);
     ana.hang_up();
@@ -526,47 +530,47 @@ fn unanswered_calls_are_missed_or_declined() {
     expect_calls(&mut rui, &room, &[Missed, Missed, Missed, Declined, Started]);
 }
 
-/// Aceita e confere que, na resposta, a sala já não é convite no que a interface recebeu.
+/// By the time acceptance completes, the UI must have seen the joined room.
 fn accept(device: &mut Device, room: &RoomId) {
     device.ok(Command::Join(room.clone()));
     let membership = device.state.room(room).map(|room| &room.membership);
     let community = device.state.community(room).map(|community| &community.membership);
-    assert_eq!(membership.or(community), Some(&Membership::Joined), "a resposta veio antes das listas");
+    assert_eq!(membership.or(community), Some(&Membership::Joined), "the response arrived before the lists");
 }
 
 #[test]
-#[ignore = "precisa do ambiente de infra/dev"]
+#[ignore = "requires infra/dev"]
 fn accepted_invites_arrive_complete() {
     let (mut ana, _) = register("ana", &unique("ana"));
     let (mut rui, rui_account) = register("rui", &unique("rui"));
 
-    step("conversa direta com mensagem: a prévia vem junto");
+    step("a new direct chat includes the first message preview");
     let direct = ana.room(Command::StartDirect(rui_account.user_id.clone()));
-    ana.wait("conversa", |state| state.room(&direct).map(|_| ()));
+    ana.wait("chat", |state| state.room(&direct).map(|_| ()));
     ana.ok(Command::OpenTimeline(direct.clone()));
     say(&mut ana, &direct, "oi, tudo bem?");
     see(&mut ana, &direct, "oi, tudo bem?");
-    rui.wait("convite", |state| state.room(&direct).map(|_| ()));
+    rui.wait("invitation", |state| state.room(&direct).map(|_| ()));
     accept(&mut rui, &direct);
-    let preview = rui.wait("prévia", |state| state.room(&direct)?.latest.clone());
+    let preview = rui.wait("preview", |state| state.room(&direct)?.latest.clone());
     assert_eq!(preview.content, PreviewContent::Text("oi, tudo bem?".into()));
 
-    step("comunidade: segue como convite até ter os canais");
+    step("the community stays invited until its channels arrive");
     let club = ana.room(community("Clube", true));
-    ana.wait("canais", |state| (state.rooms.len() == 4).then_some(()));
+    ana.wait("channels", |state| (state.rooms.len() == 4).then_some(()));
     ana.ok(Command::Invite { room: club.clone(), users: vec![rui_account.user_id] });
-    rui.wait("convite", |state| state.community(&club).map(|_| ()));
+    rui.wait("invitation", |state| state.community(&club).map(|_| ()));
     let before = rui.state.community_history.len();
     accept(&mut rui, &club);
     for communities in &rui.state.community_history[before..] {
         let club = communities.iter().find(|community| community.id == club);
-        let club = club.expect("a comunidade não some no caminho");
+        let club = club.expect("community stays visible");
         let channels = club.categories.iter().flat_map(|category| category.channels.iter());
         if club.membership == Membership::Joined {
             let joined = channels.filter(|channel| channel.access == ChannelAccess::Joined).count();
             assert_eq!(joined, 3, "{club:?}");
         }
     }
-    assert_eq!(rui.state.rooms.len(), 4, "os canais já estão na lista");
+    assert_eq!(rui.state.rooms.len(), 4, "channels already listed");
     rui.assert_one_reply_each();
 }
