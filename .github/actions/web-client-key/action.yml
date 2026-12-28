@@ -1,0 +1,23 @@
+name: Identify Web client inputs
+description: Hash the tracked files that affect the browser client.
+outputs:
+  digest:
+    description: SHA-256 of the client inputs
+    value: ${{ steps.digest.outputs.digest }}
+runs:
+  using: composite
+  steps:
+    # Only client inputs affect the bundle. Deployment tooling, static
+    # site files and tests can change independently. Bump the key versions
+    # in pages.yml if the build flags change outside the tracked build scripts.
+    - id: digest
+      shell: bash
+      run: |
+        digest=$(git ls-files --stage -z -- .cargo Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml \
+          scripts/setup.ps1 scripts/web.ps1 scripts/cache-web.ps1 \
+          apps/web apps/desktop/Cargo.toml apps/setup/Cargo.toml crates xtask/Cargo.toml vendor LICENSE \
+          design/art design/brand design/fonts design/icons design/sounds design/stickers \
+          ':!crates/salve-calls/src/native' ':!crates/salve-update/src' ':!crates/salve-package/src' \
+          ':!crates/*/tests/**' ':!crates/*/examples/**' ':!*.test.js' ':!*.test.mjs' ':!*.md' \
+          | sha256sum | cut -d' ' -f1)
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
