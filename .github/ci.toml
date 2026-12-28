@@ -1,0 +1,13 @@
+# Keep CI binaries small. The normal development profile optimizes dependencies
+# for interactive use, which adds substantial work to a clean test build.
+[profile.dev]
+debug = false
+incremental = false
+
+[profile.dev.package."*"]
+opt-level = 0
+
+# Keep the HTML tree's normal stack usage. The bounded-depth regression test
+# runs on a 1 MiB thread, matching the browser build's stack limit.
+[profile.dev.package.ruma-html]
+opt-level = 1

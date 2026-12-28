@@ -1,5 +1,37 @@
-name: Publish site and Web client
+name: Web
 on:
+  push:
+    branches: [main, master]
+    paths: &web
+      - '.github/workflows/pages.yml'
+      - '.cargo/**'
+      - 'Cargo.*'
+      - 'rust-toolchain*'
+      - 'apps/web/**'
+      - 'apps/site/**'
+      - 'crates/**'
+      - '!crates/salve-update/**'
+      - '!crates/salve-calls/src/native/**'
+      - '!crates/salve-i18n/locales/**'
+      - 'crates/salve-i18n/locales/en.toml'
+      - 'vendor/**'
+      - 'design/**'
+      - '!design/studies/**'
+      - '!design/index.html'
+      - '!**/*.md'
+      - 'THIRD_PARTY.md'
+      - 'LICENSE'
+      - 'licenses/**'
+      - 'scripts/setup.ps1'
+      - 'scripts/cache-web.ps1'
+      - 'scripts/web.ps1'
+      - 'scripts/site.ps1'
+      - 'scripts/test-site.mjs'
+      - 'scripts/test-server.mjs'
+      - 'scripts/test-offline.mjs'
+      - 'scripts/test-voice.mjs'
+  pull_request:
+    paths: *web
   workflow_dispatch:
   release:
     types: [published]
@@ -7,35 +39,92 @@ on:
 permissions:
   contents: read
 
+# Coalesce superseded checks on a branch, but never interrupt a deployment.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ (github.event_name == 'release' || github.event_name == 'workflow_dispatch') && 'pages' || format('web-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
 
 jobs:
   build:
-    if: github.event_name == 'workflow_dispatch' || !github.event.release.prerelease
+    if: github.event_name != 'release' || !github.event.release.prerelease
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 60
+    # A release can be published while its push is still running. Let that
+    # build finish and save its tested bundle before checking the cache.
+    concurrency:
+      group: client-build-${{ github.sha }}
+      cancel-in-progress: false
+    env:
+      CARGO_INCREMENTAL: '0'
+      BROWSER_CHANNEL: chrome
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
-      - run: rustup default stable
-      - run: ./scripts/web.ps1 -Pages
+      # Hash names and contents from the Git tree. Site copy, previews and
+      # notices are always assembled from the checkout, outside this cache.
+      - name: Identify Web client inputs
+        id: client
+        shell: bash
+        run: |
+          digest=$(git ls-tree -r -z HEAD -- .cargo Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml \
+            .github/workflows/pages.yml scripts/setup.ps1 scripts/web.ps1 scripts/cache-web.ps1 \
+            apps/web apps/desktop/Cargo.toml crates xtask/Cargo.toml vendor LICENSE \
+            design/art design/brand design/fonts design/icons \
+            design/sounds design/stickers | sha256sum | cut -d' ' -f1)
+          echo "key=salve-pages-v1-$digest" >> "$GITHUB_OUTPUT"
+      - name: Restore tested client
+        id: bundle
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/pages/web
+          key: ${{ steps.client.outputs.key }}
+      - name: Install Web toolchain
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt --target wasm32-unknown-unknown
+          rustup default stable
+      - name: Restore Rust dependencies and wasm-bindgen CLI
+        if: steps.bundle.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          cache-directories: .tools
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Check both Web configurations
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: |
+          cargo fmt --all --check
+          cargo test --locked -p salve-web --lib
+          cargo clippy --locked -p salve-web --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --locked -p salve-web --target wasm32-unknown-unknown --features pages -- -D warnings
+      - name: Build client and site
+        if: steps.bundle.outputs.cache-hit != 'true'
         shell: pwsh
+        run: ./scripts/web.ps1 -Pages
+      - name: Assemble site with tested client
+        if: steps.bundle.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: ./scripts/site.ps1
       - run: npm ci --prefix crates/salve-calls/tests/interop --ignore-scripts --no-audit --no-fund
+      - run: node --test crates/salve-calls/js/microphone.test.js crates/salve-calls/js/activity.test.js apps/web/js/navigation.test.mjs
+      - run: node scripts/test-voice.mjs
       - run: node scripts/test-site.mjs
-        env:
-          BROWSER_CHANNEL: chrome
       - run: node scripts/test-offline.mjs
-        env:
-          BROWSER_CHANNEL: chrome
+      - name: Save tested client on the default branch
+        if: steps.bundle.outputs.cache-hit != 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dist/pages/web
+          key: ${{ steps.client.outputs.key }}
       - uses: actions/upload-pages-artifact@v4
+        if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
         with:
           path: dist/pages
+          retention-days: 1
 
   deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 15

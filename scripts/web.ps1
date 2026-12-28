@@ -36,9 +36,8 @@ try {
         }
         Remove-Item -LiteralPath $out -Recurse -Force
     }
-    New-Item -ItemType Directory -Path $app, "$out/assets", "$out/licenses" -Force | Out-Null
-    New-Item -ItemType File -Path "$out/.salve-build", "$out/.nojekyll" | Out-Null
-    Copy-Item -Path 'apps/site/*' -Destination $out -Recurse
+    New-Item -ItemType Directory -Path $app -Force | Out-Null
+    New-Item -ItemType File -Path "$out/.salve-build" | Out-Null
     Copy-Item -Path 'apps/web/static/*' -Destination $app -Recurse
     Copy-Item -LiteralPath 'crates/salve-calls/js/dist/e2ee-worker.mjs' -Destination "$app/salve-e2ee-worker.mjs"
     & $bindgen --target web --no-typescript --remove-name-section --remove-producers-section --out-dir "$app/pkg/$hash" $wasm
@@ -60,18 +59,7 @@ try {
     if ($Pages) { $html = $html -replace ' http://localhost:\*.*?ws://salve-livekit\.localhost:\*;', ';' }
     [IO.File]::WriteAllText("$app/index.html", $html, [Text.UTF8Encoding]::new($false))
     & "$PSScriptRoot/cache-web.ps1" -App $app
-    Copy-Item -LiteralPath 'design/brand/logo-dark.svg','design/brand/favicon.svg','design/art/lajes.png','design/fonts/Manrope.ttf' -Destination "$out/assets"
-    Copy-Item -LiteralPath 'design/previews/site.png','design/art/laje.svg','design/art/pista.svg','design/art/cafe.svg' -Destination "$out/assets"
-    foreach ($screen in 'chat', 'community', 'stream') {
-        foreach ($suffix in '', '-en', '-phone', '-phone-en') {
-            Copy-Item -LiteralPath "design/previews/$screen$suffix.png" -Destination "$out/assets"
-        }
-    }
-    Copy-Item -LiteralPath 'THIRD_PARTY.md','licenses/Rust.txt','licenses/JavaScript.txt','design/fonts/OFL.txt' -Destination "$out/licenses"
-    Copy-Item -LiteralPath 'LICENSE' -Destination "$out/licenses/Salve.txt"
-    Copy-Item -LiteralPath 'crates/salve-ui/EMOJIBASE-LICENSE' -Destination "$out/licenses/Emojibase.txt"
-    Copy-Item -LiteralPath 'vendor/gpui_platform_web/LICENSE-APACHE' -Destination "$out/licenses/Apache.txt"
-    Copy-Item -LiteralPath 'design/icons/LICENSE' -Destination "$out/licenses/Lucide.txt"
+    & "$PSScriptRoot/site.ps1"
     Write-Host "Static site ready at $out"
 }
 finally {

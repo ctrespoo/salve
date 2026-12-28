@@ -70,6 +70,22 @@ The [isolated Windows test](../infra/dev/README.md#isolated-windows-ui) runs the
 
 Set `SALVE_SCREENSHOTS=1` to capture the test pages under `target`. Set `BROWSER_CHANNEL` to an installed Playwright Chromium channel if needed. Use [the lab guide](../infra/dev/README.md) to test messages, OAuth, recovery, calls and screen sharing. It also describes how to run the actual WebAssembly client with synthetic microphone input and phone-sized touch interactions against disposable Matrix accounts. Some tests deliberately need a real Windows desktop or media devices. Select them individually.
 
+## GitHub Actions
+
+Pushes to the default branch and pull requests run checks based on the files that changed. A README edit starts no builds. Superseded checks on the same branch or pull request are canceled.
+
+| Change | Checks |
+| --- | --- |
+| Desktop, native media or updater | [Windows](../.github/workflows/ci.yml) |
+| Web client, landing page or its previews | [Web](../.github/workflows/pages.yml) |
+| Shared Rust code, bundled art or the lockfile | Windows and Web |
+| New or translated locale | [Translations](../.github/workflows/translations.yml) |
+| Reference catalog or catalog generator | Translations, Windows and Web |
+
+Windows CI uses [a test-only profile override](../.github/ci.toml) to skip dependency optimizations and debug symbols. To reproduce it, run `cargo --config .github/ci.toml test --locked --workspace`. Normal local builds and release profiles keep their existing settings. Each platform caches compiled dependencies separately. Only the default branch saves caches. Pull requests can restore them.
+
+The Web job also keeps a tested copy of the public browser client. When the build inputs match, it assembles the current site and runs the browser tests again without recompiling Rust. Keep the input list in the Web workflow up to date with any new files the compiler or bundler reads. See [publishing](releases.md#publish-and-validate) before running the Web workflow manually.
+
 ## Optional compiler cache
 
 Cargo reuses completed work under `target`. If you have [sccache](https://github.com/mozilla/sccache) installed, you can share dependency builds across checkouts and use half of your logical processors during this terminal session.

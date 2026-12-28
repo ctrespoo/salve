@@ -22,7 +22,8 @@ const target = JSON.parse(run('cargo','metadata','--locked','--format-version','
 const vpkVersion = /name = "velopack"\r?\nversion = "([^"]+)"/.exec(read(join(root,'Cargo.lock')))[1];
 const vpk = join(root,'.tools','vpk-' + vpkVersion,'vpk.exe');
 assert(existsSync(vpk), 'Run ./scripts/setup.ps1 -Package first');
-const stage = mkdtempSync(join(target,'probe-'));
+// Keep disposable signing keys and packed installers outside the Cargo cache in CI.
+const stage = mkdtempSync(join(env.RUNNER_TEMP || target,'probe-'));
 const site = join(stage,'2.0.0');
 const app = join(stage,'app');
 const portable = join(stage,'portable');
@@ -50,11 +51,13 @@ const server = createServer((req,res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 try {
   console.log('Testing the updater in ' + stage);
-  run('cargo','build','--locked','-p','xtask');
+  const config = env.GITHUB_ACTIONS === 'true' ? ['--config', '.github/ci.toml'] : [];
+  const build = (...args) => run('cargo', ...config, 'build', '--locked', ...args);
+  build('-p','xtask');
   run(xtask,'keygen','--dir',keys);
   env.SALVE_UPDATE_URL = 'http://127.0.0.1:' + server.address().port + '/releases/latest/download/';
   env.SALVE_UPDATE_PUBKEY = read(join(keys,'update.pub')).trim();
-  run('cargo','build','--locked','-p','salve-update','--example','probe');
+  build('-p','salve-update','--example','probe');
   mkdirSync(app);
   copyFileSync(join(target,'debug','examples','probe.exe'),join(app,'probe.exe'));
   for (const version of ['1.0.0','2.0.0']) {

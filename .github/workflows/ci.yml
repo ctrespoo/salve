@@ -1,35 +1,50 @@
-name: Checks
+name: Windows
 on:
   push:
     branches: [main, master]
+    paths: &windows
+      - '.github/workflows/ci.yml'
+      - '.github/ci.toml'
+      - '.cargo/**'
+      - 'Cargo.*'
+      - 'rust-toolchain*'
+      - 'rustfmt.toml'
+      - 'apps/desktop/**'
+      - 'apps/web/Cargo.toml'
+      - 'crates/**'
+      - '!crates/salve-calls/js/**'
+      - '!crates/salve-calls/src/web.rs'
+      - '!crates/salve-calls/tests/interop/**'
+      - '!crates/salve-i18n/locales/**'
+      - 'crates/salve-i18n/locales/en.toml'
+      - 'xtask/**'
+      - 'design/**'
+      - '!design/previews/**'
+      - '!design/studies/**'
+      - '!design/index.html'
+      - '!**/*.md'
+      - 'docs/update.pub'
+      - 'LICENSE'
+      - 'scripts/setup.ps1'
+      - 'scripts/release.ps1'
+      - 'scripts/test-update.mjs'
   pull_request:
+    paths: *windows
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: checks-${{ github.workflow }}-${{ github.ref }}
+  group: windows-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: '0'
-
 jobs:
-  translations:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal
-      - run: cargo +stable test --locked -p salve-i18n
-
   windows:
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 100
+    env:
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v6
         with:
@@ -37,33 +52,13 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
       - run: cargo fmt --all --check
-      - run: ./scripts/setup.ps1 -Package
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo test --locked -p salve-ui --example demo --features driver
-      - run: node scripts/test-update.mjs
-
-  web:
-    runs-on: ubuntu-latest
-    timeout-minutes: 100
-    steps:
-      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          persist-credentials: false
-      - run: rustup toolchain install stable --profile minimal --component clippy --target wasm32-unknown-unknown
-      - run: rustup default stable
-      - run: cargo clippy --locked -p salve-web --target wasm32-unknown-unknown -- -D warnings
-      - run: cargo clippy --locked -p salve-web --target wasm32-unknown-unknown --features pages -- -D warnings
-      - run: ./scripts/web.ps1 -Pages
-        shell: pwsh
-      - run: npm ci --prefix crates/salve-calls/tests/interop --ignore-scripts --no-audit --no-fund
-      - run: node --test crates/salve-calls/js/microphone.test.js crates/salve-calls/js/activity.test.js apps/web/js/navigation.test.mjs
-      - run: node scripts/test-voice.mjs
-        env:
-          BROWSER_CHANNEL: chrome
-      - run: node scripts/test-site.mjs
-        env:
-          BROWSER_CHANNEL: chrome
-      - run: node scripts/test-offline.mjs
-        env:
-          BROWSER_CHANNEL: chrome
+          cache-bin: false
+          key: ${{ hashFiles('.github/ci.toml', 'scripts/setup.ps1') }}
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - run: ./scripts/setup.ps1 -Package
+      - run: cargo clippy --config .github/ci.toml --locked --workspace --all-targets -- -D warnings
+      - run: cargo --config .github/ci.toml test --locked --workspace
+      - run: cargo --config .github/ci.toml test --locked --workspace --example demo --features salve-ui/driver
+      - run: node scripts/test-update.mjs
