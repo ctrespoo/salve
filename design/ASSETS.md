@@ -2,7 +2,7 @@
 
 ## Work created for Salve
 
-- **Brand.** The balloon, rays, eyes, smile and lettering use original vector paths. The PNG and ICO files are exports of the vectors. No font is needed to display the logo.
+- **Brand.** [Tê](brand/te.png), the great kiskadee on the roof, was illustrated with OpenAI ImageGen for Salve. The [app icon](brand/icon.svg) redraws the chosen Tê C concept as vector paths. The PNG and ICO icons are exports of the vectors. No font is needed to display the logo.
 - **Illustrations and portraits.** OpenAI ImageGen generated [the rooftops](art/lajes.png), [the race](art/curva.png) and [the portraits](art/retratos.png) for this project. The people, conversations and racing scene are fictional. The race and portraits are demo assets. The rooftops also appear at sign-in and on the website.
 - **Patterns and covers.** The illustrated chat patterns [quintal](art/quintal.svg), [orla](art/orla.svg), [folhagem](art/folhagem.svg) and [arraial](art/arraial.svg), and the [terraces](art/terraco.svg), [ocean](art/mar.svg), [forest](art/mata.svg) and [festival](art/festa.svg) profile covers are original vector drawings. Profile customization stores an identifier for one of the built-in styles.
 - **Stickers.** The eight [expressions](stickers/) of the Salve balloon are original vector drawings. The build generates local thumbnails and larger PNG files for sending.

@@ -2,9 +2,9 @@
 
 [Current demo](previews/) · [Design tokens](tokens.json) · [Sound map](sounds/events.json) · [Asset sources and licenses](ASSETS.md)
 
-![Salve’s smiling speech bubble, wordmark, type and colors](brand/identity.png)
+<img src="brand/icon.svg" width="96" alt="Tê calling">
 
-Salve takes its name from a greeting. Imagine someone on a rooftop waving to a neighbor. The two rays above the speech bubble echo that gesture. The yellow action color, rooftop silhouettes, sea, gardens and party lanterns carry that identity across languages.
+Salve takes its name from a greeting. [Tê](brand/te.png), a great kiskadee, calls from a tiled roof. The two rays beside the beak keep that call visible even at taskbar size. Use the full illustration for introductions and the compact portrait for app icons.
 
 The four conversation styles pair an outgoing bubble color with optional [line art](art/). Backyard uses the original gold. Coast pairs a fishing raft and waves with blue, Forest uses leaves and green, and Festival brings pennants and bonfires to a purple background. The setting changes private and group conversations. Preserve the contrast of timestamps and the read indicator in both themes.
 

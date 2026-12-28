@@ -1,12 +1,19 @@
 <p align="center">
-  <img src="design/brand/icon-128.png" width="88" height="88" alt="Salve">
+  <img src="design/brand/te.png" width="270" alt="Tê, the great kiskadee, calling from a tiled roof with wings spread">
 </p>
 
-# Salve
+<h1 align="center">Salve</h1>
+<p align="center"><strong>Alpha</strong> · No stable release yet</p>
+<p align="center">
+  <a href="https://ctrespoo.github.io/salve/">Website</a> ·
+  <a href="https://ctrespoo.github.io/salve/web/">Open in your browser</a> ·
+  <a href="CONTRIBUTING.md">Contribute</a>
+</p>
 
 Salve is an open-source [Matrix](https://matrix.org/) client for Windows and the Web. It supports direct messages, group chats, voice notes, Matrix Spaces, calls and screen sharing. Both targets share a Rust core and a GPUI interface.
 
-[Website](https://ctrespoo.github.io/salve/) · [Web client](https://ctrespoo.github.io/salve/web/) · [Windows x64](https://github.com/ctrespoo/salve/releases/latest/download/Salve-win-Setup.exe) · [Releases](https://github.com/ctrespoo/salve/releases)
+> [!WARNING]
+> Microsoft Defender has quarantined the Windows installer for v2026.1228.1. The detection is under investigation. Please avoid running that installer and keep your security protections enabled.
 
 ![Salve running a direct chat with a voice note, photo and reply](design/previews/chat-en.png)
 
