@@ -56,7 +56,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-bin: false
-          key: ${{ hashFiles('.github/ci.toml', 'scripts/setup.ps1') }}
+          # Keep the previous Windows cache namespace across packaging-only changes.
+          # rust-cache still keys on the toolchain and dependency graph. Bump this
+          # namespace when changing the CI profile or the native WebRTC ABI.
+          key: '86288c007dce4cefc1e78c3b9d014b2bf93736ba4a28112a083241af102a2548'
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - run: ./scripts/setup.ps1
       - run: cargo clippy --config .github/ci.toml --locked --workspace --all-targets -- -D warnings

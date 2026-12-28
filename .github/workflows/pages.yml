@@ -8,9 +8,11 @@ on:
       - 'Cargo.*'
       - 'rust-toolchain*'
       - 'apps/web/**'
+      - 'apps/setup/Cargo.toml'
       - 'apps/site/**'
       - 'crates/**'
       - '!crates/salve-update/**'
+      - '!crates/salve-package/src/**'
       - '!crates/salve-calls/src/native/**'
       - '!crates/salve-i18n/locales/**'
       - 'crates/salve-i18n/locales/en.toml'
@@ -70,9 +72,9 @@ jobs:
         run: |
           digest=$(git ls-files --stage -z -- .cargo Cargo.toml Cargo.lock rust-toolchain rust-toolchain.toml \
             scripts/setup.ps1 scripts/web.ps1 scripts/cache-web.ps1 \
-            apps/web apps/desktop/Cargo.toml crates xtask/Cargo.toml vendor LICENSE \
+            apps/web apps/desktop/Cargo.toml apps/setup/Cargo.toml crates xtask/Cargo.toml vendor LICENSE \
             design/art design/brand design/fonts design/icons design/sounds design/stickers \
-            ':!crates/salve-calls/src/native' ':!crates/salve-update/src' \
+            ':!crates/salve-calls/src/native' ':!crates/salve-update/src' ':!crates/salve-package/src' \
             ':!crates/*/tests/**' ':!crates/*/examples/**' ':!*.test.js' ':!*.test.mjs' ':!*.md' \
             | sha256sum | cut -d' ' -f1)
           echo "key=salve-pages-v2-$digest" >> "$GITHUB_OUTPUT"
