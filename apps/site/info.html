@@ -1,12 +1,12 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
   <meta name="referrer" content="no-referrer">
   <meta name="theme-color" content="#141927">
-  <title>Salve · Privacidade e licenças</title>
+  <title>Salve · Privacy and licenses</title>
   <link rel="icon" href="./assets/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="./site.css">
   <script defer src="./site.js"></script>
@@ -15,49 +15,49 @@
   <header class="wrap">
     <a href="./" class="logo"><img src="./assets/logo-dark.svg" width="146" height="43" alt="Salve"></a>
     <div class="actions">
-      <button id="language" hidden><span>EN</span></button>
-      <a class="button small" href="./" data-en="Back">Voltar</a>
+      <button id="language" hidden><span>PT</span></button>
+      <a class="button small" href="./" data-pt="Voltar">Back</a>
     </div>
   </header>
   <main class="wrap info">
     <section id="privacy">
-      <h1 data-en="Privacy">Privacidade</h1>
-      <p data-en="Salve uses the Matrix network. Your account provider defaults to matrix.org. To use a different provider, open Advanced at sign-in. Check the provider’s rules for sign-up, backups and data retention.">O Salve usa a rede Matrix. O provedor padrão é o matrix.org. Para escolher outro, toque em Avançado na tela de entrada. Confira as regras do provedor para cadastro, cópias de segurança e tempo de armazenamento dos dados.</p>
-      <h3 data-en="Conversations">Conversas</h3>
-      <p data-en="Look for the lock in each room. End-to-end encryption protects message content between devices. Servers can still see some information, such as who is in the room and when messages arrive. Servers can read messages in unencrypted rooms. Other providers may participate when people join from different servers.">Confira o cadeado de cada sala. A criptografia de ponta a ponta protege o conteúdo das mensagens entre os aparelhos. Os servidores ainda podem ver alguns dados, como os participantes e o horário das mensagens. Em salas sem criptografia, os servidores podem ler o conteúdo. Outros provedores podem participar quando há pessoas de servidores diferentes.</p>
-      <h3 data-en="What others see">O que outras pessoas veem</h3>
-      <p data-en="Treat your name, photo, bio and cover as public. In Settings → Privacy, choose whether this device sends typing, delivery and read indicators. Other devices can still report activity. Votes identify the voter, even when poll results are hidden.">Considere públicos seu nome, foto, recado e capa do perfil. Em Configurações → Privacidade, escolha se este aparelho envia sinais de digitação, entrega e leitura. Seus outros aparelhos ainda podem mostrar atividade. Votos identificam quem votou, mesmo em enquetes com resultado oculto.</p>
-      <h3 data-en="Groups, search and saved messages">Grupos, busca e mensagens salvas</h3>
-      <p data-en="Listing a room makes its name, picture, topic, address and member count discoverable. Removing the listing does not release the address.">Ao listar uma sala, nome, foto, assunto, endereço e número de participantes ficam públicos. Retirar a sala do diretório mantém o endereço registrado.</p>
-      <p data-en="Searching a conversation stays on this device. Searching the public directory sends your query to your provider. A request to join can reveal your profile to room members. Your provider can see which messages you save, even in encrypted rooms.">A busca na conversa fica neste aparelho. No diretório público, o provedor recebe sua pesquisa. Um pedido de entrada pode mostrar seu perfil a participantes da sala. O provedor pode ver quais mensagens você salvou, inclusive em salas criptografadas.</p>
-      <h3 data-en="Photos and locations">Fotos e localização</h3>
-      <p data-en="Original photos can include a date, device model and location. In the image preview, choose a copy without metadata to send a still with a generic filename. Check the picture itself before sharing.">Fotos originais podem conter data, modelo do aparelho e localização. Na prévia da imagem, escolha a cópia sem metadados para enviar uma foto estática com nome genérico. Confira também o que aparece na imagem.</p>
-      <p data-en="You can enter a meeting point or ask the browser for one approximate reading. Check the destination and coordinates before sending. The point stays in the chat history. Opening the map shares its coordinates with OpenStreetMap after you confirm.">Você pode digitar um ponto de encontro ou pedir ao navegador uma leitura da sua posição aproximada. Confira a conversa e as coordenadas antes de enviar. O ponto fica no histórico da conversa. Abrir o mapa compartilha as coordenadas com o OpenStreetMap após sua confirmação.</p>
-      <h3 data-en="Voice and screen sharing">Voz e compartilhamento de tela</h3>
-      <p data-en="Calls use a media service supported by your Matrix provider. Participants can hear or see what you share. Choose a single window to avoid showing your entire desktop. Check the audio source before you share. On Windows, closing the window to the tray can keep a call running. Leave the call or quit Salve to end it.">As chamadas usam um serviço de mídia compatível com seu provedor Matrix. Os participantes podem ouvir ou ver o que você compartilha. Escolha uma janela para evitar mostrar a tela inteira. Confira a origem do áudio antes de transmitir. No Windows, fechar a janela para a bandeja pode manter a chamada ativa. Saia da chamada ou encerre o Salve para desligar.</p>
-      <p data-en="Echo cancellation and noise suppression start on. Change them under Settings → Voice and video. Filters depend on the device and browser. They apply to your microphone and leave shared audio unchanged.">O cancelamento de eco e a supressão de ruído começam ligados. Ajuste em Configurações → Voz e vídeo. Os filtros dependem do aparelho e do navegador. Eles atuam no microfone e preservam o áudio da transmissão.</p>
-      <p data-en="By default, Salve pauses its own alerts and hides chat list previews when you share your screen through the app. Names, open conversations and other programs’ notifications can still be visible. You can change this in Settings → Privacy.">Por padrão, quando você transmite a tela pelo Salve, ele pausa os próprios avisos e oculta as prévias da lista de conversas. Nomes, conversas abertas e notificações de outros programas podem aparecer. Você pode mudar essa opção em Configurações → Privacidade.</p>
-      <h3 data-en="On this device">Neste aparelho</h3>
-      <p data-en="Unsent text drafts and reply references stay in this device’s local database.">Rascunhos de texto e referências de respostas ficam no banco de dados deste aparelho.</p>
-      <p data-en="The app stores settings, session details, keys and a local message history. Only sign in on devices and websites you trust. Other scripts on the same Web origin can access browser storage. Sign out on shared computers. Save your recovery key somewhere safe before clearing any data.">O app salva preferências, sessão, chaves e um histórico local. Entre apenas em aparelhos e sites de confiança. Outros scripts na mesma origem do site podem acessar o armazenamento do navegador. Saia da conta em computadores compartilhados. Guarde a chave de recuperação em local seguro antes de apagar dados.</p>
-      <h3 data-en="Website and updates">Site e atualizações</h3>
-      <p data-en="If you save Salve for offline use, the browser keeps a separate copy of app files. Remove it in Settings → About Salve. This leaves your account, history and sign-in intact.">Ao salvar o Salve para uso offline, o navegador guarda uma cópia separada dos arquivos do aplicativo. Remova essa cópia em Configurações → Sobre o Salve. Sua conta, seu histórico e seu login ficam preservados.</p>
-      <p data-en="This site remembers your language and has no advertising or analytics scripts. The site host and download service receive normal web requests, including your IP address. The installed Windows app checks GitHub for updates.">Este site lembra seu idioma e não usa scripts de publicidade ou análise de visitas. A hospedagem e o serviço de downloads recebem as requisições normais da Web, incluindo o endereço IP. O aplicativo instalado no Windows consulta o GitHub para buscar atualizações.</p>
-      <a href="https://github.com/ctrespoo/salve/blob/HEAD/docs/privacy.md" data-en="Technical details">Detalhes técnicos</a>
+      <h1 data-pt="Privacidade">Privacy</h1>
+      <p data-pt="O Salve usa a rede Matrix. O provedor padrão é o matrix.org. Para escolher outro, toque em Avançado na tela de entrada. Confira as regras do provedor para cadastro, cópias de segurança e tempo de armazenamento dos dados.">Salve uses the Matrix network. Your account provider defaults to matrix.org. To use a different provider, open Advanced at sign-in. Check the provider’s rules for sign-up, backups and data retention.</p>
+      <h3 data-pt="Conversas">Conversations</h3>
+      <p data-pt="Confira o cadeado de cada sala. A criptografia de ponta a ponta protege o conteúdo das mensagens entre os aparelhos. Os servidores ainda podem ver alguns dados, como os participantes e o horário das mensagens. Em salas sem criptografia, os servidores podem ler o conteúdo. Outros provedores podem participar quando há pessoas de servidores diferentes.">Look for the lock in each room. End-to-end encryption protects message content between devices. Servers can still see some information, such as who is in the room and when messages arrive. Servers can read messages in unencrypted rooms. Other providers may participate when people join from different servers.</p>
+      <h3 data-pt="O que outras pessoas veem">What others see</h3>
+      <p data-pt="Considere públicos seu nome, foto, recado e capa do perfil. Em Configurações → Privacidade, escolha se este aparelho envia sinais de digitação, entrega e leitura. Seus outros aparelhos ainda podem mostrar atividade. Votos identificam quem votou, mesmo em enquetes com resultado oculto.">Treat your name, photo, bio and cover as public. In Settings → Privacy, choose whether this device sends typing, delivery and read indicators. Other devices can still report activity. Votes identify the voter, even when poll results are hidden.</p>
+      <h3 data-pt="Grupos, busca e mensagens salvas">Groups, search and saved messages</h3>
+      <p data-pt="Ao listar uma sala, nome, foto, assunto, endereço e número de participantes ficam públicos. Retirar a sala do diretório mantém o endereço registrado.">Listing a room makes its name, picture, topic, address and member count discoverable. Removing the listing does not release the address.</p>
+      <p data-pt="A busca na conversa fica neste aparelho. No diretório público, o provedor recebe sua pesquisa. Um pedido de entrada pode mostrar seu perfil a participantes da sala. O provedor pode ver quais mensagens você salvou, inclusive em salas criptografadas.">Searching a conversation stays on this device. Searching the public directory sends your query to your provider. A request to join can reveal your profile to room members. Your provider can see which messages you save, even in encrypted rooms.</p>
+      <h3 data-pt="Fotos e localização">Photos and locations</h3>
+      <p data-pt="Fotos originais podem conter data, modelo do aparelho e localização. Na prévia da imagem, escolha a cópia sem metadados para enviar uma foto estática com nome genérico. Confira também o que aparece na imagem.">Original photos can include a date, device model and location. In the image preview, choose a copy without metadata to send a still with a generic filename. Check the picture itself before sharing.</p>
+      <p data-pt="Você pode digitar um ponto de encontro ou pedir ao navegador uma leitura da sua posição aproximada. Confira a conversa e as coordenadas antes de enviar. O ponto fica no histórico da conversa. Abrir o mapa compartilha as coordenadas com o OpenStreetMap após sua confirmação.">You can enter a meeting point or ask the browser for one approximate reading. Check the destination and coordinates before sending. The point stays in the chat history. Opening the map shares its coordinates with OpenStreetMap after you confirm.</p>
+      <h3 data-pt="Voz e compartilhamento de tela">Voice and screen sharing</h3>
+      <p data-pt="As chamadas usam um serviço de mídia compatível com seu provedor Matrix. Os participantes podem ouvir ou ver o que você compartilha. Escolha uma janela para evitar mostrar a tela inteira. Confira a origem do áudio antes de transmitir. No Windows, fechar a janela para a bandeja pode manter a chamada ativa. Saia da chamada ou encerre o Salve para desligar.">Calls use a media service supported by your Matrix provider. Participants can hear or see what you share. Choose a single window to avoid showing your entire desktop. Check the audio source before you share. On Windows, closing the window to the tray can keep a call running. Leave the call or quit Salve to end it.</p>
+      <p data-pt="O cancelamento de eco e a supressão de ruído começam ligados. Ajuste em Configurações → Voz e vídeo. Os filtros dependem do aparelho e do navegador. Eles atuam no microfone e preservam o áudio da transmissão.">Echo cancellation and noise suppression start on. Change them under Settings → Voice and video. Filters depend on the device and browser. They apply to your microphone and leave shared audio unchanged.</p>
+      <p data-pt="Por padrão, quando você transmite a tela pelo Salve, ele pausa os próprios avisos e oculta as prévias da lista de conversas. Nomes, conversas abertas e notificações de outros programas podem aparecer. Você pode mudar essa opção em Configurações → Privacidade.">By default, Salve pauses its own alerts and hides chat list previews when you share your screen through the app. Names, open conversations and other programs’ notifications can still be visible. You can change this in Settings → Privacy.</p>
+      <h3 data-pt="Neste aparelho">On this device</h3>
+      <p data-pt="Rascunhos de texto e referências de respostas ficam no banco de dados deste aparelho.">Unsent text drafts and reply references stay in this device’s local database.</p>
+      <p data-pt="O app salva preferências, sessão, chaves e um histórico local. Entre apenas em aparelhos e sites de confiança. Outros scripts na mesma origem do site podem acessar o armazenamento do navegador. Saia da conta em computadores compartilhados. Guarde a chave de recuperação em local seguro antes de apagar dados.">The app stores settings, session details, keys and a local message history. Only sign in on devices and websites you trust. Other scripts on the same Web origin can access browser storage. Sign out on shared computers. Save your recovery key somewhere safe before clearing any data.</p>
+      <h3 data-pt="Site e atualizações">Website and updates</h3>
+      <p data-pt="Ao salvar o Salve para uso offline, o navegador guarda uma cópia separada dos arquivos do aplicativo. Remova essa cópia em Configurações → Sobre o Salve. Sua conta, seu histórico e seu login ficam preservados.">If you save Salve for offline use, the browser keeps a separate copy of app files. Remove it in Settings → About Salve. This leaves your account, history and sign-in intact.</p>
+      <p data-pt="Este site lembra seu idioma e não usa scripts de publicidade ou análise de visitas. A hospedagem e o serviço de downloads recebem as requisições normais da Web, incluindo o endereço IP. O aplicativo instalado no Windows consulta o GitHub para buscar atualizações.">This site remembers your language and has no advertising or analytics scripts. The site host and download service receive normal web requests, including your IP address. The installed Windows app checks GitHub for updates.</p>
+      <a href="https://github.com/ctrespoo/salve/blob/HEAD/docs/privacy.md" data-pt="Detalhes técnicos">Technical details</a>
     </section>
     <section id="licenses">
-      <h2 data-en="Licenses">Licenças</h2>
-      <p data-en="Salve is free and open source. Third-party software, fonts and illustrations keep their own terms.">O Salve é gratuito e de código aberto. Os componentes de terceiros, fontes e ilustrações mantêm as respectivas licenças.</p>
+      <h2 data-pt="Licenças">Licenses</h2>
+      <p data-pt="O Salve é gratuito e de código aberto. Os componentes de terceiros, fontes e ilustrações mantêm as respectivas licenças.">Salve is free and open source. Third-party software, fonts and illustrations keep their own terms.</p>
       <ul>
         <li><a href="./licenses/Salve.txt">Salve · MIT</a></li>
-        <li><a href="./licenses/Rust.txt" data-en="Rust libraries and sources">Bibliotecas Rust e código-fonte</a></li>
-        <li><a href="./licenses/JavaScript.txt" data-en="Web media libraries">Bibliotecas de mídia da Web</a></li>
+        <li><a href="./licenses/Rust.txt" data-pt="Bibliotecas Rust e código-fonte">Rust libraries and sources</a></li>
+        <li><a href="./licenses/JavaScript.txt" data-pt="Bibliotecas de mídia da Web">Web media libraries</a></li>
         <li><a href="./licenses/Lucide.txt">Lucide &amp; Feather</a></li>
         <li><a href="./licenses/OFL.txt">Manrope</a></li>
         <li><a href="./licenses/Emojibase.txt">Emojibase</a></li>
         <li><a href="./licenses/Apache.txt">GPUI</a></li>
       </ul>
-      <a href="https://github.com/ctrespoo/salve" data-en="View source on GitHub">Ver código no GitHub</a>
+      <a href="https://github.com/ctrespoo/salve" data-pt="Ver código no GitHub">View source on GitHub</a>
     </section>
   </main>
 </body>

@@ -46,6 +46,16 @@ try {
     channel: process.env.BROWSER_CHANNEL || 'msedge', headless:true,
     args:['--enable-unsafe-swiftshader', '--disable-features=Vulkan'],
   });
+  // Static previews, search engines and visitors without JavaScript see the same fallback.
+  const staticPage = await browser.newPage({javaScriptEnabled:false, locale:'en-US'});
+  await staticPage.goto(base);
+  assert.equal(await staticPage.locator('html').getAttribute('lang'), 'en');
+  assert.equal(await staticPage.locator('#browser').textContent(), 'Open in browser');
+  assert.equal(await staticPage.locator('main figure:visible').count(), 3);
+  assert.equal(await staticPage.locator('meta[property="og:title"]').getAttribute('content'), await staticPage.title());
+  await staticPage.goto(base+'info.html');
+  assert.equal(await staticPage.locator('h1').textContent(), 'Privacy');
+  await staticPage.close();
   const page = await browser.newPage({ locale:'pt-BR', reducedMotion:'reduce' });
   const errors = [];
   page.on('pageerror', err => errors.push(err.message));
@@ -73,6 +83,7 @@ try {
   })));
   for (const lang of ['pt-BR', 'en']) {
     assert.equal(await page.locator('html').getAttribute('lang'), lang);
+    assert.equal(await page.locator('#browser').textContent(), lang === 'en' ? 'Open in browser' : 'Abrir no navegador');
     for (const width of [1440,1024,800,390,320]) {
       await page.setViewportSize({width, height:width > 700 ? 900 : 800});
       const isWindows = await page.evaluate(() =>
@@ -82,6 +93,7 @@ try {
       const overflow = await page.evaluate(() => [...document.querySelectorAll('body *')].filter(el => el.getBoundingClientRect().right > innerWidth + 1).map(el => el.outerHTML.slice(0, 60)));
       assert.deepEqual(overflow, [], 'overflow at ' + width + ': ' + JSON.stringify(overflow));
       if (process.env.SALVE_SCREENSHOTS) {
+        await page.mouse.move(1,1);
         await page.screenshot({path:'target/site-'+lang+'-'+width+'.png'});
         if (width === 390 || width === 1440) {
           await page.locator('.benefits').screenshot({path:'target/benefits-'+lang+'-'+width+'.png'});

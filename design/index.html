@@ -1,15 +1,15 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Salve · Galeria de telas</title>
+<title>Salve · Design gallery</title>
 <link rel="icon" href="brand/favicon.svg">
 <style>
 @font-face{font-family:Manrope;src:url(fonts/Manrope.ttf);font-weight:200 800}
 *{box-sizing:border-box}
 body{margin:0;background:#101116;color:#faf9f6;font:600 15px Manrope,sans-serif;--panel:#22232c;--text:#faf9f6;--muted:#b2b4c4;color-scheme:dark}
-body.claro{background:#e9e9f0;color:#17181e;--panel:#fff;--text:#17181e;--muted:#56596b;color-scheme:light}
+body.light{background:#e9e9f0;color:#17181e;--panel:#fff;--text:#17181e;--muted:#56596b;color-scheme:light}
 main{width:min(1440px,calc(100vw - 56px),calc((100vh - 160px)*1.6));margin:auto;min-width:min(94vw,710px);padding:16px 0}
 header,footer,nav{display:flex;align-items:center;gap:10px}header,footer{padding:8px 0 16px;flex-wrap:wrap}footer{padding:14px 0;color:var(--muted);font-size:13px}
 header>img{width:111px;margin-right:18px}
@@ -22,50 +22,87 @@ figure{margin:0;overflow:auto;border-radius:14px;box-shadow:0 8px 24px #08080f15
 <main>
 <header>
 <img id="logo" src="brand/logo-dark.svg" alt="Salve">
-<select id="lista" aria-label="Tela"></select>
-<nav aria-label="Controles da galeria">
-<button id="voltar" aria-label="Tela anterior">←</button><button id="avancar" aria-label="Próxima tela">→</button>
-<button id="escuro" aria-pressed="true">Escuro</button><button id="claro" aria-pressed="false">Claro</button>
+<select id="scenes" aria-label="Scene"></select>
+<nav aria-label="Gallery controls">
+<button id="previous" aria-label="Previous scene">←</button><button id="next" aria-label="Next scene">→</button>
+<button id="dark" aria-pressed="true">Dark</button><button id="light" aria-pressed="false">Light</button>
 </nav>
 </header>
-<figure><img width="1440" height="900" id="prancha" alt="" src="studies/escuro/06-assistir.png"></figure>
-<footer><span id="contador" aria-live="polite"></span> · <span>Use as setas para navegar e T para trocar o tema</span>
-<a href="README.md">Guia visual e sonoro</a><button id="zoom" aria-pressed="false">Ver em 100%</button><a id="png" href="studies/escuro/06-assistir.png">Abrir PNG ↗</a></footer>
+<figure><img width="1440" height="900" id="preview" alt="" src="studies/escuro/06-assistir.png"></figure>
+<footer><span id="current" aria-live="polite"></span> · <span>Use the arrow keys to browse and T to change the theme</span>
+<a href="README.md">Design guide</a><button id="zoom" aria-pressed="false">Actual size</button><a id="png" href="studies/escuro/06-assistir.png">Open PNG ↗</a></footer>
 </main>
 <script>
-const telas=[
-['01-entrada','Entrada na Web'],['02-provedor','Provedor Matrix'],['21-criar-conta','Criar conta'],['28-entrar-no-navegador','Entrar no navegador'],['03-conversa','Conversa privada'],['29-novo-grupo','Criar grupo'],['20-grupo','Conversa em grupo'],['22-chamada-recebida','Chamada recebida'],['04-comunidade','Comunidade e canais'],['05-chamada','Sala de voz e vídeo'],['06-assistir','Assistir e conversar'],['07-escolher-janela','Escolher janela'],['08-escolher-tela','Escolher tela'],['26-audio-do-jogo','Incluir áudio do jogo'],['09-transmitindo','Transmitindo'],['25-falha-na-captura','Fim da captura'],['10-membros','Membros do canal'],['11-moderacao','Moderação'],['12-configuracoes','Aparência e idioma'],['27-som','Preferências de som'],['13-verificacao','Verificar dispositivo'],['14-recuperacao','Recuperar chaves'],['15-vazio','Primeiro acesso'],['16-carregando','Sincronização'],['17-erro','Erro ao carregar'],['18-sem-conexao','Sem conexão'],['19-atualizacao','Atualização no Windows'],['23-sign-in-en','Sign in · EN'],['24-watch-en','Watch and chat · EN']]
-const $=id=>document.getElementById(id)
-let tema='escuro',atual=10
-telas.forEach(([id,titulo])=>$('lista').add(new Option(titulo,id)))
-function ver(n=atual,t=tema){
-  atual=(n+telas.length)%telas.length
-  tema=t
-  const [nome,rotulo]=telas[atual]
-  document.body.className=t
-  $('lista').selectedIndex=atual
-  $('contador').textContent=(atual+1)+' / '+telas.length
-  $('logo').src='brand/logo-'+(t==='claro'?'light':'dark')+'.svg'
-  $('prancha').alt=rotulo+' · Tema '+t
-  $('prancha').src=$('png').href='studies/'+t+'/'+nome+'.png'
-  for(const k of ['claro','escuro'])$(k).setAttribute('aria-pressed',k===t)
+const scenes = [
+  ["01-entrada", "Web sign-in"],
+  ["02-provedor", "Matrix provider"],
+  ["21-criar-conta", "Create an account"],
+  ["28-entrar-no-navegador", "Sign in with a browser"],
+  ["03-conversa", "Direct chat"],
+  ["29-novo-grupo", "Create a group"],
+  ["20-grupo", "Group chat"],
+  ["22-chamada-recebida", "Incoming call"],
+  ["04-comunidade", "Community and channels"],
+  ["05-chamada", "Voice and video"],
+  ["06-assistir", "Stream with chat"],
+  ["07-escolher-janela", "Share a window"],
+  ["08-escolher-tela", "Share a screen"],
+  ["26-audio-do-jogo", "Include game audio"],
+  ["09-transmitindo", "Sharing"],
+  ["25-falha-na-captura", "Capture ended"],
+  ["10-membros", "Channel members"],
+  ["11-moderacao", "Moderation"],
+  ["12-configuracoes", "Appearance and language"],
+  ["27-som", "Sound preferences"],
+  ["13-verificacao", "Verify a device"],
+  ["14-recuperacao", "Recover keys"],
+  ["15-vazio", "First launch"],
+  ["16-carregando", "Sync in progress"],
+  ["17-erro", "Loading error"],
+  ["18-sem-conexao", "Offline"],
+  ["19-atualizacao", "Windows update"],
+  ["23-sign-in-en", "Sign-in layout variant"],
+  ["24-watch-en", "Stream layout variant"],
+];
+const folders = {dark: 'escuro', light: 'claro'};
+const get = id => document.getElementById(id);
+const select = get('scenes');
+const preview = get('preview');
+let theme = 'dark';
+let current = 10;
+for (const [id, title] of scenes) select.add(new Option(title, id));
+function show(index = current, mode = theme) {
+  current = (index + scenes.length) % scenes.length;
+  theme = mode;
+  const [name, label] = scenes[current];
+  document.body.className = theme;
+  select.selectedIndex = current;
+  get('current').textContent = (current + 1) + ' / ' + scenes.length;
+  get('logo').src = 'brand/logo-' + theme + '.svg';
+  preview.alt = label + ' in the ' + theme + ' theme';
+  preview.src = get('png').href = 'studies/' + folders[theme] + '/' + name + '.png';
+  for (const key of Object.keys(folders)) get(key).setAttribute('aria-pressed', key === theme);
 }
-function ampliar(){
-  const estado=document.querySelector('figure').classList.toggle('full')
-  $('zoom').textContent=estado?'Ajustar à janela':'Ver em 100%'
-  $('zoom').setAttribute('aria-pressed',estado)
+function zoom() {
+  const full = document.querySelector('figure').classList.toggle('full');
+  get('zoom').textContent = full ? 'Fit to window' : 'Actual size';
+  get('zoom').setAttribute('aria-pressed', full);
 }
-$('prancha').onclick=$('zoom').onclick=ampliar
-$('voltar').onclick=()=>ver(atual-1)
-$('avancar').onclick=()=>ver(atual+1)
-$('lista').onchange=()=>ver($('lista').selectedIndex)
-for(const t of ['claro','escuro'])$(t).onclick=()=>ver(atual,t)
-document.addEventListener('keydown',e=>{
-  if(e.ctrlKey||e.metaKey||e.altKey)return
-  if(e.key.toLowerCase()==='t')ver(atual,tema==='escuro'?'claro':'escuro')
-  if(e.target.tagName==='SELECT')return
-  if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();ver(atual+(e.key==='ArrowLeft'?-1:1))}
-})
-ver()
+preview.onclick = get('zoom').onclick = zoom;
+get('previous').onclick = () => show(current - 1);
+get('next').onclick = () => show(current + 1);
+select.onchange = () => show(select.selectedIndex);
+for (const mode of Object.keys(folders)) get(mode).onclick = () => show(current, mode);
+document.addEventListener('keydown', event => {
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key.toLowerCase() === 't') show(current, theme === 'dark' ? 'light' : 'dark');
+  if (event.target.tagName === 'SELECT') return;
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+    event.preventDefault();
+    show(current + (event.key === 'ArrowLeft' ? -1 : 1));
+  }
+});
+show();
 </script>
-</body></html>
+</body>
+</html>

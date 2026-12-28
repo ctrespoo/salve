@@ -11,7 +11,7 @@ The [MIT License](LICENSE) covers Salve's original code. The components below re
 | Windows updates | The Velopack Rust client, installer and update tools use the [upstream distribution terms](licenses/upstream/velopack.txt). |
 | Manrope | The original font, its static instances and embedded data are distributed with the [SIL Open Font License](design/fonts/OFL.txt). |
 | Lucide and Feather | The SVG subset and adapted illustrations include [ISC and MIT notices](design/icons/LICENSE). |
-| Emojibase | English and Portuguese emoji data from `emojibase-data` 18.0.0, [MIT](crates/salve-ui/EMOJIBASE-LICENSE). |
+| Emojibase | Localized emoji names and search terms from `emojibase-data` 18.0.0, [MIT](crates/salve-ui/EMOJIBASE-LICENSE). |
 
 See [asset provenance](design/ASSETS.md) for the original artwork, generated demo material and sounds. The names of other messaging services refer to use cases and interoperability. Salve is an independent client.
 

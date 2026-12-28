@@ -8,13 +8,13 @@ The static faces in `fonts/` are derived from [Manrope](../../design/fonts/OFL.t
 
 ## Demo on Windows
 
-From the repository root, try the following examples. No Matrix account is needed. Names and conversations are fictional. English and original Portuguese scenario names both work. Combine them with spaces or set `SALVE_DEMO`. Include a language tag from the [catalogs](../salve-i18n/locales) to preview a new translation on startup.
+From the repository root, try the following examples. No Matrix account is needed. Names and conversations are fictional. Combine scenario names with spaces or set `SALVE_DEMO`. Include a language tag from the [catalogs](../salve-i18n/locales) to preview a new translation on startup.
 
 ```powershell
-cargo run --locked -p salve-ui --example demo
-cargo run --locked -p salve-ui --example demo -- login web
+cargo run --locked -p salve-ui --example demo -- en
+cargo run --locked -p salve-ui --example demo -- login web en
 cargo run --locked -p salve-ui --example demo -- poll en
-cargo run --locked -p salve-ui --example demo -- watch light
+cargo run --locked -p salve-ui --example demo -- watch light en
 ```
 
 The demo starts on Home. Select Bia Santos to open a direct chat. Open a group or the first community from the sidebar. Check the participant card, create a group, attach a file from the plus menu, paste an image, record a voice message or create a poll. Escape should return to the draft. Play the voice note, switch to another conversation and check that the compact player takes you back to the message. Press `Alt+Down` and `Alt+Up` to move between visible chats. Include `Shift` to visit only unread targets. In a community, check that collapsed categories, voice channels and rooms you have not joined are skipped. Launch with `sharing`, open the inbox and check that previews are hidden. Compare to `watch`, where only a remote participant is sharing. The demo simulates contacts and service replies. Test network behavior separately in the [local lab](../../infra/dev/README.md).
@@ -29,7 +29,7 @@ The demo starts on Home. Select Bia Santos to open a direct chat. Open a group o
 | `favorite` | Type a draft, change chats and resize the list. |
 | `rich-text`, `markdown` | Headings, quotes, table, code, selection, emojis, multiline previews and links. |
 | `links` | Open a Matrix link in the chat, paste it into an empty composer or use Ctrl+K. Repeat with an existing draft. |
-| `threads` | Open “Rooftop Crew” (“Turma da laje” in Portuguese). Try **Threads** and the **Participated** filter. Click a reply count, type a response, then switch between the discussion and the group. Check that each keeps its own input. |
+| `threads` | Open the “Rooftop Crew” group. Try **Threads** and the **Participated** filter. Click a reply count, type a response, then switch between the discussion and the group. Check that each keeps its own input. |
 | `typing` | Compare direct and group activity in the inbox with the indicator above the message field. |
 | `notes-locked` | Open **New chat → Message myself**. Verify the warning and use its button to move to an isolated conversation. Without this flag the action opens a normal notebook. |
 | `archived favorite`, `saved` | Check archives, favorites and privately saved messages. |

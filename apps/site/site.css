@@ -67,7 +67,7 @@ details[open] summary::after{content:"−"}
 details:first-child summary{padding-top:4px}
 details p{color:#c5cadc;padding:0 32px 25px 0;font-weight:500;line-height:1.7}
 footer{border-top:1px solid #41465a;gap:26px;padding:34px 0;flex-wrap:wrap}
-footer span{margin-right:auto;color:#b6bacb;font-size:14px}
+footer img{margin-right:auto}
 @media(max-width:1150px){
   .wrap{width:91%}
   .button:not(.small){font-size:14px;padding:0 16px;gap:8px;min-height:52px}
@@ -104,7 +104,7 @@ footer span{margin-right:auto;color:#b6bacb;font-size:14px}
   .benefits h3{margin:0 0 8px}
   .faq{grid-template-columns:minmax(0,1fr);gap:35px}
   footer{gap:18px;justify-content:center}
-  footer span{margin:0;width:100%;text-align:center;order:3}
+  footer img{margin:0}
   .switcher button{font-size:15px;padding:10px}
   figcaption{font-size:16px}
 }

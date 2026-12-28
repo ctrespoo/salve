@@ -36,11 +36,11 @@ if (browser && download && /^win/i.test(navigator.userAgentData?.platform || nav
   desktop.addEventListener('change', prioritize);
 }
 
-const localized = [...document.querySelectorAll('[data-en]')];
-const pictures = [...document.querySelectorAll('[data-alt]')];
-for (const el of localized) el.dataset.pt = el.textContent;
+const localized = [...document.querySelectorAll('[data-pt]')];
+const pictures = [...document.querySelectorAll('[data-alt-pt]')];
+for (const el of localized) el.dataset.en = el.textContent;
 for (const img of pictures) {
-  img.dataset.pt = img.alt;
+  img.dataset.en = img.alt;
   img.dataset.src = img.getAttribute('src');
   const source = img.parentElement.querySelector('source');
   if (source) source.dataset.src = source.getAttribute('srcset');
@@ -53,8 +53,8 @@ function language(english) {
     : (english ? 'Salve · Privacy and licenses' : 'Salve · Privacidade e licenças');
   for (const el of localized) el.textContent = english ? el.dataset.en : el.dataset.pt;
   for (const img of pictures) {
-    img.alt = english ? img.dataset.alt : img.dataset.pt;
-    const translated = src => english ? src.replace(/\.png$/, '-en.png') : src;
+    img.alt = english ? img.dataset.en : img.dataset.altPt;
+    const translated = src => english ? src : src.replace(/-en\.png$/, '.png');
     const source = img.parentElement.querySelector('source');
     if (source) source.srcset = translated(source.dataset.src);
     const url = translated(img.dataset.src);
@@ -74,7 +74,7 @@ let saved = null;
 try {
   saved = localStorage.getItem(languageKey()) || localStorage.getItem(preference);
 } catch { /* Storage is optional. */ }
-language(!/^pt(?:-|$)/i.test(saved || navigator.language || 'pt-BR'));
+language(!/^pt(?:-|$)/i.test(saved || navigator.language || 'en'));
 selector.hidden = false;
 selector.addEventListener('click', () => {
   language(document.documentElement.lang !== 'en');

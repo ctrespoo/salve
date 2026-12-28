@@ -1,6 +1,6 @@
 # Contributing to Salve
 
-You can write issues, pull requests and reviews in English or Brazilian Portuguese. New contributors can start by reproducing a bug in the offline demo, testing a narrow window or reviewing a [translation](docs/translations.md). Please follow the [code of conduct](CODE_OF_CONDUCT.md) and use the [security policy](SECURITY.md) for sensitive reports.
+Start by reproducing a bug in the offline demo, testing a narrow window or reviewing a [translation](docs/translations.md). Please follow the [code of conduct](CODE_OF_CONDUCT.md) and use the [security policy](SECURITY.md) for sensitive reports.
 
 ## Getting started
 
@@ -14,7 +14,7 @@ You can write issues, pull requests and reviews in English or Brazilian Portugue
 - Keep Matrix identifiers and SDK types behind the appropriate boundary. Validate untrusted data, preserve useful errors and keep device access explicit. Add no dependency on a Salve-operated service.
 - Reuse the palette, typography and components. Check both themes, wide and compact layouts, long display names and keyboard use. Use only fictional conversations when sharing screenshots.
 - Write new identifiers and technical explanations in English. Keep user-facing app strings in both built-in catalogs. See the [translator guide](docs/translations.md) for additional languages.
-- Prefer borrowed inputs and move owned values when possible. Avoid deep copies in audio and video loops. Explain each unsafe operation with a `// SAFETY:` comment. The [local Rust guide](.agents/skills/koten-rust/SKILL.md) expands on these conventions in Portuguese.
+- Prefer borrowed inputs and move owned values when possible. Avoid deep copies in audio and video loops. Explain each unsafe operation with a `// SAFETY:` comment. The [local Rust guide](.agents/skills/koten-rust/SKILL.md) expands on these conventions.
 - Include source and license information for new assets or dependencies. Keep generated files reproducible. Explain changes to checked-in Web bundles or vendored code.
 
 ## Before opening a pull request

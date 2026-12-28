@@ -4,7 +4,7 @@ If a bug might expose private messages, recovery keys, accounts, devices or the 
 
 Use [GitHub private vulnerability reporting](https://github.com/ctrespoo/salve/security/advisories/new) to send the report directly to the maintainers. If the private form is unavailable, open a public issue asking the maintainers for a private contact, without any details of the problem.
 
-Include the affected version or commit, platform, settings and provider capabilities, the expected behavior, the impact and the smallest safe reproduction using your own test accounts. An English or Portuguese report is welcome. Remove account names, access tokens, private keys, recovery codes, provider cookies and message contents. Never upload a data directory or an unedited log.
+Include the affected version or commit, platform, settings and provider capabilities, the expected behavior, the impact and the smallest safe reproduction using your own test accounts. Remove account names, access tokens, private keys, recovery codes, provider cookies and message contents. Never upload a data directory or an unedited log.
 
 ## Scope and handling
 

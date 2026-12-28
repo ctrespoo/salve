@@ -2,7 +2,7 @@
 
 Salve is a free, open-source Matrix client for everyday conversations and communities. A person should be able to start with one private chat, invite a few friends to a group, and later organize channels and join voice rooms with the same account. People who only use direct messages can ignore communities entirely.
 
-The reference experience is the familiarity of WhatsApp chats and Discord voice channels. Salve has its own identity, inspired by the rooftops, coast, gardens, colors and conversation of Brazil. Artwork and examples can be local to Brazil while navigation, names, typography and layouts should work across languages. The interface ships in Brazilian Portuguese and English. [New translations are welcome](translations.md).
+Keep the familiar rhythm of a direct chat and the drop-in nature of a voice channel. Let the illustrations, colors and sound cues give the interface its character. Check that navigation, typography and layouts work with longer labels and different writing systems. See the [design guide](../design/README.md) and [translation guide](translations.md).
 
 ## The experience to protect
 
@@ -34,7 +34,7 @@ The local integration suite uses disposable accounts, a controlled network and s
 3. Start a call from Windows and join from the Web. Test microphone, headphones, camera, late join, device switching, ending a call and leaving other participants connected.
 4. Share a moving game window with at least two viewers. Compare preview and remote readability. Check whether both hear speech and program audio, whether headphones change echo and how the preview behaves when hidden and restored.
 5. Stop and restart sharing, close the source window and interrupt the network. Check that capture never resumes unexpectedly. Exercise denial of capture permission.
-6. Repeat from different Brazilian residential and mobile networks. Record visible delay, freezes, intelligibility, frame rate, resolution and provider limits. Avoid publishing performance promises based on lab fixtures.
+6. Repeat from different residential and mobile networks. Record visible delay, freezes, intelligibility, frame rate, resolution and provider limits. Avoid publishing performance promises based on lab fixtures.
 7. Test an upgrade from a signed previous Windows build, opt-in tray behavior after reboot, browser storage on a dedicated HTTPS origin, narrow screens, keyboard navigation and both locales. Use accounts and machines reserved for testing.
 
 ## After desktop and Web

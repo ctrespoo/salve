@@ -1,5 +1,5 @@
 name: Feature or usability suggestion
-description: Suggest an improvement in English or Portuguese.
+description: Describe a feature or an interaction that could be improved.
 body:
   - type: textarea
     id: need

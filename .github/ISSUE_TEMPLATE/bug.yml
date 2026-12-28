@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a problem in Salve. English and Portuguese are welcome.
+description: Report a reproducible problem in Salve.
 title: "[Bug] "
 body:
   - type: markdown
