@@ -116,7 +116,12 @@ try {
     $env:SALVE_UPDATE_URL = "$feedUrl/"
     $env:SALVE_UPDATE_PUBKEY = (Get-Content -Raw -LiteralPath $public).Trim()
     Invoke-Checked { cargo build --locked --release -p salve-desktop }
-    Copy-Item -LiteralPath "$target/release/salve.exe" -Destination $app
+    $binary = Get-Item -LiteralPath "$target/release/salve.exe"
+    $details = $binary.VersionInfo
+    if ($details.ProductName -cne 'Salve' -or $details.ProductVersion -cne $version -or $details.FileVersion -cne $version) {
+        throw "The Windows application metadata does not match Salve $version."
+    }
+    Copy-Item -LiteralPath $binary.FullName -Destination $app
     Copy-Item -LiteralPath 'LICENSE','THIRD_PARTY.md','licenses/Rust.txt','design/fonts/OFL.txt','crates/salve-ui/EMOJIBASE-LICENSE','.tools/webrtc/LICENSE.md' -Destination "$app/licenses"
     Copy-Item -LiteralPath 'design/icons/LICENSE' -Destination "$app/licenses/Lucide.txt"
     Invoke-Checked { & $vpk pack --packId Salve --packVersion $version --packDir $app --mainExe salve.exe --packTitle Salve --packAuthors Salve --icon 'design/brand/salve.ico' --channel win --runtime win-x64 --outputDir $out }

@@ -26,7 +26,7 @@ On Windows x64 with the desktop prerequisites and the .NET SDK, run the followin
 ./scripts/release.ps1 -TestPackage
 ```
 
-This command generates disposable keys, runs checks, builds the Windows release, runs Velopack, signs the update feed and checks the signature, package size, hash and contents of the packaged executable and notices. Everything specific to this run stays under `target/pack-*/` (or `CARGO_TARGET_DIR`). This mode cannot upload or read release keys. Never distribute test packages. The optional `-SkipTests` flag speeds up repeated local checks. Draft uploads always run the checks.
+This command generates disposable keys, runs checks, builds the Windows release, runs Velopack, signs the update feed and checks the signature, package size, hash, Windows version information and contents of the packaged executable and notices. Everything specific to this run stays under `target/pack-*/` (or `CARGO_TARGET_DIR`). This mode cannot upload or read release keys. Never distribute test packages. The optional `-SkipTests` flag speeds up repeated local checks. Draft uploads always run the checks.
 
 ### Test the updater without installing Salve
 
