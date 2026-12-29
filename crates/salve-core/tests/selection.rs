@@ -48,7 +48,8 @@ fn forwards_in_display_order_and_reports_partial_delivery() {
     assert_eq!(report[0].positions, [1, 2, 3]);
     for dest in [&copy, &other] {
         see(&mut user, dest, "three");
-        let delivered = user.wait("only the three unique messages in timeline order", |s| {
+        // A confirmed local message can briefly trail one that already arrived from the server.
+        user.wait("only the three unique messages in timeline order", |s| {
             let text: Vec<_> = s
                 .messages(dest)
                 .filter_map(|m| match &m.body {
@@ -56,9 +57,8 @@ fn forwards_in_display_order_and_reports_partial_delivery() {
                     _ => None,
                 })
                 .collect();
-            (text.len() >= 3).then_some(text)
+            (text == ["one", "two", "three"]).then_some(())
         });
-        assert_eq!(delivered, ["one", "two", "three"]);
     }
     user.assert_one_reply_each();
 }
