@@ -305,18 +305,17 @@ mod tests {
         let meter = Meter::default();
         let (blocks, inputs) = mpsc::channel();
         let (reply, preview) = oneshot::channel();
-        for input in [Input::Block(vec![0.2; 48_000]), Input::Preview(reply), Input::Block(vec![0.2; 48_000])]
-        {
+        for input in [Input::Block(vec![0.2; 4_800]), Input::Preview(reply), Input::Block(vec![0.2; 4_800])] {
             blocks.send(input).unwrap();
         }
         drop(blocks);
         let whole = encode(inputs, 48_000, &meter, true).unwrap();
         let so_far = futures_util::FutureExt::now_or_never(preview).unwrap().unwrap().unwrap();
-        assert_eq!((so_far.samples, whole.samples), (48_000, 96_000));
+        assert_eq!((so_far.samples, whole.samples), (4_800, 9_600));
         assert!(crate::opus::is_ogg_opus(&so_far.bytes));
         assert!(so_far.bytes.len() < whole.bytes.len());
         let heard = crate::opus::OpusSource::new(so_far.bytes.into(), 0).unwrap().count();
-        assert!((47_000..=48_000).contains(&heard), "{heard}");
+        assert!((3_800..=4_800).contains(&heard), "{heard}");
     }
 
     #[test]

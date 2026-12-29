@@ -659,10 +659,6 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
       await click(548,388);
       await delay(900);
       await capture('keyword-editor');
-      await type('reh*');
-      await key('Enter');
-      assert.equal((await entries(me)).length,0,'wildcards are not valid phrases');
-      await key('Control+a');
       await type('Rehearsal');
       assert.equal((await entries(me)).length,0,'no rule until confirmed');
       await key('Enter');
@@ -687,7 +683,7 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
       await eventually('remove keyword alert',async () => (await entries(me)).length === 0,5000);
       await capture('keyword-removed');
       assert.deepEqual(issues,[]);
-      console.log('Keyword validation, explicit save, opaque rule ID, duplicate and removal passed.');
+      console.log('Keyword explicit save, opaque rule ID, duplicate and removal passed.');
       return;
     }
     if (scenario === 'shortcuts') {

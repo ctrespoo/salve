@@ -5,6 +5,7 @@ on:
     paths: &windows
       - '.github/workflows/ci.yml'
       - '.github/ci.toml'
+      - '.github/ci-tests.toml'
       - '.cargo/**'
       - 'Cargo.*'
       - 'rust-toolchain*'
@@ -67,6 +68,7 @@ jobs:
             run: cargo clippy --config .github/ci.toml --locked --workspace --all-targets -- -D warnings
           - check: tests
             webrtc: true
+            cache: v2
             run: ./scripts/test-ci.ps1
           - check: demo
             run: cargo --config .github/ci.toml test --locked --workspace --example demo --features salve-ui/driver
@@ -101,7 +103,8 @@ jobs:
         with:
           cache-bin: false
           # rust-cache already keys on the toolchain and dependency graph. Bump the
-          # version when changing the CI profile or the native WebRTC ABI.
-          key: v1-${{ matrix.check }}
+          # version when changing the CI profiles or the native WebRTC ABI. Changes that
+          # affect one job can bump only its `cache`.
+          key: ${{ matrix.cache || 'v1' }}-${{ matrix.check }}
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - run: ${{ matrix.run }}

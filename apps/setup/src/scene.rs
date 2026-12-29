@@ -247,19 +247,23 @@ mod tests {
             let mut scene = Scene::new(scale, portuguese, Phase::Installing).unwrap();
             for phase in PHASES {
                 scene.show(phase);
-                for line in phase.text(portuguese) {
-                    let size = if line == phase.text(portuguese)[0] { 17. } else { 14. };
-                    let width: f32 = line.chars().map(|c| scene.font.metrics(c, size).advance_width).sum();
-                    assert!(178. + width < WIDTH - 20., "{line}");
+                // Scaling does not change how the text fits.
+                if scale == 1. {
+                    for line in phase.text(portuguese) {
+                        let size = if line == phase.text(portuguese)[0] { 17. } else { 14. };
+                        let width: f32 =
+                            line.chars().map(|c| scene.font.metrics(c, size).advance_width).sum();
+                        assert!(178. + width < WIDTH - 20., "{line}");
+                    }
                 }
-                let first = scene.render(0., 0.2).clone();
                 let frame = scene.render(1.4, 0.6);
-                assert_ne!(first.data(), frame.data());
                 assert!(frame.pixels().iter().all(|pixel| pixel.alpha() == 255));
                 if let Some(output) = &output {
                     frame.save_png(output.join(format!("{phase:?}-{portuguese}-{scale}.png"))).unwrap();
                 }
             }
+            let first = scene.render(0., 0.6).clone();
+            assert_ne!(first.data(), scene.render(1.4, 0.6).data(), "the scene is not animated");
         }
     }
 }

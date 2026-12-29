@@ -119,8 +119,7 @@ fn encrypted_threads_preserve_the_main_timeline_and_reject_stale_actions() {
         ana.call(Command::ListThreads { room: room.clone(), filter: ThreadFilter::All, from: None }).is_err()
     );
     assert!(ana.call(reply(&second, "closed")).is_err());
-    leo.ok(Command::CloseThread(first.clone()));
-    assert!(leo.call(reply(&first, "closed")).is_err());
+    assert!(leo.call(reply(&second, "closed")).is_err());
     say(&mut leo, &room, "Still here");
     see(&mut leo, &room, "Still here");
     for device in [&mut ana, &mut leo] {

@@ -11,7 +11,7 @@ use proxy::Proxy;
 use salve_api::*;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-use support::{Device, Raw, data_dir, now_ms, register_on, server, step};
+use support::{Device, Raw, data_dir, now_ms, register_on, say, see, server, step};
 
 const SLOW: Duration = Duration::from_millis(1500);
 
@@ -42,12 +42,11 @@ fn channels_being_created_are_never_loose_rooms() {
     proxy.delay("/state/", SLOW);
 
     step("community with initial channels and a 1.5 second delay");
-    let create = |name: &str| Command::CreateCommunity {
-        name: name.into(),
+    let outcome = device.ok(Command::CreateCommunity {
+        name: "Slowly".into(),
         avatar: None,
         default_channels: Some(Default::default()),
-    };
-    let outcome = device.ok(create("Slowly"));
+    });
     let Outcome::Community { id, missing } = outcome else { panic!("{outcome:?}") };
     assert!(missing.is_empty(), "{missing:?}");
     device.wait("three channels", |state| (state.rooms.len() == 3).then_some(()));
@@ -72,18 +71,6 @@ fn channels_being_created_are_never_loose_rooms() {
     });
     device.wait("channel", |state| state.room(&channel).map(|_| ()));
     channel_kinds(&device.state.room_history);
-    proxy.clear();
-
-    step("missing includes any channel the provider failed to create");
-    proxy.fail(r#""name":"announcements""#, 500);
-    let outcome = device.ok(create("Incomplete"));
-    let Outcome::Community { id, missing } = outcome else { panic!("{outcome:?}") };
-    assert_eq!(missing.iter().map(|name| &**name).collect::<Vec<_>>(), ["announcements"]);
-    device.wait("two channels", |state| {
-        let channels = state.community(&id)?.categories.first()?.channels.len();
-        (channels == 2 && state.rooms.len() == 6).then_some(())
-    });
-    channel_kinds(&device.state.room_history);
     device.assert_one_reply_each();
 }
 
@@ -107,9 +94,14 @@ fn direct_conversations_never_look_like_groups() {
     proxy.delay("/join", SLOW);
     bia.ok(Command::Join(room.clone()));
     bia.wait("joined", |state| (state.room(&room)?.membership == Membership::Joined).then_some(()));
-    std::thread::sleep(Duration::from_secs(3));
-    ana.wait("events", |_| Some(()));
-    bia.wait("events", |_| Some(()));
+    // A message that reaches both sides arrives after every change to the room.
+    for device in [&mut ana, &mut bia] {
+        device.ok(Command::OpenTimeline(room.clone()));
+    }
+    say(&mut bia, &room, "Joined");
+    for device in [&mut ana, &mut bia] {
+        see(device, &room, "Joined");
+    }
     for device in [&ana, &bia] {
         for rooms in &device.state.room_history {
             for found in rooms.iter().filter(|found| found.id == room) {

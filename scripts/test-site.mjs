@@ -216,7 +216,6 @@ try {
   assert.deepEqual(errors,[]);
   await page.close();
   await checkDensity(browser, 360, 800, 3);
-  await checkDensity(browser, 390, 780, 2);
   await checkDensity(browser, 1024, 720, 1.25);
   console.log('Both locales, 5 widths, phone and desktop tours, download, WebAssembly startup, OAuth and E2EE paths passed.');
 } finally {

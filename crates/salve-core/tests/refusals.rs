@@ -455,7 +455,8 @@ fn a_provider_error_never_leaves_the_queue_stuck_in_silence() {
     proxy.fail_after("/send/", 500, SLOW);
     say(&mut device, &room, "persists");
     let failed = device.wait("failure", |state| state.text(&room, "persists").filter(unavailable));
-    let until = Instant::now() + Duration::from_secs(12);
+    // The queue resumes after five seconds. Watch it until the automatic retry is in flight.
+    let until = Instant::now() + Duration::from_secs(7);
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(200));
         let shown =

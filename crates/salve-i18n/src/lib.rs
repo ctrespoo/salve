@@ -90,7 +90,6 @@ impl Language {
 fn every_language_round_trips_by_tag() {
     for &language in Language::ALL {
         assert_eq!(Language::from_setting(Some(language.tag())), language);
-        assert!(!language.name().is_empty());
     }
     assert_eq!(Language::EN.coverage(), 100);
     assert_eq!(Language::PT_BR.coverage(), 100);

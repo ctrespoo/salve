@@ -108,6 +108,10 @@ impl Ctx {
             }
             if let Some(store) = store {
                 session::wipe_store(self, &store).await;
+                #[cfg(not(target_family = "wasm"))]
+                if !activated {
+                    self.sweep_store(store);
+                }
             }
         }
         self.signing_in.take();
@@ -116,6 +120,19 @@ impl Ctx {
             self.emit(Event::Session(SessionState::SignedOut { reason }));
         }
         result.map(|()| Outcome::Done)
+    }
+
+    /// A database call already running on a blocking thread outlives the canceled sign-in and can
+    /// recreate the directory. Every sign-in uses a new one, so removing it later is safe.
+    #[cfg(not(target_family = "wasm"))]
+    fn sweep_store(self: &Rc<Self>, store: session::StoreRef) {
+        let ctx = Rc::clone(self);
+        self.spawn(async move {
+            for _ in 0..STORE_SWEEPS {
+                sleep(STORE_SWEEP_INTERVAL).await;
+                session::wipe_store(&ctx, &store).await;
+            }
+        });
     }
 
     fn cancel_sign_in(&self) {
@@ -151,6 +168,12 @@ impl Drop for Reply {
 
 /// Shutdown request with a completion sender.
 pub(crate) type Quit = std::sync::mpsc::Sender<()>;
+
+/// Outlast interrupted database calls, including key derivation on a slow machine.
+#[cfg(not(target_family = "wasm"))]
+const STORE_SWEEPS: usize = 30;
+#[cfg(not(target_family = "wasm"))]
+const STORE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Give accepted commands time to reach the persistent send queue before shutdown.
 const SETTLE: Duration = Duration::from_millis(400);

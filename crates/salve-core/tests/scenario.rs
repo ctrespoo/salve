@@ -455,7 +455,6 @@ fn community_messages_media_moderation_and_recovery() {
     step("reopen without password and sign out");
     alice.assert_one_reply_each();
     drop(alice);
-    std::thread::sleep(std::time::Duration::from_secs(2));
     let mut alice = Device::start("alice (reopened)", &alice_dir);
     assert_eq!(alice.signed_in().user_id, alice_id);
     alice.wait("restored rooms", |state| {

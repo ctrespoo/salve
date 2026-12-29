@@ -63,7 +63,7 @@ cargo test --locked -p salve-ui --example demo --features driver
 cargo clippy --locked -p salve-web --target wasm32-unknown-unknown --features pages -- -D warnings
 ```
 
-After building the Pages bundle, check the landing page and WebAssembly startup using Edge and Node.js. The site checks include 1.25× desktop scaling, 2× and 3× phones, and rotation in both directions.
+After building the Pages bundle, check the landing page and WebAssembly startup using Edge and Node.js. The site checks include 1.25× desktop scaling, a 3× phone, and rotation in both directions.
 
 ```powershell
 npm ci --prefix crates/salve-calls/tests/interop
@@ -89,9 +89,9 @@ Pushes to the default branch and pull requests run checks based on the files tha
 | New or translated locale | [Translations](../.github/workflows/translations.yml) |
 | Reference catalog or catalog generator | Translations, Windows and Web |
 
-Windows CI uses [a test-only profile override](../.github/ci.toml) to skip dependency optimizations and debug symbols. To reproduce its tests, run `./scripts/test-ci.ps1`. It skips linking the integration suites where every test needs the lab. Clippy still compiles them. Normal local builds and release profiles keep their existing settings. The Windows checks run in parallel jobs, and each job caches its compiled dependencies separately. Only the default branch saves caches. Pull requests can restore them.
+Windows CI uses [a test-only profile override](../.github/ci.toml) to skip dependency optimizations and debug symbols. The test job adds [its own settings](../.github/ci-tests.toml) for a faster linker. To reproduce its tests, run `./scripts/test-ci.ps1`. It skips linking the integration suites where every test needs the lab. Clippy still compiles them. Normal local builds and release profiles keep their existing settings. The Windows checks run in parallel jobs, and each job caches its compiled dependencies separately. Only the default branch saves caches. Pull requests can restore them.
 
-The Web workflow runs lints and voice tests beside the bundle build and requires both before deploying. It also keeps a tested copy of the public browser client. When the build inputs match, it assembles the current site and runs the browser tests again without recompiling Rust. Keep the [input list](../.github/actions/web-client-key/action.yml) up to date with any new files the compiler or bundler reads. See [publishing](releases.md#publish-and-validate) before running the Web workflow manually.
+The Web workflow runs lints and voice tests beside the bundle build and requires both before deploying. Pull requests build the client [without link-time optimization](../.github/web-quick.toml), and pushes to the default branch build and test the optimized client that is published. It also keeps a tested copy of the public browser client. When the build inputs match, it assembles the current site and runs the browser tests again without recompiling Rust. Keep the [input list](../.github/actions/web-client-key/action.yml) up to date with any new files the compiler or bundler reads. See [publishing](releases.md#publish-and-validate) before running the Web workflow manually.
 
 ## Optional compiler cache
 
