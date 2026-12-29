@@ -1,6 +1,7 @@
 # Build the Web client for a pull request. Link-time optimization takes most of the release
 # build and only affects size and speed. Pushes to the default branch build and test the
-# optimized client, which is the only one that is published.
+# optimized client, which is the only one that is published. Rename the `web-quick` cache in
+# pages.yml when changing this profile.
 [profile.release]
 lto = false
 codegen-units = 16

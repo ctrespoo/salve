@@ -262,7 +262,7 @@ mod tests {
                     frame.save_png(output.join(format!("{phase:?}-{portuguese}-{scale}.png"))).unwrap();
                 }
             }
-            let first = scene.render(0., 0.2).clone();
+            let first = scene.render(0., 0.6).clone();
             assert_ne!(first.data(), scene.render(1.4, 0.6).data(), "the scene is not animated");
         }
     }
