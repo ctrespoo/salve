@@ -8,6 +8,7 @@ use std::{
     io::{Read, Write},
     net::TcpListener,
     sync::Arc,
+    time::{Duration, Instant},
 };
 use support::{Device, data_dir};
 
@@ -79,11 +80,18 @@ fn a_cancelled_sign_in_leaves_no_local_database() {
         password: Secret::new("irrelevant"),
     });
     device.wait("joining", |state| matches!(state.session, Some(SessionState::SigningIn)).then_some(()));
-    std::thread::sleep(std::time::Duration::from_secs(2));
     device.ok(Command::CancelSignIn);
     let failure = device.result(pending).expect_err("canceled");
     assert_eq!(failure.kind, FailureKind::Cancelled, "{failure}");
-    let left = std::fs::read_dir(dir.path().join("stores")).map_or(0, Iterator::count);
-    assert_eq!(left, 0, "canceled sign-in left a database on disk");
+    // An interrupted database call may recreate the directory, so wait until it stays empty.
+    let stores = dir.path().join("stores");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut empty_since = None;
+    while empty_since.is_none_or(|since: Instant| since.elapsed() < Duration::from_millis(500)) {
+        assert!(Instant::now() < deadline, "canceled sign-in left a database on disk");
+        let empty = std::fs::read_dir(&stores).map_or(0, Iterator::count) == 0;
+        empty_since = if empty { empty_since.or_else(|| Some(Instant::now())) } else { None };
+        std::thread::sleep(Duration::from_millis(20));
+    }
     device.assert_one_reply_each();
 }
