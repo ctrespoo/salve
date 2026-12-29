@@ -17,10 +17,9 @@ try {
     if (!$suites) { throw 'No integration tests found' }
     Write-Host "Integration tests: $($suites -join ', ')"
     $selected = $suites | ForEach-Object { '--test'; $_ }
-    cargo --config .github/ci.toml test --locked --workspace --lib --bins @selected
+    # The workspace has no runnable documentation tests, so `--doc` would only add compile time.
+    cargo --config .github/ci.toml --config .github/ci-tests.toml test --locked --workspace --lib --bins @selected
     if ($LASTEXITCODE) { throw 'Tests failed' }
-    cargo --config .github/ci.toml test --locked --workspace --doc
-    if ($LASTEXITCODE) { throw 'Documentation tests failed' }
 }
 finally {
     Pop-Location

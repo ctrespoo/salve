@@ -1,0 +1,19 @@
+# Settings for the Windows test job, on top of ci.toml. They stay apart so that changing
+# them does not invalidate the dependency caches of the other jobs.
+
+# Linking the test executables takes longer than compiling most of the crates.
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"
+
+# Unoptimized password hashing and software rendering dominate the tests that use them.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
+[profile.dev.package.tiny-skia]
+opt-level = 2
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 2

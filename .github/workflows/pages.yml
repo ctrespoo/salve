@@ -5,6 +5,7 @@ on:
     paths: &web
       - '.github/workflows/pages.yml'
       - '.github/actions/web-client-key/**'
+      - '.github/web-quick.toml'
       - '.cargo/**'
       - 'Cargo.*'
       - 'rust-toolchain*'
@@ -140,11 +141,14 @@ jobs:
         with:
           cache-bin: false
           cache-directories: .tools
+          shared-key: ${{ github.event_name == 'pull_request' && 'web-quick' || '' }}
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      # Pull requests skip link-time optimization, which takes most of the build. The
+      # default branch builds and tests the client that is published.
       - name: Build client and site
         if: steps.bundle.outputs.cache-hit != 'true'
         shell: pwsh
-        run: ./scripts/web.ps1 -Pages
+        run: ./scripts/web.ps1 -Pages -Quick:${{ github.event_name == 'pull_request' && '$true' || '$false' }}
       - name: Assemble site with tested client
         if: steps.bundle.outputs.cache-hit == 'true'
         shell: pwsh
@@ -171,6 +175,33 @@ jobs:
         with:
           path: dist/pages
           retention-days: 1
+
+  # Pull requests can only restore caches from the default branch, which never builds
+  # their variant of the client. Compile its dependencies here when they change.
+  quick-cache:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install Web toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+          rustup default stable
+      - id: rust
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          cache-directories: .tools
+          shared-key: web-quick
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - if: steps.rust.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/web.ps1 -Pages -Quick
 
   deploy:
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'release'

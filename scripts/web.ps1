@@ -1,7 +1,11 @@
 #Requires -Version 5.1
 # Bundle the landing page and Matrix client. No server or deployment credentials are needed.
 [CmdletBinding()]
-param([switch]$Pages)
+param(
+    [switch]$Pages,
+    # Skip link-time optimization. For checks only, never for a published client.
+    [switch]$Quick
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
@@ -11,7 +15,9 @@ try {
     $env:CARGO_PROFILE_RELEASE_STRIP = 'false'
     $features = @()
     if ($Pages) { $features = @('--features', 'pages') }
-    cargo build --locked --release -p salve-web --target wasm32-unknown-unknown @features
+    $config = @()
+    if ($Quick) { $config = @('--config', '.github/web-quick.toml') }
+    cargo @config build --locked --release -p salve-web --target wasm32-unknown-unknown @features
     if ($LASTEXITCODE) { throw 'Web build failed' }
 
     $target = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
