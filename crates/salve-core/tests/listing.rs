@@ -42,12 +42,11 @@ fn channels_being_created_are_never_loose_rooms() {
     proxy.delay("/state/", SLOW);
 
     step("community with initial channels and a 1.5 second delay");
-    let create = |name: &str| Command::CreateCommunity {
-        name: name.into(),
+    let outcome = device.ok(Command::CreateCommunity {
+        name: "Slowly".into(),
         avatar: None,
         default_channels: Some(Default::default()),
-    };
-    let outcome = device.ok(create("Slowly"));
+    });
     let Outcome::Community { id, missing } = outcome else { panic!("{outcome:?}") };
     assert!(missing.is_empty(), "{missing:?}");
     device.wait("three channels", |state| (state.rooms.len() == 3).then_some(()));
@@ -71,18 +70,6 @@ fn channels_being_created_are_never_loose_rooms() {
         access: Access::Community,
     });
     device.wait("channel", |state| state.room(&channel).map(|_| ()));
-    channel_kinds(&device.state.room_history);
-    proxy.clear();
-
-    step("missing includes any channel the provider failed to create");
-    proxy.fail(r#""name":"announcements""#, 500);
-    let outcome = device.ok(create("Incomplete"));
-    let Outcome::Community { id, missing } = outcome else { panic!("{outcome:?}") };
-    assert_eq!(missing.iter().map(|name| &**name).collect::<Vec<_>>(), ["announcements"]);
-    device.wait("two channels", |state| {
-        let channels = state.community(&id)?.categories.first()?.channels.len();
-        (channels == 2 && state.rooms.len() == 6).then_some(())
-    });
     channel_kinds(&device.state.room_history);
     device.assert_one_reply_each();
 }

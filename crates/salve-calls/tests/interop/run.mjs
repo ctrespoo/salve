@@ -216,7 +216,7 @@ try {
   check('Windows decrypts browser screen video after opting in', screen.count >= 1, screen);
   const screenAudio = await heard(3000);
   // Automated tab capture often returns silence. Check only the track in this scenario.
-  if (screenAudio.t550 > 0.004) check('tab audio reaches Windows', true, screenAudio);
+  if (screenAudio.t550 > 0.004) console.log(`${stamp()} tab audio reaches Windows: ${JSON.stringify(screenAudio)}`);
   else console.log(`${stamp()} INCONCLUSIVE browser tab audio on Windows (automated capture returned silence) ${JSON.stringify(screenAudio)}`);
   check('Windows receives the screen audio track announcement', since(0, /TrackPublished .*source: ScreenAudio/).length > 0, last(/source: ScreenAudio/));
   await send('sharevolume web 0', 1500);

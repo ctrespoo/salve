@@ -57,7 +57,7 @@ Run `node scripts/test-client.mjs --all` to include every scenario, including bo
 | `--back-only` | Use browser Back from a menu and a conversation, restore a draft, check read receipts and return to the landing page. |
 | `--appearance-only` | Change theme and chat colors in a narrow window and reload the client. |
 | `--finder-only` | Search across two rooms and filter saved messages. Check that queries stay local and unopened conversations stay unread. |
-| `--keywords-only` | Add, reopen and remove a keyword rule. Confirm invalid phrases, duplicates and other accounts remain unaffected. |
+| `--keywords-only` | Add, reopen and remove a keyword rule. Confirm that an unsaved phrase, duplicates and other accounts have no effect. |
 | `--nickname-only` | Publish a group nickname, read the membership from a different account and restore the public name. |
 | `--record-only` | Resolve a delayed microphone grant after leaving and reopening the same conversation. Check cancellation and explicit resume. |
 | `--playback-only` | Play a real Ogg/Opus note recorded with a fake microphone. Check pause, speed, resume, return to the message and cleanup. |

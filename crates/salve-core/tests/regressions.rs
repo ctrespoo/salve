@@ -72,7 +72,7 @@ fn a_channel_that_fails_is_reported_and_leaves_no_nameless_room() {
     proxy.fail(r#""name":"announcements""#, 403);
     let outcome = ana.ok(command);
     let Outcome::Community { id: club, missing } = outcome else { panic!("{outcome:?}") };
-    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing.iter().map(|name| &**name).collect::<Vec<_>>(), ["announcements"]);
     pause(3);
     ana.wait("nothing", |_| Some(()));
     assert_eq!(channel_names(&ana, &club).len(), 2);
