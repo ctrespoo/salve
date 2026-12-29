@@ -73,13 +73,15 @@ try {
       gain.gain.value = 0;
       await wait(() => activity().at(-1)?.active === false);
       const release = activity().at(-1).at - quiet;
+      const again = performance.now();
       gain.gain.value = 0.04;
       await wait(() => activity().at(-1)?.active === true);
+      const attacks = [attack, activity().at(-1).at - again];
       const edges = activity().map(v => v.active);
       bridge.setMicrophone(false);
       bridge.setMicrophoneProcessing(false,false);
       await sleep(210);
-      return {attack,release,edges,captures,changes,published,state:track.readyState,
+      return {attacks,release,edges,captures,changes,published,state:track.readyState,
         last:activity().at(-1).active, problems:events.filter(event=>event.type==='problem')};
     } finally {
       bridge.close();
@@ -99,10 +101,11 @@ try {
   assert.deepEqual(result.edges,[false,true,false,true]);
   assert.equal(result.state,'ended');
   assert.equal(result.last,null);
-  // Leave scheduling headroom for a shared CI runner.
-  assert(result.attack >= 0 && result.attack < 300, 'speech onset took '+result.attack+' ms');
+  // A busy machine can delay one onset. A slow detector delays both.
+  const attack = Math.min(...result.attacks);
+  assert(attack >= 0 && attack < 300, 'speech onset took '+result.attacks.join(' and ')+' ms');
   assert(result.release >= 120 && result.release < 650, 'silence took '+result.release+' ms');
-  console.log('Local speech onset '+Math.round(result.attack)+' ms, release '+Math.round(result.release)+' ms. Filter change and mute passed without an SFU.');
+  console.log('Local speech onset '+Math.round(attack)+' ms, release '+Math.round(result.release)+' ms. Filter change and mute passed without an SFU.');
 } finally {
   await browser?.close();
   server.close();
