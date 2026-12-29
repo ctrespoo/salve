@@ -33,7 +33,7 @@ impl Salve {
         let action = self.hit(
             format!("contact-{key}"),
             format!("{} · {} · {id}", self.t.open_profile, person.name),
-            show(Dialog::Person(person.clone())),
+            show(Dialog::Person(person.clone(), None)),
         );
         let width = if small { (self.width - 132.).clamp(155., 212.) } else { 264. };
         div().max_w_full().child(

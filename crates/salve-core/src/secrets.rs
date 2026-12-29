@@ -25,6 +25,14 @@ impl DpapiSecrets {
         Self { dir: dir.into() }
     }
 
+    pub(crate) fn protect(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi::transform(bytes, true).ok_or_else(|| "DPAPI encryption failed".to_owned())
+    }
+
+    pub(crate) fn unprotect(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        dpapi::transform(bytes, false).ok_or_else(|| "DPAPI decryption failed".to_owned())
+    }
+
     fn path(&self, key: &str) -> std::path::PathBuf {
         self.dir.join(format!("{key}.dpapi"))
     }
@@ -38,7 +46,7 @@ impl SecretStore for DpapiSecrets {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
-        let plain = dpapi::transform(&sealed, false).ok_or_else(|| "DPAPI decryption failed".to_owned())?;
+        let plain = Self::unprotect(&sealed)?;
         String::from_utf8(plain).map(Some).map_err(|error| error.to_string())
     }
 
@@ -50,8 +58,7 @@ impl SecretStore for DpapiSecrets {
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        let sealed =
-            dpapi::transform(value.as_bytes(), true).ok_or_else(|| "DPAPI encryption failed".to_owned())?;
+        let sealed = Self::protect(value.as_bytes())?;
         std::fs::create_dir_all(&self.dir).map_err(|error| error.to_string())?;
         let path = self.path(key);
         let partial = path.with_extension("tmp");

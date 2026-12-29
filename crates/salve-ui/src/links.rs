@@ -172,7 +172,7 @@ impl Salve {
 
     pub(super) fn visit_link(&mut self, url: &str, w: &mut Window, cx: &mut Cx) -> bool {
         if let Some(id) = profile_id(url) {
-            self.show(Dialog::Person(self.contact_person(&id)), w, cx);
+            self.show(Dialog::Person(self.contact_person(&id), None), w, cx);
             return true;
         }
         let Some((link, converted)) = resolve_room(self.web_client.as_deref(), url) else { return false };

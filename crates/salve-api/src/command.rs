@@ -30,6 +30,12 @@ pub enum Command {
     SignOut,
     /// Apply local privacy settings immediately, including during background sync.
     SetChatPrivacy(ChatPrivacy),
+    SetSocialSharing(SocialSharing),
+    /// Empty targets stop renewals. Background devices also stop responding.
+    SocialFocus {
+        foreground: bool,
+        targets: Arc<[SocialTarget]>,
+    },
     /// Remember the availability on this installation. The status message
     /// belongs to the current Matrix presence, not the saved profile.
     SetPresence {
@@ -40,8 +46,19 @@ pub enum Command {
     SetDisplayName(Arc<str>),
     /// Fetch this account's decorations only when editing the public profile.
     LoadProfileStyle,
-    /// A blank bio and automatic cover remove the extension.
+    /// Public edits never fall back to a different audience.
     SetProfileStyle(ProfileStyle),
+    LoadDeviceStyle,
+    SetDeviceStyle(ProfileStyle),
+    /// Upload only after explaining that the underlying media can be redistributed.
+    UploadProfileImage {
+        slot: ProfileSlot,
+        file: Upload,
+    },
+    LoadProfileImage {
+        slot: ProfileSlot,
+        id: ProfileMediaId,
+    },
     SetAvatar(Option<Upload>),
     RenameDevice {
         device: DeviceId,
@@ -211,6 +228,13 @@ pub enum Command {
     LoadProfile(UserId),
     /// Subscribe to `Event::Members` for this room.
     WatchMembers(RoomId),
+    /// Only the currently visible community card. None releases the subscription.
+    WatchRecognition(Option<CommunityMember>),
+    UpdateRecognition {
+        member: CommunityMember,
+        expected: Arc<Recognition>,
+        change: RecognitionChange,
+    },
     UnwatchMembers(RoomId),
     SetRole {
         room: RoomId,

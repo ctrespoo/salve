@@ -11,18 +11,28 @@ use futures_util::StreamExt;
 use matrix_sdk::ruma::{
     OwnedUserId,
     events::{GlobalAccountDataEvent, macros::EventContent},
+    serde::Raw,
 };
 use salve_api::{Event, Failure, FailureKind, Outcome, UserId};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, rc::Rc};
 
-const CAPACITY: usize = 200;
+pub(crate) const CAPACITY: usize = 200;
 
 #[derive(Clone, Default, Serialize, Deserialize, EventContent)]
 #[ruma_event(type = "io.github.ctrespoo.salve.contacts", kind = GlobalAccountData)]
 #[serde(deny_unknown_fields)]
 struct ContactsEventContent {
     users: BTreeSet<OwnedUserId>,
+}
+
+// Observe even an unknown schema. A typed handler alone would silently skip it
+// and let a superseded list continue to authorize encrypted replies.
+#[derive(Clone, Serialize, Deserialize, EventContent)]
+#[ruma_event(type = "io.github.ctrespoo.salve.contacts", kind = GlobalAccountData)]
+#[serde(transparent)]
+struct ContactUpdateEventContent {
+    data: Raw<ContactsEventContent>,
 }
 
 impl ContactsEventContent {
@@ -48,12 +58,13 @@ impl ContactsEventContent {
             .take(CAPACITY)
             .map(|user| UserId::new(user.as_str()))
             .collect();
+        session.social.contacts(&self.users);
         session.emit(Event::Contacts(ids));
     }
 }
 
 pub(crate) async fn watch(ctx: &Ctx, session: &Rc<Session>) {
-    let observer = session.client.observe_events::<GlobalAccountDataEvent<ContactsEventContent>, ()>();
+    let observer = session.client.observe_events::<GlobalAccountDataEvent<ContactUpdateEventContent>, ()>();
     let mut changes = observer.subscribe();
     if let Ok(Some(raw)) = session.client.account().account_data::<ContactsEventContent>().await
         && let Ok(list) = raw.deserialize()
@@ -64,7 +75,14 @@ pub(crate) async fn watch(ctx: &Ctx, session: &Rc<Session>) {
     session.spawn(ctx, async move {
         let _guard = observer;
         while let Some((event, ())) = changes.next().await {
-            event.content.publish(&owner);
+            match event.content.data.deserialize() {
+                Ok(list) => list.publish(&owner),
+                Err(_) => {
+                    // Preserve the last readable address book for display only.
+                    owner.social.invalidate();
+                    owner.social.contacts(&BTreeSet::new());
+                }
+            }
         }
     });
 }
@@ -86,10 +104,9 @@ impl Session {
             None => ContactsEventContent::default(),
         };
         if list.update(user, saved)? {
-            self.client.account().set_account_data(list).await.map_err(error::sdk)?;
-        } else {
-            list.publish(self);
+            self.client.account().set_account_data(list.clone()).await.map_err(error::sdk)?;
         }
+        list.publish(self);
         Ok(Outcome::Done)
     }
 }

@@ -6,6 +6,8 @@ pub(super) enum Pick {
     Sticker(RoomId),
     Room(RoomId),
     Avatar,
+    Badge(Rc<()>),
+    Profile(ProfileSlot),
     Community,
 }
 pub(super) fn file_size(bytes: u64) -> String {
@@ -362,6 +364,8 @@ impl Salve {
     pub(super) fn pick(&self, kind: Pick, cx: &mut Cx) {
         let filter = match kind {
             Pick::Attachment(filter) => filter,
+            Pick::Profile(slot) => FileFilter::Profile(slot),
+            Pick::Badge(_) => FileFilter::Badge,
             Pick::Avatar | Pick::Room(_) | Pick::Sticker(_) | Pick::Community => FileFilter::Images,
         };
         let session = self.desk.session();
@@ -388,7 +392,16 @@ impl Salve {
                                         s.form.remove_photo = false;
                                     }
                                 }
+                                Pick::Badge(token) => s.prepare_badge(token, file, cx),
                                 Pick::Avatar => s.send(Command::SetAvatar(Some(file))),
+                                Pick::Profile(slot) => {
+                                    if s.page == Page::Settings(Tab::Profile)
+                                        && s.dialog.is_none()
+                                        && !s.profile_busy()
+                                    {
+                                        s.send(Command::UploadProfileImage { slot, file });
+                                    }
+                                }
                                 Pick::Sticker(id) => {
                                     if matches!(&s.dialog,Some(Dialog::Stickers(room)) if id==*room) {
                                         s.replace_preview(&file, cx);
@@ -407,7 +420,10 @@ impl Salve {
                             }
                         }
                     }
-                    Err(e) => s.error = Some(e.kind),
+                    Err(e) => match kind {
+                        Pick::Badge(token) => s.badge_pick_failed(&token),
+                        _ => s.error = Some(e.kind),
+                    },
                 }
                 cx.notify()
             });
@@ -415,7 +431,7 @@ impl Salve {
         .detach()
     }
     /// Swap the image shown by the open form for the picked file.
-    fn replace_preview(&mut self, file: &Upload, cx: &mut App) {
+    pub(super) fn replace_preview(&mut self, file: &Upload, cx: &mut App) {
         self.drop_preview(cx);
         self.form.preview = ImageFormat::from_mime_type(&file.mime)
             .map(|format| Arc::new(Image::from_bytes(format, file.bytes.to_vec())));
@@ -660,6 +676,18 @@ impl Salve {
             })
             .child(body)
     }
+    fn pane_button(&self, pane: Pane, ic: &str, name: &'static str) -> Button {
+        let selected = self.desk.pane == Some(pane);
+        self.selectable(format!("panel-open-{ic}"), name, selected, move |s, w, cx| {
+            s.toggle_pane(pane, w, cx)
+        })
+        .justify_center()
+        .flex_none()
+        .size(px(40.))
+        .child(icon(ic, 20., if selected { self.p.accent } else { self.p.sub }))
+        .when(self.dialog.is_none(), |d| self.with_tip(d, name.into()))
+    }
+
     pub(super) fn conversation(&self, side: bool, cx: &App) -> Div {
         if !side
             && let Some(id) = self.joining().or_else(|| {
@@ -868,7 +896,7 @@ impl Salve {
                                 |d, with| {
                                     d.cursor_pointer().on_mouse_down(
                                         gpui_kit::MouseButton::Left,
-                                        context_menu(self.weak.clone(), Dialog::Person(with.clone())),
+                                        context_menu(self.weak.clone(), Dialog::Person(with.clone(), None)),
                                     )
                                 },
                             ),
@@ -901,7 +929,8 @@ impl Salve {
             } else if let RoomKind::Notes { isolated: true } = r.kind {
                 title = title.child(self.hint(t.notes_subtitle).truncate())
             } else if let RoomKind::Direct { with, presence, status } = &r.kind {
-                if let Some((state, color)) = self.presence_style(*presence) {
+                if let Some((state, color)) = self.presence_style(self.contact_presence(&with.id, *presence))
+                {
                     title = title.child(
                         row()
                             .gap_2()
@@ -909,7 +938,7 @@ impl Salve {
                             .cursor_pointer()
                             .on_mouse_down(
                                 gpui_kit::MouseButton::Left,
-                                context_menu(self.weak.clone(), Dialog::Person(with.clone())),
+                                context_menu(self.weak.clone(), Dialog::Person(with.clone(), None)),
                             )
                             .child(presence_label(state, color).flex_none())
                             .when_some(status.as_deref().filter(|_| !tight), |d, message| {
@@ -923,11 +952,7 @@ impl Salve {
             head = head.child(title);
         }
         if !side && !tight && matches!(r.kind, RoomKind::Group | RoomKind::Text | RoomKind::Announcements) {
-            head = head.child(
-                self.tool("messages-square", t.threads, |s, w, cx| s.toggle_pane(Pane::Threads, w, cx))
-                    .id("panel-open-threads")
-                    .size(px(40.)),
-            );
+            head = head.child(self.pane_button(Pane::Threads, "messages-square", t.threads));
         }
         if !side
             && !compact_tools
@@ -958,12 +983,7 @@ impl Salve {
                 if pane == Pane::Members && direct {
                     continue;
                 }
-                head = head.child(
-                    self.tool(ic, name, move |s, w, cx| s.toggle_pane(pane, w, cx))
-                        .when(self.desk.pane == Some(pane), |d| selected_button(d, p))
-                        .id(format!("panel-open-{ic}"))
-                        .size(px(if tight { 32. } else { 40. })),
-                )
+                head = head.child(self.pane_button(pane, ic, name).size(px(if tight { 32. } else { 40. })))
             }
         }
         head = head.child(self.tool("ellipsis", t.more, show(Dialog::Room(id.clone()))));

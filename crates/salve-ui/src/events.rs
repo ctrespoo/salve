@@ -243,6 +243,12 @@ impl Salve {
                 }
             }
             Event::OwnPresence(own) => self.desk.presence = Some(own),
+            Event::SocialSharing(settings) => {
+                self.desk.sharing = settings;
+                self.desk.interest = profile::Interest::default();
+            }
+            Event::ContactSignals(signals) => self.desk.signals = signals,
+            Event::Recognition { member, value } => self.received_recognition(&member, value),
             Event::Connection(v) => {
                 if matches!(v, Connection::Online | Connection::Offline) {
                     self.desk.network_until = 0;
@@ -270,6 +276,7 @@ impl Salve {
                 }
             }
             Event::Rooms(mut rooms) => {
+                self.desk.interest.refresh();
                 // The m.direct link may arrive in a later sync after accepting the invitation.
                 for old in self.rooms.iter().filter(|r| {
                     matches!(r.kind, RoomKind::Direct { .. })
@@ -310,6 +317,32 @@ impl Salve {
                     && self.page == Page::Chat
                 {
                     self.drawer = true;
+                }
+                // Keep an open card in sync with native DM observations after
+                // a supplemental signal expires. Unrelated room activity must
+                // not replace a more recent, direct profile lookup.
+                if let Some(profile) = &mut self.desk.profile
+                    && !profile.ignored
+                {
+                    let direct = |rooms: &[Arc<Room>]| {
+                        rooms.iter().find_map(|r| {
+                            if r.membership == Membership::Joined
+                                && let RoomKind::Direct { with, presence, status } = &r.kind
+                                && with.id == profile.person.id
+                            {
+                                Some((*presence, status.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    let next = direct(&rooms);
+                    if next != direct(&self.rooms)
+                        && let Some((presence, status)) = next
+                    {
+                        profile.presence = presence;
+                        profile.status = status;
+                    }
                 }
                 self.alerts.update_unread(&rooms);
                 self.rooms = rooms;
@@ -568,6 +601,18 @@ impl Salve {
                 self.refresh_contacts()
             }
             Event::Ignored(list) => {
+                if !list.is_empty() {
+                    self.desk.appearances.forget(&list);
+                    self.desk.art.clear(cx);
+                }
+                if let Some(profile) = &mut self.desk.profile
+                    && list.iter().any(|p| p.id == profile.person.id)
+                {
+                    profile.ignored = true;
+                    profile.presence = Presence::Unknown;
+                    profile.status = None;
+                    self.desk.interest.refresh();
+                }
                 self.desk.ignored = list;
                 self.form.finder.retain_visible(&self.rooms, &self.desk.ignored);
                 self.validate_playback(None);
@@ -745,6 +790,7 @@ impl Salve {
                         Pending::RoomDirectory => {
                             self.directory_failed(f.kind, w, cx);
                         }
+                        Pending::ProfileImage(slot, id) => self.desk.art.finish(slot, &id, None),
                         Pending::Media(id) => self.media.fail(id),
                         Pending::Listen => {
                             self.stop_playback();
@@ -881,6 +927,7 @@ impl Salve {
         self.ringing();
         self.stop_playback();
         self.cancel_recorder();
+        self.desk.art.clear(cx);
         self.desk = Desk::new(&*self.platform);
         self.media.clear(cx);
         self.compose = Compose::New;
@@ -985,27 +1032,25 @@ impl Salve {
                     self.desk.busy = false;
                 }
             }
-            Outcome::ProfileStyle(style) => {
-                match (&mut self.desk.profile_editor, style) {
-                    (profile::Editor::Editing { original, .. }, Some(saved))
-                        if matches!(op, Pending::SaveStyle) =>
-                    {
-                        // Do not replace text typed while the save was in flight.
-                        *original = saved;
-                    }
-                    (_, Some(original)) => {
-                        self.set(Field::Bio, &original.bio, w, cx);
-                        self.desk.profile_editor =
-                            profile::Editor::Editing { cover: original.cover, original };
-                    }
-                    (_, None) => self.desk.profile_editor = profile::Editor::Unavailable,
+            Outcome::ProfileUpload { slot, id } => self.uploaded_art(slot, id),
+            Outcome::ProfileFrames(frames) => {
+                if let Pending::ProfileImage(slot, id) = op {
+                    self.desk.art.finish(slot, &id, Some(frames));
                 }
             }
+            Outcome::ProfileStyle(None) => self.send(Command::LoadDeviceStyle),
+            Outcome::ProfileStyle(Some(style)) => {
+                self.received_style(style, false, matches!(op, Pending::SaveStyle), w, cx)
+            }
+            Outcome::DeviceStyle(style) => {
+                self.received_style(style, true, matches!(op, Pending::SaveStyle), w, cx)
+            }
             Outcome::Profile(p) => {
-                if matches!(&self.dialog,Some(Dialog::Person(v)) if v.id==p.person.id)
+                if matches!(&self.dialog,Some(Dialog::Person(v, _)) if v.id==p.person.id)
                     && matches!(op,Pending::Profile(id) if id==p.person.id)
                 {
-                    self.desk.profile = Some(p)
+                    self.desk.interest.refresh();
+                    self.receive_profile(p)
                 }
             }
             Outcome::Link(url) if matches!(op, Pending::CopyLink) => self.copy_text(url.to_string(), cx),
@@ -1208,6 +1253,7 @@ impl Salve {
             RateLimited { retry_after_secs: None } => t.wait,
             PresenceUnconfirmed => t.presence_unconfirmed,
             InvalidSticker => t.sticker_unavailable,
+            InvalidProfileImage => t.profile_media_invalid,
             PermissionDenied => t.denied,
             SpaceChanged => t.space_changed,
             SpaceMoveIncomplete => t.space_move_incomplete,

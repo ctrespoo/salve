@@ -26,13 +26,17 @@ fn blocking<T: Send + 'static>(
     })
 }
 
-fn read<'a>(paths: impl ExactSizeIterator<Item = &'a Path>) -> Result<Vec<Upload>, Failure> {
+fn read<'a>(
+    paths: impl ExactSizeIterator<Item = &'a Path>,
+    filter: FileFilter,
+) -> Result<Vec<Upload>, Failure> {
     let storage = |error: std::io::Error| Failure::new(FailureKind::Storage, error.to_string());
     let over_limit = |kind| Failure::new(kind, "Files exceed the draft limit");
     let mut budget = AttachmentBudget::new(PlatformKind::Windows);
     if paths.len() > AttachmentBudget::MAX_FILES {
         return Err(over_limit(budget.exceeded()));
     }
+    let image_limit = filter.image_limit();
     let mut uploads = Vec::with_capacity(paths.len());
     for path in paths {
         let file = fs::File::open(path).map_err(storage)?;
@@ -40,12 +44,19 @@ fn read<'a>(paths: impl ExactSizeIterator<Item = &'a Path>) -> Result<Vec<Upload
         if !metadata.is_file() {
             return Err(Failure::new(FailureKind::Storage, "Select a regular file"));
         }
+        let limit = image_limit.map_or(budget.remaining(), |bytes| bytes as u64);
+        if image_limit.is_some() && metadata.len() > limit {
+            return Err(over_limit(FailureKind::InvalidProfileImage));
+        }
         if metadata.len() > budget.remaining() {
             return Err(over_limit(budget.exceeded()));
         }
         // The file can grow between the metadata query and the last read.
         let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(budget.remaining() + 1).read_to_end(&mut bytes).map_err(storage)?;
+        file.take(limit + 1).read_to_end(&mut bytes).map_err(storage)?;
+        if image_limit.is_some() && bytes.len() as u64 > limit {
+            return Err(over_limit(FailureKind::InvalidProfileImage));
+        }
         budget.include(bytes.len() as u64).map_err(over_limit)?;
         uploads.push(Upload {
             file_name: path.file_name().map(|name| name.to_string_lossy()).unwrap_or_default().into(),
@@ -58,7 +69,7 @@ fn read<'a>(paths: impl ExactSizeIterator<Item = &'a Path>) -> Result<Vec<Upload
 
 /// Files with known paths, including files dropped on the window.
 pub fn read_all(paths: Vec<PathBuf>) -> LocalFuture<Result<Vec<Upload>, Failure>> {
-    blocking(move || read(paths.iter().map(PathBuf::as_path)))
+    blocking(move || read(paths.iter().map(PathBuf::as_path), FileFilter::Any))
 }
 
 pub fn pick(
@@ -74,6 +85,11 @@ pub fn pick(
     dialog = match filter {
         FileFilter::Any => dialog,
         FileFilter::Images | FileFilter::Camera => dialog.add_filter("PNG, JPG, GIF, WebP", mime::IMAGES),
+        FileFilter::Badge => dialog.add_filter("PNG, JPG", &["png", "jpg", "jpeg"]),
+        FileFilter::Profile(salve_api::ProfileSlot::AvatarGif) => dialog.add_filter("GIF", &["gif"]),
+        FileFilter::Profile(salve_api::ProfileSlot::Banner) => {
+            dialog.add_filter("PNG, JPG, GIF", &["png", "jpg", "jpeg", "gif"])
+        }
         FileFilter::ImagesAndVideos => {
             let extensions: Vec<&str> = mime::IMAGES.iter().chain(mime::VIDEOS).copied().collect();
             dialog.add_filter("PNG, JPG, MP4, WebM", &extensions)
@@ -89,7 +105,7 @@ pub fn pick(
     };
     Box::pin(async move {
         let chosen = chosen.await;
-        blocking(move || read(chosen.iter().map(|file| file.path()))).await
+        blocking(move || read(chosen.iter().map(|file| file.path()), filter)).await
     })
 }
 

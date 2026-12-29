@@ -73,7 +73,7 @@ node scripts/test-voice.mjs
 
 Run `node scripts/test-offline.mjs` on either Web build to exercise offline startup, cache isolation and staged updates under a project subpath. With the [local lab](../infra/dev/README.md) and a development build, `node scripts/test-client.mjs --devices-only` creates and revokes a disposable session. Use `--touch-only` to check sign-in, long presses, scrolling, swipe replies and draft restoration at 2× density. Use `--filters-only` to check the microphone preferences and a voice note after a reload, `--talk-only` to test push to talk, `--offline-only` to exercise an authenticated page across a simulated network loss, or `--all` to run the full browser suite.
 
-The [isolated Windows test](../infra/dev/README.md#isolated-windows-ui) runs the native binary twice and checks sign-in, read receipts, messages and a restored draft against the same lab.
+The [isolated Windows test](../infra/dev/README.md#isolated-windows-ui) runs the native binary twice and checks sign-in, read receipts, messages and a restored draft against the same lab. Add `--profile` to `node scripts/test-desktop.mjs` to check the profile editor and Busy. Run `node scripts/test-community.mjs` with the same driver to exercise the Windows channel panels, tag confirmation and the bird shortcut back to direct chats. Use `node scripts/test-client.mjs --profile-only` for the browser editor and `--recognition-only` for the difference between a community card and a global link. The [profile and presence checks](profile-presence-validation.md) use a separate loopback provider for optional features, device trust and traffic measurements.
 
 Set `SALVE_SCREENSHOTS=1` to capture the test pages under `target`. Set `BROWSER_CHANNEL` to an installed Playwright Chromium channel if needed. Use [the lab guide](../infra/dev/README.md) to test messages, OAuth, recovery, calls and screen sharing. It also describes how to run the actual WebAssembly client with synthetic microphone input and phone-sized touch interactions against disposable Matrix accounts. Some tests deliberately need a real Windows desktop or media devices. Select them individually.
 
@@ -104,7 +104,9 @@ cargo build --locked -p salve-desktop
 sccache --show-stats
 ```
 
-Unset the wrapper with `Remove-Item Env:RUSTC_WRAPPER` if your environment cannot start the local cache daemon. Cache settings are local to each contributor.
+Cache settings are local to each contributor. On Windows, if Cargo repeats a connection error for `sccache ... rustc.exe -vV`, check `sccache --show-stats` and run `sccache (rustup which rustc) -vV` from the same terminal. If either fails, restore access to the local daemon first.
+
+If both checks succeed and Cargo still repeats the old failure, close active builds and remove only the cached compiler probe with `Remove-Item -LiteralPath .\target\.rustc_info.json` in the workspace root. Use the configured target directory if you changed it. Retry `cargo run --locked -p salve-desktop`. Cargo regenerates the compiler metadata while keeping the compiled dependencies and sccache enabled.
 
 ## Related guides
 

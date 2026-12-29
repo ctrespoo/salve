@@ -24,12 +24,15 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         SetPinned { .. } => t.pinning_now,
         Forward { .. } => t.forwarding_now,
         EnableEncryption(_) => t.securing_now,
-        SetAvatar(_) | SetRoomAvatar { .. } => t.photo_now,
+        SetAvatar(_) | SetRoomAvatar { .. } | UploadProfileImage { .. } => t.photo_now,
         SetRole { .. } | Kick { .. } | Ban { .. } | Unban { .. } => t.moderation_now,
         KeywordAlerts(KeywordChange::Inspect) => t.loading,
         KeywordAlerts(KeywordChange::Add(_) | KeywordChange::Remove(_)) => t.saving_changes,
         SetDisplayName(_)
+        | UpdateRecognition { .. }
         | SetProfileStyle(_)
+        | SetDeviceStyle(_)
+        | SetSocialSharing(_)
         | SetPresence { .. }
         | RenameDevice { .. }
         | UpdateRoom { .. }
@@ -56,9 +59,7 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         | FocusLatest(_)
         | Watch(_)
         | StopWatching
-        | LoadActivity { .. }
-        | LoadProfileStyle
-        | LoadProfile(_) => t.loading,
+        | LoadActivity { .. } => t.loading,
         Report { .. }
         | DiscardFailed { .. }
         | StartVerification { .. }
@@ -82,6 +83,12 @@ fn activity(cmd: &Command, t: &Texts) -> Option<&'static str> {
         | Register { .. }
         | CancelSignIn
         | DiscoverProvider { .. }
+        | SocialFocus { .. }
+        | LoadProfileStyle
+        | LoadDeviceStyle
+        | LoadProfile(_)
+        | LoadProfileImage { .. }
+        | WatchRecognition(_)
         | WatchMembers(_)
         | UnwatchMembers(_)
         | RefreshSecurity
@@ -139,7 +146,9 @@ impl Job {
 }
 impl Salve {
     pub(super) fn request(&self, cmd: Command, op: Pending) {
-        let track = matches!(op, Pending::SendContact(_)) || activity(&cmd, self.t).is_some();
+        let track = matches!(op, Pending::SendContact(_))
+            || matches!(cmd, Command::LoadProfile(_) | Command::LoadProfileStyle | Command::LoadDeviceStyle)
+            || activity(&cmd, self.t).is_some();
         let local = matches!(
             cmd,
             Command::OpenTimeline(_)
@@ -417,6 +426,9 @@ mod tests {
             let t = lang.texts();
             assert_eq!(activity(&job.cmd, t), Some(t.creating_group));
             assert_eq!(activity(&Command::OpenTimeline(RoomId::new("r")), t), None);
+            assert_eq!(activity(&Command::LoadProfileStyle, t), None);
+            assert_eq!(activity(&Command::LoadDeviceStyle, t), None);
+            assert_eq!(activity(&Command::LoadProfile(UserId::new("@a:example.org")), t), None);
         }
     }
 }

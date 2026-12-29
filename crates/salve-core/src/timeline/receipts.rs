@@ -1,84 +1,97 @@
-//! matrix-sdk-ui moves a local, implicit read position when a user posts an
-//! event. That is useful for unread counts, but is not consent to send a read
-//! receipt. Only consult the SDK's persisted m.read positions for check marks.
+//! The SDK also infers positions from ordinary messages. Only the confirmed
+//! DM partner's persisted public receipt can turn checks gold.
 
-use super::{Open, SdkItem, Session, Timelines, View, rooms};
-use futures_util::{StreamExt, stream};
+use super::{Open, SdkItem, Session, Timelines, View};
 use matrix_sdk::{
     Room,
     ruma::{
-        EventId, OwnedEventId, OwnedUserId, UserId,
+        OwnedEventId, UserId,
+        api::client::receipt::create_receipt::v3::ReceiptType as SendReceipt,
         events::{
             AnySyncEphemeralRoomEvent,
             receipt::{ReceiptThread, ReceiptType},
         },
-        serde::Raw,
     },
-    sync::{RoomUpdates, State},
+    sync::RoomUpdates,
 };
 use matrix_sdk_ui::timeline::TimelineItemContent;
-use salve_api::{Person, ReadReceipt};
-use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
-};
+use salve_api::{Person, ReadReceipt, RoomId};
+use std::{collections::HashMap, sync::Arc};
 
-#[derive(Default)]
-pub(super) struct Changes {
-    users: HashSet<OwnedUserId>,
-    /// Members whose name or avatar may have changed.
-    members: HashSet<OwnedUserId>,
-    reset: bool,
+impl Session {
+    /// Use the inbox classification (including Space links), then recheck
+    /// membership and room access. Unknown or stale rooms stay private.
+    fn receipt_peer(&self, room: &Room) -> Option<Person> {
+        let listed = self.listed.borrow();
+        let person = listed.get(room.room_id().as_str())?.as_ref()?;
+        let user = <&UserId>::try_from(person.id.as_str()).ok()?;
+        crate::delivery::partner(self, room, user).then(|| person.clone())
+    }
+
+    pub(super) fn share_read(&self, room: &Room) -> bool {
+        self.privacy.get().public_read && self.receipt_peer(room).is_some()
+    }
+
+    pub(super) fn read_receipt(&self, room: &Room) -> SendReceipt {
+        if self.share_read(room) { SendReceipt::Read } else { SendReceipt::ReadPrivate }
+    }
+
+    /// A room can stop being a DM with no new message. A profile
+    /// change can also update the reader's name or avatar.
+    pub(crate) fn refresh_receipt_peers(&self, previous: &HashMap<RoomId, Option<Person>>) {
+        let listed = self.listed.borrow();
+        for map in [&self.timelines.open, &self.timelines.threads] {
+            for (room, open) in map.borrow().iter() {
+                let id = room.as_str();
+                if previous.get(id).and_then(Option::as_ref) != listed.get(id).and_then(Option::as_ref) {
+                    open.refresh_receipt();
+                }
+            }
+        }
+    }
+
+    /// A public receipt behind an implicit position can leave SDK items unchanged.
+    pub(crate) fn receipt_changes(&self, updates: &RoomUpdates) {
+        let listed = self.listed.borrow();
+        for map in [&self.timelines.open, &self.timelines.threads] {
+            for (room, open) in map.borrow().iter() {
+                let Some(Some(peer)) = listed.get(room.as_str()) else { continue };
+                let Some(update) = updates.joined.get(room) else { continue };
+                let changed = update.ephemeral.iter().any(|raw| {
+                    let Ok(AnySyncEphemeralRoomEvent::Receipt(event)) = raw.deserialize() else {
+                        return false;
+                    };
+                    event.content.values().any(|kinds| {
+                        kinds.get(&ReceiptType::Read).is_some_and(|receipts| {
+                            receipts.iter().any(|(user, receipt)| {
+                                user.as_str() == peer.id.as_str() && applies(&open.view, &receipt.thread)
+                            })
+                        })
+                    })
+                });
+                if changed {
+                    open.refresh_receipt();
+                }
+            }
+        }
+    }
+}
+
+impl Open {
+    fn refresh_receipt(&self) {
+        self.receipt_dirty.set(true);
+        let _ = self.refresh.unbounded_send(());
+    }
 }
 
 impl Timelines {
-    /// A receipt on an older message can be hidden behind a more recent
-    /// implicit receipt, and a reader's profile can change without any.
-    /// Wake an open view even if its SDK items did not move.
-    pub(crate) fn receipt_changes(&self, updates: &RoomUpdates) {
-        for map in [&self.open, &self.threads] {
-            for (room, open) in map.borrow().iter() {
-                let Some(update) = updates.joined.get(room) else { continue };
-                let mut changes = open.receipt_changes.borrow_mut();
-                let before = (changes.users.len(), changes.members.len());
-                let (State::Before(state) | State::After(state)) = &update.state;
-                let timeline = update.timeline.events.iter().filter_map(|event| member(event.raw()));
-                changes.members.extend(state.iter().filter_map(member).chain(timeline));
-                for raw in &update.ephemeral {
-                    let Ok(AnySyncEphemeralRoomEvent::Receipt(event)) = raw.deserialize() else { continue };
-                    for (_, mut kinds) in event.content {
-                        if let Some(receipts) = kinds.remove(&ReceiptType::Read) {
-                            for (user, receipt) in receipts {
-                                if applies(&open.view, &receipt.thread) {
-                                    changes.users.insert(user);
-                                }
-                            }
-                        }
-                    }
-                }
-                if before != (changes.users.len(), changes.members.len()) {
-                    let _ = open.refresh.unbounded_send(());
-                }
-            }
-        }
-    }
-
     pub(crate) fn reset_receipts(&self) {
         for map in [&self.open, &self.threads] {
             for open in map.borrow().values() {
-                open.receipt_changes.borrow_mut().reset = true;
-                let _ = open.refresh.unbounded_send(());
+                open.refresh_receipt();
             }
         }
     }
-}
-
-/// The account described by an `m.room.member` event.
-fn member<T>(event: &Raw<T>) -> Option<OwnedUserId> {
-    if event.get_field::<&str>("type").ok()?? != "m.room.member" {
-        return None;
-    }
-    event.get_field("state_key").ok()?
 }
 
 fn applies(view: &View, scope: &ReceiptThread) -> bool {
@@ -93,44 +106,25 @@ struct Marker {
     timestamp_ms: Option<i64>,
 }
 
-struct Position {
-    person: Person,
-    markers: [Option<Marker>; 2],
+/// At most one peer and two receipt scopes per view. Cache negative
+/// lookups too. No reader list or per-message allocation for shared rooms.
+#[derive(Default)]
+pub(super) struct Positions {
+    known: Option<(salve_api::UserId, [Option<Marker>; 2])>,
 }
 
-async fn load(
-    session: &Session,
-    room: &Room,
-    view: &View,
-    user: &UserId,
-) -> matrix_sdk::Result<Option<Position>> {
+async fn load(room: &Room, view: &View, user: &UserId) -> matrix_sdk::Result<[Option<Marker>; 2]> {
     let lookup = async |scope: ReceiptThread| {
         room.load_user_receipt(ReceiptType::Read, &scope, user)
             .await
             .map(|data| data.map(|(event, r)| Marker { event, timestamp_ms: r.ts.map(|at| i64::from(at.0)) }))
     };
-    let markers = match view {
+    Ok(match view {
         View::Thread(root) => [lookup(ReceiptThread::Thread(root.clone())).await?, None],
         View::Live | View::Context(_) => {
             [lookup(ReceiptThread::Unthreaded).await?, lookup(ReceiptThread::Main).await?]
         }
-    };
-    if markers.iter().all(Option::is_none) {
-        return Ok(None);
-    }
-    Ok(Some(Position { person: rooms::person(session, room, user).await, markers }))
-}
-
-#[derive(Default)]
-pub(super) struct Positions {
-    // Cache negative lookups too. Typing, reactions and media progress do
-    // not require another storage read. Drop the cache with this timeline.
-    known: BTreeMap<OwnedUserId, Option<Position>>,
-}
-
-pub(super) struct Readers {
-    pub counts: Vec<u32>,
-    pub anchors: HashMap<usize, Arc<[ReadReceipt]>>,
+    })
 }
 
 impl Positions {
@@ -140,94 +134,53 @@ impl Positions {
         room: &Room,
         open: &Open,
         items: &matrix_sdk_ui::eyeball_im::Vector<Arc<SdkItem>>,
-    ) -> Readers {
-        let Changes { mut users, members, reset } = open.receipt_changes.take();
-        if reset {
-            self.known.clear();
+    ) -> Option<(usize, Arc<[ReadReceipt]>)> {
+        let Some(person) = session.receipt_peer(room) else {
+            self.known = None;
+            return None;
+        };
+        if open.receipt_dirty.replace(false) || self.known.as_ref().is_none_or(|(id, _)| *id != person.id) {
+            self.known = None;
+            let user = <&UserId>::try_from(person.id.as_str()).ok()?;
+            let positions = load(room, &open.view, user).await.ok()?;
+            self.known = Some((person.id.clone(), positions));
         }
-        // Load known readers again so their name and avatar stay current.
-        users.extend(members.into_iter().filter(|user| self.known.get(user).is_some_and(Option::is_some)));
-        let me = room.own_user_id();
-        let mut indexes = HashMap::<&EventId, usize>::new();
-        let mut last_message = None;
-        for (index, item) in items.iter().enumerate() {
+        let (_, markers) = self.known.as_ref()?;
+        if markers.iter().all(Option::is_none) {
+            return None;
+        }
+        // Find the newest marker by timeline order, never by remote clock.
+        // A state event anchors the receipt to the preceding visible message.
+        let mut reached = None;
+        for (index, item) in items.iter().enumerate().rev() {
             let Some(event) = item.as_event() else { continue };
-            if let Some(id) = event.event_id() {
-                if !session.is_ignored(event.sender())
-                    && matches!(
-                        event.content(),
-                        TimelineItemContent::MsgLike(_)
-                            | TimelineItemContent::FailedToParseMessageLike { .. }
-                    )
-                {
-                    last_message = Some(index);
-                }
-                if let Some(anchor) = last_message {
-                    indexes.insert(id, anchor);
-                }
+            let Some(id) = event.event_id() else { continue };
+            if reached.is_none() {
+                reached = markers
+                    .iter()
+                    .flatten()
+                    .filter(|marker| marker.event == id)
+                    .max_by_key(|marker| marker.timestamp_ms);
             }
-            // SDK hints identify candidates, never their read position.
-            for user in event.read_receipts().keys() {
-                if *user != me && !self.known.contains_key(user) {
-                    users.insert(user.clone());
-                }
-            }
-        }
-
-        let mut pending = stream::iter(users.into_iter().filter(|id| *id != me && !session.is_ignored(id)))
-            .map(|user| async move {
-                let result = load(session, room, &open.view, &user).await;
-                (user, result)
-            })
-            .buffer_unordered(8);
-        while let Some((user, result)) = pending.next().await {
-            if let Ok(position) = result {
-                self.known.insert(user, position);
-            }
-        }
-
-        let mut anchors = HashMap::<usize, Vec<ReadReceipt>>::new();
-        let mut counts = vec![0u32; items.len()];
-        for (user, position) in &self.known {
-            let Some(position) = position else { continue };
-            if session.is_ignored(user) {
-                continue;
-            }
-            // Choose by position in this timeline, never by a remote clock.
-            if let Some((index, timestamp_ms)) = position
-                .markers
-                .iter()
-                .flatten()
-                .filter_map(|marker| Some((*indexes.get(&*marker.event)?, marker.timestamp_ms)))
-                .max()
+            if let Some(marker) = reached
+                && !session.is_ignored(event.sender())
+                && !super::verification_content(event.content())
+                && matches!(
+                    event.content(),
+                    TimelineItemContent::MsgLike(_) | TimelineItemContent::FailedToParseMessageLike { .. }
+                )
             {
-                counts[index] = counts[index].saturating_add(1);
-                anchors
-                    .entry(index)
-                    .or_default()
-                    .push(ReadReceipt { person: position.person.clone(), timestamp_ms });
+                return Some((index, Arc::from([ReadReceipt { person, timestamp_ms: marker.timestamp_ms }])));
             }
         }
-        let mut total = 0u32;
-        for count in counts.iter_mut().rev() {
-            total = total.saturating_add(*count);
-            *count = total;
-        }
-        Readers { counts, anchors: anchors.into_iter().map(|(i, people)| (i, people.into())).collect() }
+        None
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn only_member_events_name_a_profile_to_reload() {
-        let read = |json: &str| member(&Raw::<()>::from_json_string(json.to_owned()).unwrap());
-        let ana = OwnedUserId::try_from("@ana:x").unwrap();
-        assert_eq!(read(r#"{"type":"m.room.member","state_key":"@ana:x"}"#), Some(ana));
-        assert_eq!(read(r#"{"type":"m.room.topic","state_key":""}"#), None);
-    }
+    use matrix_sdk::ruma::OwnedEventId;
 
     #[test]
     fn threads_never_turn_the_main_chat_gold() {

@@ -222,7 +222,7 @@ impl Salve {
         }
         let actions = col()
             .gap_3()
-            .child(self.menu("user", self.t.person_profile, show(Dialog::Person(v.person.clone()))))
+            .child(self.menu("user", self.t.person_profile, show(Dialog::Person(v.person.clone(), None))))
             .when_else(
                 self.account().is_some_and(|a| a.user_id == *user),
                 |d| {

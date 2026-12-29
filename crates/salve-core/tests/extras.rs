@@ -59,7 +59,8 @@ fn links_room_settings_avatar_and_device_name() {
 
     let account = ana.signed_in();
     let initial = ana.ok(Command::LoadProfileStyle);
-    let style = ProfileStyle { bio: "Sunny day ☀".into(), cover: ProfileCover::Ocean };
+    let style =
+        ProfileStyle { bio: "Sunny day ☀".into(), cover: ProfileCover::Ocean, ..Default::default() };
     if matches!(initial, Outcome::ProfileStyle(Some(_))) {
         eprintln!("== custom profile field supported");
         assert_eq!(

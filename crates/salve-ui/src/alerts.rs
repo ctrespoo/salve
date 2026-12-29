@@ -16,6 +16,7 @@ pub(super) struct Target {
 #[derive(Default)]
 pub(super) struct Alerts {
     unread: u32,
+    pub direct_unread: u32,
     previous_badge: Option<AppBadge>,
     next: u32,
     shown: VecDeque<(NotificationId, Target)>,
@@ -31,11 +32,20 @@ pub(super) fn count_for_badge(mode: NotifyMode, unread: u32, mentions: u32) -> u
 
 impl Alerts {
     pub(super) fn update_unread(&mut self, rooms: &[Arc<Room>]) {
-        self.unread = rooms
-            .iter()
-            .filter(|room| room.membership == Membership::Joined)
-            .map(|room| count_for_badge(room.notify, room.unread, room.mentions))
-            .fold(0, u32::saturating_add);
+        // The title bar is painted on every frame. Count once per inbox
+        // snapshot, after the core has distinguished channels from DMs.
+        self.unread = 0;
+        self.direct_unread = 0;
+        for room in rooms {
+            if room.membership == Membership::Joined {
+                self.unread =
+                    self.unread.saturating_add(count_for_badge(room.notify, room.unread, room.mentions));
+            }
+            if room.kind.is_direct() && room.notify != NotifyMode::Muted {
+                let count = room.unread.max(room.mentions).max(u32::from(room.marked_unread));
+                self.direct_unread = self.direct_unread.saturating_add(count);
+            }
+        }
     }
 
     pub(super) fn remember(&mut self, target: Target) -> NotificationId {
@@ -57,6 +67,7 @@ impl Alerts {
         // Keep the monotonically advancing counter so a delayed click from
         // the previous account can never select the next account's first chat.
         self.unread = 0;
+        self.direct_unread = 0;
         self.shown.clear();
     }
 }

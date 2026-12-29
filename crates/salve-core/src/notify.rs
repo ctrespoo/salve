@@ -45,7 +45,9 @@ pub(crate) fn listen(ctx: &Ctx, session: &Rc<Session>) {
     let messages = incoming.clone();
     session.client.add_event_handler(
         move |event: OriginalSyncRoomMessageEvent, room: SdkRoom, actions: Vec<Action>| {
-            if !matches!(event.content.relates_to, Some(Relation::Replacement(_))) {
+            if !matches!(event.content.relates_to, Some(Relation::Replacement(_)))
+                && !matches!(event.content.msgtype, MessageType::VerificationRequest(_))
+            {
                 let item = Incoming {
                     event_id: event.event_id,
                     sender: event.sender,

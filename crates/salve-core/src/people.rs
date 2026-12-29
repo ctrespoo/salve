@@ -7,6 +7,7 @@ use crate::{
     rooms,
     session::Session,
 };
+use futures_util::{StreamExt, stream};
 use matrix_sdk::{
     RoomState,
     ruma::{
@@ -36,28 +37,48 @@ async fn profile_of(session: &Session, user: &SdkUserId) -> Result<(Person, salv
 
 pub(crate) async fn load_profile(session: &Session, user: &UserId) -> Result<Outcome> {
     let user = parse_user(user)?;
-    let (person, style) = profile_of(session, &user).await?;
-    let identity = session.client.encryption().get_user_identity(&user).await;
-    let mut shared = Vec::new();
-    for room in session.client.joined_rooms() {
-        // A profile click must not download every room's member list.
-        let member = room.get_member_no_sync(&user).await.ok().flatten();
-        if member.is_some_and(|member| *member.membership() == MembershipState::Join) {
-            shared.push(RoomId::new(room.room_id().as_str()));
+    // These lookups are independent. A slow presence server should not
+    // add its round trip to the profile request and every local room read.
+    let common = async {
+        if session.client.user_id() == Some(user.as_ref()) {
+            return Vec::new();
         }
-    }
-    // Providers with presence disabled may report everyone as offline.
-    let (presence, status) = if !session.is_ignored(&user) {
-        session.presence.profile(&session.client, &user).await
-    } else {
-        (Presence::Unknown, None)
+        let user = &user;
+        stream::iter(session.client.joined_rooms())
+            .map(|room| async move {
+                let member = room.get_member_no_sync(user).await.ok().flatten()?;
+                (*member.membership() == MembershipState::Join).then(|| RoomId::new(room.room_id().as_str()))
+            })
+            .buffered(8)
+            .filter_map(std::future::ready)
+            .collect::<Vec<_>>()
+            .await
     };
+    let availability = async {
+        if session.is_ignored(&user) {
+            (Presence::Unknown, None)
+        } else {
+            session.presence.profile(&session.client, &user).await
+        }
+    };
+    let encryption = session.client.encryption();
+    let (profile, identity, shared, observed) = futures_util::future::join4(
+        profile_of(session, &user),
+        encryption.get_user_identity(&user),
+        common,
+        availability,
+    )
+    .await;
+    let (person, style) = profile?;
+    let ignored = session.is_ignored(&user);
+    let (presence, status) = if ignored { (Presence::Unknown, None) } else { observed };
+    session.social.observe(&user, presence);
     Ok(Outcome::Profile(Profile {
         person,
         style,
         presence,
         status,
-        ignored: session.is_ignored(&user),
+        ignored,
         verified: identity.ok().flatten().is_some_and(|identity| identity.is_verified()),
         shared_rooms: shared.into(),
     }))
@@ -88,7 +109,10 @@ async fn apply_ignored(session: &Rc<Session>, list: BTreeSet<OwnedUserId>) {
     if *session.ignored.borrow() == list {
         return;
     }
+    crate::recognition::clear_if(session, |member| list.iter().any(|id| id.as_str() == member.user.as_str()));
+    session.social.revoke(list.difference(&session.ignored.borrow()));
     session.ignored.replace(list);
+    session.social.wake();
     session.timelines.refresh();
     let _ = session.rooms_dirty.unbounded_send(None);
     publish_ignored(session).await;

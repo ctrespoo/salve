@@ -4,7 +4,7 @@ import { strict as assert } from 'node:assert';
 import { readFile } from 'node:fs/promises';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { base, launch, server } from './test-server.mjs';
-import { eventually, provider, register } from './test-matrix.mjs';
+import { eventually, provider, recognitionFixture, register } from './test-matrix.mjs';
 import { encryptedDelivery, receiptColors } from './test-delivery.mjs';
 
 async function touchGesture(page, x, y, endX, endY) {
@@ -34,7 +34,7 @@ const scenarios = [
   { name: 'location' }, { name: 'photos', mobile: true }, { name: 'back', mobile: true }, { name: 'identity' }, { name: 'shortcuts', group: true }, { name: 'selection', mobile: true }, { name: 'talk', group: true },
   { name: 'shield', group: true }, { name: 'playback', group: true }, { name: 'nickname', group: true },
   ...['filters', 'delivery', 'invite', 'guide', 'cycle', 'appearance', 'finder', 'keywords', 'record', 'lists', 'contacts', 'cards', 'spoilers', 'calendar', 'captions', 'inbox',
-    'availability', 'stickers', 'devices', 'offline'].map(name => ({ name })),
+    'profile', 'recognition', 'badges', 'availability', 'stickers', 'devices', 'offline'].map(name => ({ name })),
 ];
 
 function selectScenarios(args) {
@@ -61,6 +61,7 @@ function selectScenarios(args) {
 async function conversation(browser, { name: scenario, group = false, mobile = false, shortcut = false }) {
   const me = await register('Lia Alves');
   const peer = await register('Bia Santos');
+  const community = ['recognition', 'profile', 'badges'].includes(scenario) && await recognitionFixture(me, peer);
   // Plaintext is intentional here. The independent account can inspect the delivered
   // events over HTTP. The core suite repeats messaging and polls with encryption.
   const { room_id: room } = await peer.api('/createRoom', 'POST', {
@@ -125,6 +126,8 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
   }, scenario === 'invite');
   const issues = [];
   const reads = new Set();
+  const publicReads = new Set();
+  const privateReads = new Set();
   const threadReads = new Map();
   let typingNotices = 0;
   let startupRequests = 0;
@@ -267,12 +270,19 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
     }
     if (!response.ok()) return;
     if (url.origin !== provider) return;
-    if (url.pathname.endsWith('/read_markers')) reads.add(response.request().postDataJSON()?.['m.read']);
-    if (url.pathname.includes('/receipt/m.read/')) {
-      const event = decodeURIComponent(url.pathname.split('/').at(-1));
-      const scope = response.request().postDataJSON()?.thread_id;
+    const record = (event, isPrivate, scope) => {
+      if (!event) return;
+      (isPrivate ? privateReads : publicReads).add(event);
       if (scope && scope !== 'main') threadReads.set(event, scope);
       else reads.add(event);
+    };
+    if (url.pathname.endsWith('/read_markers')) {
+      const data = response.request().postDataJSON();
+      record(data?.['m.read'], false);
+      record(data?.['m.read.private'], true);
+    } else if (/\/receipt\/m\.read(\.private)?\//.test(url.pathname)) {
+      record(decodeURIComponent(url.pathname.split('/').at(-1)),
+        url.pathname.includes('/receipt/m.read.private/'), response.request().postDataJSON()?.thread_id);
     }
   });
   try {
@@ -344,6 +354,112 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
     if (mobile) await click(180, 487);
     else await key('Enter');
     await delay(5000);
+    if (scenario === 'badges') {
+      const field = 'io.github.ctrespoo.salve.profile';
+      await me.api('/profile/' + encodeURIComponent(me.id) + '/' + field, 'PUT', {
+        [field]: { bio: 'Hello!', cover: 'laje' },
+      });
+      await me.api('/rooms/' + encodeURIComponent(community.channel) + '/send/m.room.message/2',
+        'PUT', { msgtype: 'm.text', body: 'See you there!' });
+      await click(40, 116);
+      await delay(1500);
+      await click(465, 631);
+      await delay(950);
+      await capture('catalog-profile');
+      const { testBadges } = await import('./test-badges.mjs');
+      await testBadges({ click, key, type, capture, delay, page }, me, community);
+      assert.deepEqual(issues, []);
+      console.log('Badge editor and Space catalog passed.');
+      return;
+    }
+    if (scenario === 'recognition') {
+      const { space, prefix, assignment } = community;
+      let checks = 0;
+      let assignments = 0;
+      page.on('request', request => {
+        const path = decodeURIComponent(new URL(request.url()).pathname);
+        if (request.method() === 'GET' && path.includes('/state/' + prefix)) {
+          checks++;
+          if (path.includes(prefix + 'badges/member:')) assignments++;
+        }
+      });
+      await stubClipboard();
+      await click(40, 101);
+      await delay(1600);
+      await capture('recognition-channel');
+      await click(629, 639);
+      await delay(950);
+      await capture('recognition-global');
+      await click(951, 277);
+      const copied = id => page.evaluate(value => window.savedLinks.includes(value), id);
+      await eventually('open the global card and copy the user ID', () => copied(peer.id), 3000);
+      assert.equal(checks, 0, 'A shared contact is a global profile');
+      await click(467, 557);
+      await delay(1450);
+      await capture('recognition-member');
+      await eventually('Space membership and assignment', () => assignments > 0, 5000);
+      const strip = (x, y, width) => page.screenshot({ clip: { x, y, width, height: 21 } });
+      const tag = await strip(722, 315, 38);
+      const badges = await strip(501, 359, 190);
+      await click(776, 326);
+      await capture('recognition-details');
+      assert(!await copied(space), 'Viewing the community must not copy its ID');
+      await click(770, 400);
+      await eventually('exact Space ID', () => copied(space), 3000);
+      await key('Escape');
+      await delay(400);
+      await key('Escape');
+      await delay(400);
+      const beforeReopen = checks;
+      await click(467, 557);
+      await delay(900);
+      await capture('recognition-reopened');
+      assert(tag.equals(await strip(722, 315, 38)), 'Tag remains on quick reopen');
+      assert(badges.equals(await strip(501, 359, 190)), 'Badges remain on quick reopen');
+      assert.equal(checks, beforeReopen, 'Reopening reuses validated state');
+      // Headless Chromium can keep document.hasFocus() true even when
+      // another window is brought forward. Exercise both sides of that signal.
+      await page.evaluate(() => {
+        Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false });
+        window.dispatchEvent(new Event('blur'));
+      });
+      await delay(900);
+      await capture('recognition-background');
+      assert(badges.equals(await strip(501, 359, 190)), 'Losing focus must keep the badges visible');
+      await page.evaluate(() => {
+        delete document.hasFocus;
+        window.dispatchEvent(new Event('focus'));
+      });
+      await delay(900);
+      assert(tag.equals(await strip(722, 315, 38)), 'The tag survives focus changes');
+      assert(badges.equals(await strip(501, 359, 190)), 'The badges survive focus changes');
+      assert.equal(checks, beforeReopen, 'Refocusing must not fetch the same proof again');
+      const previous = assignments;
+      const original = await me.api(assignment);
+      await me.api(assignment, 'PUT', {});
+      await eventually('badge revocation', () => assignments > previous, 6000);
+      await delay(750);
+      await capture('recognition-revoked');
+      assert(tag.equals(await strip(722, 315, 38)), 'A revocation must preserve the tag');
+      assert(!badges.equals(await strip(501, 359, 190)), 'The visible badges should change');
+      await key('Escape');
+      await delay(400);
+      const beforeRestore = assignments;
+      await me.api(assignment, 'PUT', original);
+      await delay(1200);
+      assert.equal(assignments, beforeRestore, 'A closed profile must not monitor badge assignments');
+      await click(467, 557);
+      await eventually('changed state while closed', () => assignments > beforeRestore, 6000);
+      await delay(800);
+      assert(badges.equals(await strip(501, 359, 190)), 'Restoring badges invalidates the cached proof');
+      await click(776, 326);
+      await page.setViewportSize({ width: 320, height: 640 });
+      await delay(550);
+      await capture('recognition-details-narrow');
+      assert.deepEqual(issues, []);
+      console.log('Global card isolation, Space ID, focus, cached reopen and badge changes passed.');
+      return;
+    }
     if (scenario === 'invite') {
       const joined = async () => (await me.api('/joined_rooms')).joined_rooms.includes(publicRoom);
       await capture('external-link');
@@ -451,7 +567,9 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
     await eventually('membership', async () => (await peer.api(root + '/joined_members')).joined[me.id]);
     await delay(1500);
     const incoming = await send('Want to play?', 2);
-    await eventually('public read receipt with no user input', () => reads.has(incoming));
+    await eventually('read receipt with no user input', () => reads.has(incoming));
+    assert.equal(privateReads.has(incoming), group, 'Only direct chats may publish reads');
+    assert.equal(publicReads.has(incoming), !group);
     await capture('incoming');
     if (scenario === 'guide') {
       await key('F1');
@@ -1561,6 +1679,139 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
       console.log('Notification history, mention filter and opening the original message passed.');
       return;
     }
+    if (scenario === 'profile') {
+      const field = 'io.github.ctrespoo.salve.profile';
+      const path = '/profile/' + encodeURIComponent(me.id) + '/' + field;
+      const style = async () => (await me.api(path))[field];
+      const scrollSettings = async offset => {
+        await page.mouse.move(1130, 686);
+        await page.mouse.wheel(0, offset);
+        await delay(750);
+      };
+      const saveButton = () => page.screenshot({ clip: { x: 1140, y: 729, width: 68, height: 22 } });
+      const legacy = { bio: 'First version', cover: 'mar', future: true };
+      await me.api(path, 'PUT', { [field]: legacy });
+      await click(40, 757);
+      await delay(850);
+      await scrollSettings(640);
+      await capture('style-editor');
+      // Select a cover, palette, gradient, decoration and an uploaded banner.
+      await click(681, 312);
+      await click(554, 596);
+      await click(1182, 649);
+      await click(554, 748);
+      const chooser = page.waitForEvent('filechooser', { timeout: 5500 });
+      await click(560, 496);
+      const image = await readFile('apps/web/static/icons/icon-180.png');
+      await (await chooser).setFiles({ name: 'banner.png', mimeType: 'image/png', buffer: image });
+      await delay(1200);
+      await capture('style-selected');
+      await scrollSettings(660);
+      await capture('style-controls');
+      await click(561, 173);
+      await key('Control+a');
+      await type('Sea and sun');
+      await click(563, 289);
+      await type('Guitar');
+      await scrollSettings(900);
+      await capture('style-preview');
+      const unsaved = await saveButton();
+      assert.deepEqual(await style(), legacy);
+      // Refuse one save, then publish the same draft without re-entering it.
+      let blocked = 0;
+      const profileWrite = url => url.origin === provider && url.pathname.endsWith('/' + field);
+      await page.route(profileWrite, async route => {
+        if (route.request().method() !== 'PUT') return route.fallback();
+        blocked++;
+        await route.fulfill({ status: 403, headers: { 'Access-Control-Allow-Origin': '*' },
+          json: { errcode: 'M_FORBIDDEN', error: 'Rejected by test fixture' } });
+      });
+      await click(1170, 739);
+      await eventually('simulated refusal', () => blocked);
+      await delay(1000);
+      await capture('style-refused');
+      assert.deepEqual(await style(), legacy);
+      await page.unroute(profileWrite);
+      await click(1245, 19);
+      await scrollSettings(1200);
+      await click(1170, 739);
+      await delay(950);
+      await capture('style-saved');
+      const saved = await eventually('publish preserved draft', async () => {
+        const current = await style();
+        return current.bio === 'Sea and sun' && current;
+      }, 7000);
+      assert.match(saved.banner, /^mxc:\/\//);
+      assert.deepEqual(await me.download(saved.banner), image);
+      assert.deepEqual(saved, { v: 2, bio: 'Sea and sun', cover: 'laje', palette: 'lagoon',
+        gradient: true, decoration: 'flower', fields: ['Guitar'], future: true, banner: saved.banner });
+      // Changing the audience opens a separate draft.
+      await scrollSettings(-4100);
+      await scrollSettings(640);
+      await capture('style-ready-local');
+      await click(562, 229);
+      await delay(730);
+      await capture('style-switch-local');
+      await scrollSettings(3000);
+      await capture('style-local');
+      const writes = [];
+      page.on('request', request => {
+        if (profileWrite(new URL(request.url())) && ['PUT', 'DELETE'].includes(request.method())) {
+          writes.push(request.method());
+        }
+      });
+      await click(558, 223);
+      await type('Local only');
+      await scrollSettings(1200);
+      await capture('style-local-preview');
+      assert(unsaved.equals(await saveButton()), 'the device copy has its own unsaved changes');
+      await click(1170, 739);
+      await delay(800);
+      await capture('style-local-saved');
+      assert(!unsaved.equals(await saveButton()), 'the local save completed');
+      assert.deepEqual(await style(), saved);
+      assert.deepEqual(writes, []);
+      // A local-only draft must never replace the public cover on a sender
+      // card. A quick reopen must reuse both the style and decoded banner.
+      await click(1234, 39);
+      await me.api('/rooms/' + encodeURIComponent(community.channel) + '/send/m.room.message/own',
+        'PUT', { msgtype: 'm.text', body: 'My cover' });
+      await click(40, 115);
+      await delay(1400);
+      await capture('style-chat');
+      const lookups = [];
+      page.on('request', request => {
+        const path = decodeURIComponent(new URL(request.url()).pathname);
+        if (request.method() === 'GET' && (path.includes('/profile/' + me.id)
+          || path.endsWith(saved.banner.split('/').at(-1)))) lookups.push(path);
+      });
+      await click(467, 633);
+      await delay(1050);
+      await capture('style-card');
+      const cover = name => page.screenshot({
+        clip: { x: 495, y: 81, width: 260, height: 45 },
+        path: name && process.env.SALVE_SCREENSHOTS ? 'target/client-cover-' + name + '.png' : undefined,
+      });
+      const published = await cover('published');
+      await key('Escape');
+      await delay(450);
+      const closed = await cover('closed');
+      assert(!published.equals(closed), 'Closing the profile should remove the banner');
+      lookups.length = 0;
+      await page.mouse.click(467, 633);
+      // The compositor can still show the previous chat frame after the
+      // mouse event. Compare the first frame where the card is visible.
+      let first = closed;
+      for (let i = 0; i < 12 && closed.equals(first); i++) first = await cover('first');
+      await capture('style-first-frame');
+      assert(published.equals(first), 'The first visible cover should be the published banner');
+      await delay(900);
+      await capture('style-reopened');
+      assert.deepEqual(lookups, [], 'No extra profile or media request on quick reopen');
+      assert.deepEqual(issues, []);
+      console.log('Profile editor, preview, retry, audience separation and public cover reuse passed.');
+      return;
+    }
     if (scenario === 'availability') {
       const observed = () => peer.api('/presence/' + encodeURIComponent(me.id) + '/status');
       const quiet = () => page.evaluate(() => localStorage.getItem('salve.setting.quiet'));
@@ -1842,6 +2093,7 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
       assert.equal(answer.content['m.relates_to']?.event_id, incoming);
       assert.equal(answer.content['m.relates_to']?.['m.in_reply_to']?.event_id, first.event_id);
       assert.equal(threadReads.get(first.event_id), incoming);
+      assert(privateReads.has(first.event_id) && !publicReads.has(first.event_id), 'Private group thread receipt');
       const list = async (mode,x,y) => {
         const request = page.waitForResponse(response => {
           const url = new URL(response.url());
@@ -1911,7 +2163,7 @@ async function conversation(browser, { name: scenario, group = false, mobile = f
       await capture(width);
     }
     assert.deepEqual(issues, []);
-    console.log(mobile ? 'Touch sign-in, invite, read, bookmark, pan, swipe, draft restore and clear passed.' : group ? 'Group read, Opus voice note, thread reply, filtered thread list and draft restore passed.' : 'Automatic reading, private receipts, live checkmarks in both views and inbox privacy after reload passed.');
+    console.log(mobile ? 'Touch sign-in, invite, read, bookmark, pan, swipe, draft restore and clear passed.' : group ? 'Private group read, Opus voice note, thread reply, filtered thread list and draft restore passed.' : 'Automatic reading, private receipts, live checkmarks in both views and inbox privacy after reload passed.');
   } finally {
     await page.close();
   }

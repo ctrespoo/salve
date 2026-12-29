@@ -50,8 +50,43 @@ async function open(context, who, onConsole) {
 }
 const run = (page, role, arg, on = server) => page.evaluate(([r, s, a]) => window.run(r, s, a), [role, on, arg]);
 
-let failed = false;
-try {
+async function profile() {
+  const context = await browser.newContext();
+  const page = await open(context, 'profile');
+  const lab = '127.0.0.1:18018';
+  const requests = [];
+  page.on('request', (request) => {
+    const url = new URL(request.url());
+    if (url.hostname === 'example.org' || url.pathname === '/metrics') requests.push(true);
+  });
+  const start = Date.now();
+  say('ok', await run(page, 'profile-art', `webgif${start}`, lab));
+  if (Date.now() - start < 11_000 || requests.length) throw Error('Unexpected media request or timeout');
+  await page.reload();
+  await page.waitForFunction(() => !!window.run);
+  const partner = await run(page, 'profile-restored', '', lab);
+  say('ok', 'local style after reload');
+  if (process.argv.includes('--desktop')) {
+    const { profilePair } = await import('../../../../scripts/test-profile-pair.mjs');
+    await profilePair(page, partner, invitation => run(page, 'profile-accept', invitation, lab));
+    say('ok', 'Web to Windows Busy, contact card, cache and removal');
+    return;
+  }
+  const viewer = await open(await browser.newContext(), 'viewer');
+  const invitation = await run(viewer, 'profile-chat', `webcard${start},${partner}`, lab);
+  say('ok', await run(page, 'profile-accept', invitation, lab));
+  const target = await run(viewer, 'profile-space', partner, lab);
+  say('ok', (await Promise.all([
+    run(viewer, 'profile-issue', target, lab),
+    run(page, 'profile-member', target, lab),
+  ])).join(', '));
+  await run(viewer, 'profile-revoke', '', lab);
+  say('ok', await run(page, 'profile-revoked', '', lab));
+  const room = invitation.split(',')[1];
+  say('ok', await run(viewer, 'profile-read', `${partner},${room}`, lab));
+}
+
+async function standard() {
   const tag = Date.now() % 10_000_000;
   const first = await browser.newContext();
   const second = await browser.newContext();
@@ -107,6 +142,11 @@ try {
     await driveMas(popup, `webo${tag}`);
     say('ok', await done);
   }
+}
+let failed = false;
+try {
+  if (process.argv.includes('--profile')) await profile();
+  else await standard();
   console.log('WEB OK');
 } catch (error) {
   failed = true;

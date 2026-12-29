@@ -37,6 +37,8 @@ text_id!(
     EventId,
     /// Opaque handle for media the core can download and decrypt if needed.
     MediaId,
+    /// Validated Matrix profile media reference. Core revalidates on every use.
+    ProfileMediaId,
     /// Camera or screen video track in a call.
     TrackId,
     /// Available screen or window for sharing.
@@ -46,6 +48,12 @@ text_id!(
     /// Ongoing device verification.
     VerificationId,
 );
+
+impl std::borrow::Borrow<str> for RoomId {
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
 
 /// Correlates a request with its [`crate::Event::Finished`] reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

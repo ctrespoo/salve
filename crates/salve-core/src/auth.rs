@@ -177,6 +177,7 @@ async fn with_new_store(
         auth,
         display_name: None,
         availability: Default::default(),
+        sharing: Default::default(),
     };
     Ok(Login { client, record })
 }

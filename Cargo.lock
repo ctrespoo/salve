@@ -9392,7 +9392,7 @@ dependencies = [
 
 [[package]]
 name = "salve-api"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "futures-channel",
  "serde",
@@ -9402,7 +9402,7 @@ dependencies = [
 
 [[package]]
 name = "salve-calls"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "futures-channel",
  "futures-executor",
@@ -9428,7 +9428,7 @@ dependencies = [
 
 [[package]]
 name = "salve-core"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "blake3",
  "console_error_panic_hook",
@@ -9457,12 +9457,13 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "web-time",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "salve-desktop"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "embed-resource",
  "futures-channel",
@@ -9489,7 +9490,7 @@ dependencies = [
 
 [[package]]
 name = "salve-i18n"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -9499,7 +9500,7 @@ dependencies = [
 
 [[package]]
 name = "salve-package"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "semver",
  "serde",
@@ -9513,7 +9514,7 @@ dependencies = [
 
 [[package]]
 name = "salve-setup"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "anyhow",
  "embed-resource",
@@ -9527,7 +9528,7 @@ dependencies = [
 
 [[package]]
 name = "salve-ui"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "chrono",
  "futures-channel",
@@ -9550,7 +9551,7 @@ dependencies = [
 
 [[package]]
 name = "salve-update"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "log",
  "minisign",
@@ -9568,7 +9569,7 @@ dependencies = [
 
 [[package]]
 name = "salve-web"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "gpui-kit",
  "js-sys",
@@ -12818,7 +12819,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "2026.1228.3"
+version = "2026.1229.1"
 dependencies = [
  "anyhow",
  "minisign",

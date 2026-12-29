@@ -68,16 +68,14 @@ fn encrypted_threads_preserve_the_main_timeline_and_reject_stale_actions() {
     open(&mut ana, &first, "Where shall we meet?");
     ana.wait("first reply in thread", |s| thread_message(s, &first, "At the beach"));
     ana.ok(Command::ReadThread { thread: first.clone(), event: answer_id.clone() });
-    leo.wait("thread-specific public receipt", |s| {
-        let reply = thread_message(s, &first, "At the beach")?;
-        (reply.delivery == Delivery::Read { by: 1 } && reply.read_by.iter().any(|r| r.timestamp_ms.is_some()))
-            .then_some(())
-    });
-    let main = leo.state.text(&room, "At the beach").unwrap();
+    let main = see(&mut leo, &room, "At the beach");
     assert!(!matches!(main.delivery, Delivery::Read { .. }));
     assert!(ana.call(Command::ReadThread { thread: first.clone(), event: second.root.clone() }).is_err());
     ana.ok(reply(&first, "Sounds good"));
     leo.wait("live encrypted update", |s| thread_message(s, &first, "Sounds good"));
+    let reply_in_group = thread_message(&leo.state, &first, "At the beach").unwrap();
+    assert!(!matches!(reply_in_group.delivery, Delivery::Read { .. }));
+    assert!(reply_in_group.read_by.is_empty());
     say(&mut leo, &room, "Main room message");
     assert!(see(&mut ana, &room, "Main room message").thread.is_none());
     assert!(thread_message(&ana.state, &first, "Main room message").is_none());

@@ -3,7 +3,7 @@
 use crate::{
     actor::Ctx,
     error::{self, Result},
-    media, presence, rooms,
+    media, rooms,
     session::Session,
     spaces::{self, CALL_ROOM_TYPE},
 };
@@ -445,7 +445,7 @@ impl Session {
     async fn await_listed(&self, id: &RoomId) {
         let mut listed = self.listed.subscribe();
         let _ = self.rooms_dirty.unbounded_send(None);
-        let published = listed.wait_for(|listed| listed.contains(id));
+        let published = listed.wait_for(|listed| listed.contains_key(id));
         if matrix_sdk::timeout::timeout(published, Duration::from_secs(10)).await.is_err() {
             log::warn!("Joined room has not appeared in the room lists");
         }
@@ -481,6 +481,7 @@ impl Session {
             }
         }
         room.leave().await.map_err(error::sdk)?;
+        crate::recognition::clear_if(self, |target| target.space == *id);
         self.timelines.remove(room.room_id());
         if let Err(error) = room.forget().await {
             log::debug!("Could not forget room: {error}");
@@ -835,12 +836,8 @@ impl Session {
             })
             .collect();
         list.sort_by(|a, b| b.role.cmp(&a.role).then_with(|| a.person.name.cmp(&b.person.name)));
-        let watched = list
-            .iter()
-            .filter(|member| member.state == MemberState::Joined)
-            .take(presence::MAX_MEMBERS)
-            .filter_map(|member| SdkUserId::parse(member.person.id.as_str()).ok())
-            .collect();
+        let watched =
+            list.iter().filter(|member| member.state == MemberState::Joined).map(|member| &member.person.id);
         self.presence.watch(room.room_id().to_owned(), watched);
         Ok(list.into())
     }
@@ -931,6 +928,7 @@ async fn publish_members(session: &Session, room: &SdkRoom) {
             Ok(members) => {
                 if published.as_ref() != Some(&members) {
                     published = Some(Arc::clone(&members));
+                    session.social.members_loaded(session, room.room_id());
                     let room = RoomId::new(room.room_id().as_str());
                     session.emit(Event::Members { room, members });
                 }

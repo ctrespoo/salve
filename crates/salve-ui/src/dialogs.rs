@@ -10,10 +10,7 @@ impl Salve {
         self.desk.tip = None;
         self.desk.text_menu = None;
         let point = w.mouse_position();
-        self.desk.anchor = (
-            point.x.into(),
-            f32::from(point.y) - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. },
-        );
+        self.desk.anchor = (point.x.into(), f32::from(point.y) - self.caption_height());
         if matches!(dialog, Dialog::Search) {
             if self.dialog.is_some() {
                 self.close(w, cx)
@@ -105,9 +102,10 @@ impl Salve {
                     self.web_client.as_deref().and_then(|base| links::web_invite(base, link));
                 self.form.preview = qr::image(link);
             }
-            Dialog::Person(person) => {
-                self.desk.profile = None;
-                self.request(Command::LoadProfile(person.id.clone()), Pending::Profile(person.id.clone()))
+            Dialog::Person(person, source) => {
+                self.form.recognition =
+                    source.as_ref().and_then(|room| self.recognition_context(&person.id, room));
+                self.open_profile(&person.id)
             }
             Dialog::Report(..) => self.set(Field::Reason, "", w, cx),
             Dialog::Devices(_) => self.send(Command::RefreshMediaDevices),
@@ -186,7 +184,16 @@ impl Salve {
             Some(Dialog::Recover) => self.set(Field::Key, "", w, cx),
             Some(Dialog::Revoke(..)) => self.set(Field::DevicePassword, "", w, cx),
             Some(Dialog::Location(_)) => self.clear_location(w, cx),
+            Some(Dialog::Person(..)) => {
+                self.desk.profile = None;
+                self.set(Field::CommunityTag, "", w, cx);
+                self.set(Field::BadgeName, "", w, cx);
+                self.set(Field::BadgeDescription, "", w, cx);
+            }
             _ => {}
+        }
+        if self.form.recognition.take().is_some_and(|panel| panel.active) {
+            self.send(Command::WatchRecognition(None));
         }
         self.requests.clear_dialog();
         self.drop_preview(cx);
@@ -223,6 +230,9 @@ impl Salve {
     }
     pub(super) fn dismiss(&mut self, w: &mut Window, cx: &mut Cx) {
         if self.saving() {
+            return;
+        }
+        if matches!(self.dialog, Some(Dialog::Person(..))) && self.recognition_back(w, cx) {
             return;
         }
         match self.dialog {
@@ -295,7 +305,7 @@ impl Salve {
                     })),
             ),
             Dialog::Language => (t.language, self.languages()),
-            Dialog::Person(person) => (t.person_profile, self.profile_card(person)),
+            Dialog::Person(person, _) => (t.person_profile, self.profile_card(person, cx)),
             Dialog::Info(m, kind) => (
                 if *kind == InfoKind::Reactions { t.reactions } else { t.message_info },
                 self.info_rows(m, *kind),
@@ -833,7 +843,7 @@ impl Salve {
             Some(Dialog::Account | Dialog::Stage) => return self.popup(name, body, 288., 380.),
             Some(Dialog::Message(_)) => return self.popup("".into(), body, 284., 512.),
             Some(Dialog::Forward(_)) => return self.popup(name, body, 412., 544.),
-            Some(Dialog::Person(_)) => return self.popup("".into(), body, 350., 570.),
+            Some(Dialog::Person(..)) => return self.popup("".into(), body, 350., 570.),
             Some(Dialog::Room(id))
                 if !self.space(id).is_some_and(|c| matches!(c.membership, Membership::Invited { .. })) =>
             {

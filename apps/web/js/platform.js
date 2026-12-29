@@ -3,7 +3,13 @@
 const SETTING = 'salve.setting.';
 
 export function read_setting(key) {
-  if (key !== 'language') return localStorage.getItem(SETTING + key) ?? undefined;
+  if (key !== 'language') {
+    const saved = localStorage.getItem(SETTING + key);
+    if (key === 'reduced' && saved == null && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      return '1';
+    }
+    return saved ?? undefined;
+  }
   // Match the loading screen even when this tab cannot persist preferences.
   try {
     const saved = localStorage.getItem(SETTING + key);

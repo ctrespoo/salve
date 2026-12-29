@@ -20,6 +20,9 @@ pub struct State {
     pub session: Option<SessionState>,
     pub connection: Option<Connection>,
     pub own_presence: Option<OwnPresence>,
+    pub sharing: SocialSharing,
+    pub signals: Arc<[ContactSignal]>,
+    pub recognition: Option<(CommunityMember, Option<Arc<Recognition>>)>,
     pub rooms: Vec<Arc<Room>>,
     /// Keep every snapshot to check intermediate room states.
     pub room_history: Vec<Arc<[Arc<Room>]>>,
@@ -134,6 +137,9 @@ impl Device {
             match event {
                 Event::Session(session) => state.session = Some(session),
                 Event::OwnPresence(value) => state.own_presence = Some(value),
+                Event::SocialSharing(value) => state.sharing = value,
+                Event::ContactSignals(value) => state.signals = value,
+                Event::Recognition { member, value } => state.recognition = Some((member, value)),
                 Event::Connection(connection) => state.connection = Some(connection),
                 Event::Security(security) => state.security = Some(security),
                 Event::Verification(verification) => state.verification = verification,
@@ -351,13 +357,25 @@ pub struct Raw {
 }
 
 impl Raw {
+    /// Provision a room before the first end-to-end encrypted device signs in.
+    pub fn register(user: &str) -> Self {
+        let body = json!({
+            "username": user, "password": PASSWORD, "auth": {"type": "m.login.dummy"}
+        });
+        Self::from_login(request("POST", "/register", "", &body))
+    }
+
     pub fn login(user: &str) -> Self {
         let body = json!({
             "type": "m.login.password",
             "identifier": { "type": "m.id.user", "user": user },
             "password": PASSWORD,
         });
-        let response = request("POST", "/login", "", &body);
+        Self::from_login(request("POST", "/login", "", &body))
+    }
+
+    fn from_login(response: Value) -> Self {
+        assert!(response.get("errcode").is_none(), "test account failed: {}", response["errcode"]);
         let token = response["access_token"].as_str().expect("token").to_owned();
         let user = response["user_id"].as_str().expect("user").to_owned();
         Self { token, user, sent: 0 }
@@ -410,7 +428,10 @@ pub fn request(method: &str, path: &str, token: &str, body: &Value) -> Value {
 fn request_at(version: &str, method: &str, path: &str, token: &str, body: &Value) -> Value {
     let url = format!("http://{}/_matrix/client/{version}{}", server(), path.replace('#', "%23"));
     let mut command = std::process::Command::new("curl");
-    command.args(["-s", "-X", method, &url, "-H", &format!("Authorization: Bearer {token}")]);
+    command.args(["-s", "-X", method, &url]);
+    if !token.is_empty() {
+        command.args(["-H", &format!("Authorization: Bearer {token}")]);
+    }
     if !body.is_null() {
         command.args(["-d", &body.to_string()]);
     }

@@ -48,8 +48,13 @@ pub(super) struct Desk {
     pub contacts: Arc<[UserId]>,
     pub ignored: Arc<[Person]>,
     pub profile: Option<Profile>,
+    pub appearances: profile::Appearances,
     pub presence: Option<OwnPresence>,
+    pub sharing: SocialSharing,
+    pub interest: profile::Interest,
+    pub signals: Arc<[ContactSignal]>,
     pub profile_editor: profile::Editor,
+    pub art: profile::Art,
     pub pane: Option<Pane>,
     pub discussion: Option<threads::Discussion>,
     pub thread_list: thread_list::Index,
@@ -156,38 +161,67 @@ impl Desk {
         }
     }
 }
+impl Salve {
+    pub(super) fn caption_height(&self) -> f32 {
+        match self.platform.kind() {
+            PlatformKind::Windows => 34.,
+            PlatformKind::Web => 0.,
+        }
+    }
+}
 pub(super) fn caption(view: &Salve, status: Option<Div>) -> Div {
     use WindowControlArea::*;
     let p = view.p;
     let t = view.t;
     let max = view.desk.maximized;
+    let signed_in = view.account().is_some();
+    let controls = if signed_in && !view.small() { 168. } else { 138. };
+    let community = view.community.as_ref().and_then(|id| view.space(id)).filter(|_| {
+        signed_in
+            && status.is_none()
+            && !matches!(view.page, Page::Settings(_))
+            && view.width >= 2. * controls + 112.
+    });
     row()
         .w_full()
         .flex_none()
-        .h(px(34.))
-        .bg(rgb(p.side))
+        .h(px(view.caption_height()))
+        .bg(rgb(p.rail))
         .child(
             row()
                 .window_control_area(Drag)
                 .h_full()
                 .flex_1()
-                .pl_4()
+                .px_3()
                 .gap_2()
-                .child(div().size(px(9.)).rounded_full().bg(rgb(SUN)))
-                .child(bold("Salve", 14., p.fg))
-                .children(status.map(|bar| bar.min_w_0().flex_1().overflow_hidden())),
+                .when_some(community, |d, c| {
+                    // Balance the controls so the title stays on the window's center line.
+                    d.min_w_0()
+                        .pl(px(controls + 12.))
+                        .justify_center()
+                        .child(view.community_avatar(c, 22.))
+                        .child(bold(view.name(&c.id).to_owned(), 14., p.fg).min_w_0().truncate())
+                })
+                .when_some(status, |d, bar| {
+                    d.child(
+                        center()
+                            .flex_1()
+                            .overflow_hidden()
+                            .child(bar.min_w_0().max_w_full().rounded_full().overflow_hidden()),
+                    )
+                }),
         )
-        .when(view.account().is_some() && view.dialog.is_none() && !view.small(), |d| {
-            d.child(view.tool("search", t.find_messages, show(Dialog::Finder)).size(px(30.)))
+        .when(signed_in && !view.small(), |d| {
+            if view.dialog.is_some() {
+                d.child(center().size(px(30.)).child(icon("search", 20., p.edge)))
+            } else {
+                d.child(view.tool("search", t.find_messages, show(Dialog::Finder)).size(px(30.)))
+            }
         })
         .children(
             [
                 (Min, "minus", t.minimize),
-                (
-                    Max,
-                    if max { "minimize" } else { "square" },
-                    if max { t.restore_window } else { t.maximize },
-                ),
+                (Max, if max { "copy" } else { "square" }, if max { t.restore_window } else { t.maximize }),
                 (Close, "x", t.close),
             ]
             .into_iter()
@@ -195,7 +229,10 @@ pub(super) fn caption(view: &Salve, status: Option<Div>) -> Div {
                 let close = Rc::clone(&view.platform);
                 center()
                     .id(ic)
+                    .role(gpui_kit::Role::Button)
                     .aria_label(title)
+                    .flex_none()
+                    .when(ic == "x", |d| d.group("window-close"))
                     .w(px(46.))
                     .h_full()
                     .window_control_area(area)
@@ -214,7 +251,10 @@ pub(super) fn caption(view: &Salve, status: Option<Div>) -> Div {
                         }
                         _ => w.zoom_window(),
                     })
-                    .child(svg().path(format!("icons/{ic}.svg")).size(px(15.)))
+                    .child(
+                        icon(ic, 16., p.fg)
+                            .when(ic == "x", |d| d.group_hover("window-close", |d| d.text_color(rgb(WHITE)))),
+                    )
             }),
         )
 }
@@ -298,7 +338,10 @@ impl Salve {
             .child(div().min_w_0().truncate().child(text))
     }
     pub(super) fn person_button(&self, person: &Person, id: String) -> Button {
-        let dialog = Dialog::Person(person.clone());
+        self.member_button(person, id, None)
+    }
+    pub(super) fn member_button(&self, person: &Person, id: String, room: Option<&RoomId>) -> Button {
+        let dialog = Dialog::Person(person.clone(), room.cloned());
         self.interactive(id, person.name.to_string(), show(dialog.clone()))
             .on_mouse_down(MouseButton::Right, context_menu(self.weak.clone(), dialog))
     }
@@ -320,7 +363,7 @@ impl Salve {
         let emoji = !editing && matches!(self.dialog, Some(Dialog::Emoji));
         if emoji {
             x = self.width - width - 16.;
-            y = self.height - if self.platform.kind() == PlatformKind::Windows { 133. } else { 99. };
+            y = self.height - self.caption_height() - 99.;
         }
 
         if matches!(self.dialog, Some(Dialog::Language))
@@ -329,17 +372,17 @@ impl Salve {
             && let Some(b) = self.desk.language_anchor.get()
         {
             x = b.origin.x.into();
-            y = f32::from(b.top()) - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
+            y = f32::from(b.top()) - self.caption_height();
         }
         let left = x.min(self.width - width - 8.).max(8.);
-        let available = self.height - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
+        let available = self.height - self.caption_height();
         let above = emoji || y > available * 0.5 && y + height > available - 10.;
         let fixed = !editing
-            && matches!(self.dialog, Some(Dialog::Forward(_) | Dialog::Person(_) | Dialog::React(_)));
+            && matches!(self.dialog, Some(Dialog::Forward(_) | Dialog::Person(..) | Dialog::React(_)));
         let height = if emoji {
             height.min((y - 11.).max(144.))
         } else if fixed {
-            (available - 16.).min(if matches!(self.dialog, Some(Dialog::Person(_))) { 570. } else { 544. })
+            (available - 16.).min(if matches!(self.dialog, Some(Dialog::Person(..))) { 570. } else { 544. })
         } else {
             height
         };

@@ -309,6 +309,10 @@ async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {
 
         C::SetDisplayName(name) => account::set_display_name(ctx, &name).await,
         C::SetAvatar(avatar) => account::set_avatar(ctx, avatar).await,
+        C::UploadProfileImage { slot, file } => {
+            crate::profile_media::upload(&*ctx.session()?, slot, file).await
+        }
+        C::LoadProfileImage { slot, id } => crate::profile_media::load(&*ctx.session()?, slot, &id).await,
         C::RefreshSecurity => {
             let _ = ctx.session()?.security_dirty.unbounded_send(());
             Ok(Outcome::Done)
@@ -371,10 +375,21 @@ async fn execute(ctx: &Rc<Ctx>, command: Command) -> Result<Outcome> {
         C::Report { room, event, reason } => ctx.session()?.report(&room, event.as_ref(), &reason).await,
         C::SetContact { user, saved } => ctx.session()?.set_contact(&user, saved).await,
         C::SetIgnored { user, ignored } => people::set_ignored(&ctx.session()?, &user, ignored).await,
-        C::SetPresence { mode, status } => ctx.session()?.presence.set(mode, status).await,
+        C::SetSocialSharing(settings) => ctx.session()?.save_sharing(ctx, settings),
+        C::SocialFocus { foreground, targets } => ctx.session()?.social.focus(foreground, &targets),
+        C::SetPresence { mode, status } => {
+            let session = ctx.session()?;
+            session.presence.set(&session.social, mode, status).await
+        }
         C::LoadProfileStyle => crate::profile::load(&*ctx.session()?).await,
+        C::LoadDeviceStyle => crate::profile::local(&*ctx.session()?).await.map(Outcome::DeviceStyle),
+        C::SetDeviceStyle(style) => crate::profile::save_local(&*ctx.session()?, style).await,
         C::SetProfileStyle(style) => crate::profile::save(&*ctx.session()?, style).await,
         C::LoadProfile(user) => people::load_profile(&*ctx.session()?, &user).await,
+        C::WatchRecognition(member) => crate::recognition::watch(ctx, &ctx.session()?, member),
+        C::UpdateRecognition { member, expected, change } => {
+            crate::recognition::edit(&*ctx.session()?, &member, &expected, change).await
+        }
         C::WatchMembers(room) => ctx.session()?.watch_members(ctx, &room),
         C::UnwatchMembers(room) => ctx.session()?.unwatch_members(&room),
         C::SetRole { room, user, role } => ctx.session()?.set_role(&room, &user, role).await,

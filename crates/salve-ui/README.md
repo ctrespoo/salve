@@ -19,6 +19,8 @@ cargo run --locked -p salve-ui --example demo -- watch light en
 
 The demo starts on Home. Select Bia Santos to open a direct chat. Open a group or the first community from the sidebar. Check the participant card, create a group, attach a file from the plus menu, paste an image, record a voice message or create a poll. Escape should return to the draft. Play the voice note, switch to another conversation and check that the compact player takes you back to the message. Press `Alt+Down` and `Alt+Up` to move between visible chats. Include `Shift` to visit only unread targets. In a community, check that collapsed categories, voice channels and rooms you have not joined are skipped. Launch with `sharing`, open the inbox and check that previews are hidden. Compare to `watch`, where only a remote participant is sharing. The demo simulates contacts and service replies. Test network behavior separately in the [local lab](../../infra/dev/README.md).
 
+In **My profile**, try the style preview, two short details, reset and revert. Compare the public and device editors. Select Busy in Availability and confirm that Do Not Disturb stays unchanged. Open a member's card from a community and compare it with a global contact card. The demo simulates a read-only badge. Use the [two-account checks](../../docs/profile-presence-validation.md) for encrypted exchange, media, administration and revocation.
+
 ### Layout, input and accessibility
 
 | Flags | What to check |

@@ -1,16 +1,8 @@
-// Windows integration test with an isolated desktop, a private DPAPI profile
-// and accounts provisioned exclusively on the development Synapse server.
+// The same disposable account and Windows profile survive a client restart.
 import { strict as assert } from 'node:assert';
-import { spawn, spawnSync } from 'node:child_process';
-import { once } from 'node:events';
-import { access, mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { join, resolve, dirname } from 'node:path';
-import { createInterface } from 'node:readline';
+import { withDesktop } from './desktop-driver.mjs';
 import { eventually, register } from './test-matrix.mjs';
 
-const executable = resolve('target/debug/salve.exe');
-assert.equal(process.platform, 'win32', 'This test requires Windows.');
-await access(executable);
 const me = await register('Lia Alves');
 const peer = await register('Bia Santos');
 const { room_id: room } = await peer.api('/createRoom', 'POST', {
@@ -24,63 +16,7 @@ const outgoing = async () => (await peer.api(root + '/messages?dir=b&limit=30'))
   .filter(m => m.sender === me.id && m.type === 'm.room.message');
 await send('Ready for tonight?', 1);
 
-const target = resolve('target');
-const home = await mkdtemp(join(target, 'desktop-test-'));
-
-async function launch(run) {
-  const child = spawn('powershell.exe', [
-    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'infra/dev/headless.ps1', executable,
-  ], {
-    windowsHide: true, stdio: ['pipe','pipe','ignore'],
-    env: { ...process.env, SALVE_HOME: home, SALVE_E2E: 'localhost:18008' },
-  });
-  const closed = once(child, 'close');
-  // Kill the whole tree. Stopping only powershell.exe would leave salve.exe holding the output pipe.
-  const stop = () => spawnSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore' });
-  const replies = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  const drive = async line => {
-    const verb = line.split(' ', 1)[0];
-    const deadline = AbortSignal.timeout(20000);
-    const timeout = new Promise((_, reject) => deadline.addEventListener('abort', () =>
-      reject(new Error('No response to ' + verb + '. Build salve-desktop with --features driver.'))));
-    child.stdin.write(line + '\n');
-    while (true) {
-      const reply = await Promise.race([replies.next(), timeout]);
-      assert(!reply.done, 'Window closed during ' + verb);
-      if (!reply.value.startsWith('{')) continue;
-      const result = JSON.parse(reply.value);
-      assert(result.ok, 'Driver failed during ' + verb);
-      return result;
-    }
-  };
-  const click = async (x,y) => { await drive('click ' + x + ' ' + y); await drive('wait 350'); };
-  const key = async k => { await drive('key ' + k); await drive('wait 180'); };
-  const type = async value => { await drive('type ' + JSON.stringify(value)); await drive('wait 200'); };
-  const capture = async name => {
-    if (process.env.SALVE_SCREENSHOTS) await drive('screenshot target/native-' + name + '.png');
-  };
-  try {
-    await drive('wait 3500');
-    await drive('resize 1280 834');
-    await drive('wait 650');
-    await run({ drive, click, key, type, capture });
-  } catch (error) {
-    // A build without the driver never reads 'quit', so asking it to close would hang.
-    stop();
-    await closed;
-    throw error;
-  }
-  child.stdin.end('quit\n');
-  const hung = setTimeout(stop, 20000);
-  const [code] = await closed;
-  clearTimeout(hung);
-  assert.equal(code,0,'Desktop client failed to shut down');
-}
-
-try {
-  await writeFile(join(home, 'settings.json'),JSON.stringify({
-    language: 'en', notify: '0', tray: '0', reduced: '1', 'sound.Message': '0',
-  }));
+await withDesktop('localhost:18008', async launch => {
   await launch(async ({ drive, click, key, type, capture }) => {
     await capture('login');
     await type(me.username);
@@ -114,7 +50,7 @@ try {
     await capture('draft');
     console.log('Windows sign-in, invitation, direct chat and outgoing text passed.');
   });
-  await launch(async ({ drive, click, key, capture }) => {
+  await launch(async ({ drive, click, key, type, capture }) => {
     await capture('restore');
     await click(178,274);
     await drive('wait 2000');
@@ -125,8 +61,57 @@ try {
     assert.equal((await outgoing()).length,2);
     assert.equal((await me.api('/devices')).devices.length,2);
     console.log('Windows session and draft restored without duplicate sends or devices.');
+    if (process.argv.includes('--profile')) {
+      await click(40, 790);
+      await drive('wait 1100');
+      await capture('my-profile');
+      await click(552, 611);
+      await capture('choose-mode');
+      await click(571, 288);
+      await click(526, 432);
+      await type('Concentrating');
+      await capture('choose-busy');
+      await key('enter');
+      const observed = () => peer.api('/presence/' + encodeURIComponent(me.id) + '/status');
+      await eventually('Busy is standard Matrix online', async () => {
+        const state = await observed();
+        return state.presence === 'online' && state.status_msg === 'Concentrating';
+      });
+      await drive('wait 1200');
+      await capture('busy-saved');
+
+      await drive('scroll 1120 700 0 -640');
+      await drive('wait 550');
+      await capture('edit-style');
+      // Save a style with an empty bio, then stage removal before confirming it.
+      await click(685, 337);
+      await click(618, 626);
+      await click(1182, 686);
+      await click(688, 781);
+      await drive('scroll 1120 709 0 -2800');
+      await drive('wait 650');
+      await capture('style-preview');
+      const field = 'io.github.ctrespoo.salve.profile';
+      const profile = async () => (await peer.api('/profile/' + encodeURIComponent(me.id)))[field];
+      assert.equal(await profile(), undefined);
+      await click(1171, 776);
+      const saved = await eventually('publish public style', profile);
+      assert.deepEqual(saved, { v: 2, cover: 'laje', palette: 'plum', gradient: true,
+        decoration: 'spark', fields: [], bio: '' });
+      await drive('wait 850');
+      await drive('scroll 1120 709 0 -2500');
+      await drive('wait 500');
+      await capture('published');
+      await click(578, 774);
+      await drive('scroll 1120 709 0 -2500');
+      await drive('wait 500');
+      await capture('style-defaults');
+      assert.deepEqual(await profile(), saved);
+      await click(1170, 773);
+      await drive('wait 1000');
+      await capture('cleared');
+      await eventually('remove style explicitly', async () => (await profile()) === undefined);
+      console.log('Windows Busy mapping, public style, preview and removal passed.');
+    }
   });
-} finally {
-  assert.equal(dirname(home),target);
-  await rm(home,{ recursive:true, force:true, maxRetries:4 });
-}
+});

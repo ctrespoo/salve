@@ -25,6 +25,7 @@ pub(crate) async fn set_avatar(ctx: &Ctx, avatar: Option<Upload>) -> Result<Outc
     let account = session.client.account();
     match avatar {
         Some(avatar) => {
+            let avatar = crate::profile_media::static_avatar(avatar).await?;
             let url = media::upload(&session.client, &avatar).await?;
             account.set_avatar_url(Some(&url)).await.map_err(error::sdk)?;
         }

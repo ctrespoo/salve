@@ -195,9 +195,10 @@ fn community_messages_media_moderation_and_recovery() {
     say(&mut alice, &general, "read yet?");
     see(&mut bob, &general, "read yet?");
     bob.ok(Command::MarkRead(general.clone()));
-    alice.wait("read receipt", |state| {
-        matches!(state.text(&general, "read yet?")?.delivery, Delivery::Read { by } if by >= 1).then_some(())
-    });
+    bob.wait("channel marked read", |state| (state.room(&general)?.unread == 0).then_some(()));
+    let posted = alice.state.text(&general, "read yet?").unwrap();
+    assert!(!matches!(posted.delivery, Delivery::Read { .. }));
+    assert!(posted.read_by.is_empty());
 
     step("announcement channel");
     open(&mut bob, &announcements);

@@ -86,6 +86,8 @@ impl Salve {
         }
         self.close_panel();
         self.desk.pane = Some(pane);
+        // Narrowing the header can remove the button that opened this panel.
+        self.focus.focus(w, cx);
         self.desk.reset_results();
         match pane {
             Pane::Thread => {}
@@ -362,7 +364,7 @@ impl Salve {
                         Role::Admin => &mut admins.1,
                         Role::Moderator => &mut mods.1,
                         _ => match m.presence {
-                            Presence::Online => &mut online.1,
+                            Presence::Online | Presence::Busy => &mut online.1,
                             Presence::Away => &mut away.1,
                             Presence::Offline => &mut offline.1,
                             Presence::Unknown => &mut unknown.1,
@@ -398,13 +400,13 @@ impl Salve {
                                     let button = if m.state == MemberState::Requesting
                                         && let Some(id) = &s.chat
                                     {
-                                        s.hit(
+                                        s.interactive(
                                             format!("side-{j}"),
                                             s.t.requests_title,
                                             show(Dialog::Moderate(id.clone(), m.person.id.clone())),
                                         )
                                     } else {
-                                        s.person_button(&m.person, format!("side-{j}"))
+                                        s.member_button(&m.person, format!("side-{j}"), s.chat.as_ref())
                                     };
                                     d.child(
                                         button
@@ -674,7 +676,7 @@ impl Salve {
             return d.child(self.menu(
                 "user",
                 format!("{} · {user}", self.t.person_profile),
-                show(Dialog::Person(self.contact_person(&user))),
+                show(Dialog::Person(self.contact_person(&user), None)),
             ));
         }
         if navigate
@@ -814,6 +816,9 @@ impl Salve {
             return d.when(m.reactions.is_empty(), |d| d.child(self.hint(t.none)));
         }
 
+        if !self.direct_chat() {
+            return d.child(self.hint(t.none));
+        }
         let items = match kind {
             InfoKind::ThreadReply => self.desk.discussion.as_ref().map(|view| view.items.as_ref()),
             InfoKind::Message => self.raw_history.as_ref().map(|timeline| timeline.items.as_ref()),
@@ -869,24 +874,55 @@ impl Salve {
         cx.write_to_clipboard(ClipboardItem::new_string(value));
         self.desk.notice = Some((ActionNotice::Copied, self.platform.now_ms() + 1600));
     }
-    pub(super) fn profile_card(&self, person: &Person) -> Div {
+    pub(super) fn profile_card(&self, person: &Person, cx: &App) -> Div {
         let t = self.t;
         let p = self.p;
         let profile = self.desk.profile.as_ref();
         let v = profile.map_or(person, |pr| &pr.person);
-        let cover = profile.map_or(ProfileCover::Auto, |pr| pr.style.cover);
+        if let Some(editor) = self.recognition_editor(v, cx) {
+            return editor;
+        }
+        let default = ProfileStyle::default();
+        let appearance = self.card_style();
+        let (style, shared_style) = appearance.unwrap_or((&default, false));
+        let waiting = appearance.is_none()
+            && profile.is_none()
+            && self.pending(|cmd| matches!(cmd, Command::LoadProfile(id) if *id == v.id));
+        let cover = self.banner_art(style, true);
+        let banner =
+            if waiting || (style.banner.is_some() && cover.is_none() && !self.desk.art.banner_failed()) {
+                div()
+                    .w_full()
+                    .flex_none()
+                    .h(px(94.))
+                    .rounded(px(11.))
+                    .bg(rgb(p.soft))
+                    .when(self.slow(|cmd| matches!(cmd, Command::LoadProfile(id) if *id == v.id)), |d| {
+                        d.child(row().justify_end().p_3().child(icon("loader", 16., p.sub)))
+                    })
+            } else {
+                profile::styled_banner(style, v.id.as_str(), 94., cover)
+            };
         let user = v.id.clone();
         let mut d = col()
             .gap_1()
-            .child(profile::banner(cover, v.id.as_str(), 94.))
+            .child(banner)
             .child(
                 row()
                     .px_3()
                     .mt(px(-40.))
                     .gap_2()
-                    .child(center().size(px(86.)).rounded_full().bg(rgb(p.panel)).child(self.face(v, 76.)))
+                    .child(
+                        center()
+                            .size(px(86.))
+                            .rounded_full()
+                            .bg(rgb(p.panel))
+                            .child(self.photo_art(style, 76., true).unwrap_or_else(|| self.face(v, 76.))),
+                    )
                     .when_some(profile, |d, pr| {
-                        let Some((status, c)) = self.presence_style(pr.presence) else {
+                        let Some((status, c)) =
+                            self.presence_style(self.contact_presence(&v.id, pr.presence))
+                        else {
                             return d;
                         };
                         d.child(presence_label(status, c).mt_10())
@@ -986,12 +1022,17 @@ impl Salve {
                     .child(label(status.to_owned(), 14., p.fg).min_w_0().flex_1().whitespace_normal()),
             );
         }
-        if let Some(pr) = profile.filter(|pr| !pr.style.bio.is_empty()) {
-            d = d.child(label(pr.style.bio.to_string(), 15., p.fg).mx_3().my_1().whitespace_normal());
+        if shared_style {
+            d = d.child(self.hint(t.profile_received).mx_3());
         }
+        if !style.bio.is_empty() {
+            d = d.child(label(style.bio.to_string(), 15., p.fg).mx_3().my_1().whitespace_normal());
+        }
+        d = d
+            .children(style.fields.iter().map(|text| self.hint(text.to_string()).mx_3().whitespace_normal()));
         let ignored = profile.is_some_and(|pr| pr.ignored) || self.desk.ignored.iter().any(|x| x.id == v.id);
         if !ignored {
-            d = d.child(self.profile_actions(v));
+            d = d.children(self.recognition_panel()).child(self.profile_actions(v));
         }
         if other {
             d = d.child(self.rule());

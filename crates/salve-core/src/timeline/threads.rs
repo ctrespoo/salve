@@ -309,8 +309,7 @@ impl Session {
         if item.content().thread_root().as_deref() != Some(parse_event(&id.root)?.as_ref()) {
             return Err(error::not_found("Expected a reply in this thread"));
         }
-        let receipt =
-            if self.privacy.get().public_read { ReceiptType::Read } else { ReceiptType::ReadPrivate };
+        let receipt = self.read_receipt(&self.room(&id.room)?);
         open.timeline.send_single_receipt(receipt, event).await.map_err(error::sdk)?;
         Ok(Outcome::Done)
     }

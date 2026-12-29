@@ -30,10 +30,12 @@ Revoking a device invalidates its Matrix tokens. It cannot erase local files or 
 
 **Settings → Privacy** controls public read receipts, delivery acknowledgements and typing indicators. These switches default to on and are local to this installation or browser origin. Apply the settings on every device you use. Disabling a switch cannot recall an event already sent. If saving settings fails, check the warning and retry before restarting.
 
-- The clock indicates an outgoing message in progress. One check means the homeserver accepted it.
+Salve sends and displays public read receipts only in individual direct chats. Groups (even with two people), community channels, notes and their threads use private receipts to clear unread counts. This also applies to **Mark as read**.
+
+- The clock indicates an outgoing message in progress. In a direct chat one check means the homeserver accepted it.
 - Two plain checks indicate that a compatible recipient device reported the direct message. This can happen during background sync without opening the conversation.
 - Two highlighted checks indicate a public Matrix read receipt covering the message. Opening the inbox alone leaves chats unread. Automatic reads target an event visible at the live end of the focused conversation. On a wide screen, Escape returns to the inbox after you close any open panel or reply. Marking a chat read explicitly also advances the receipt.
-- Open **Message info** to see the send time and each available reader's latest public receipt. An earlier message can be covered by a later receipt. Its timestamp is the time of the receipt, so it may be later than when the person first saw that message. Salve only shows public receipts recorded by the Matrix SDK. Typing, replies and locally inferred positions do not count.
+- In a direct chat, open **Message info** for the send time and the other person's latest public receipt. An earlier message can be covered by a later receipt. Its timestamp is the time of the receipt, so it may be later than when the person first saw that message. Salve only shows public receipts recorded by the Matrix SDK. Typing, replies and locally inferred positions do not count.
 - Turning off public receipts keeps the account's unread position in sync with a private receipt. The homeserver and your own sessions can still see it. Other clients may have independent behavior. See [Matrix receipts](https://spec.matrix.org/latest/client-server-api/#receipts).
 - The absence of a check never establishes that a person did not receive or read something. A delayed sync, unavailable keys, a privacy setting or a different Matrix client can skip a stage. Read receipts report a client's position, not a person's attention.
 
@@ -57,7 +59,7 @@ Salve keeps thread replies visible in chronological chat history. Open the reply
 
 Open **Threads** in a group or channel to see recent discussions, including those whose first message is outside the current timeline. **Participated** asks for discussions where you started the thread or replied. The provider handles the [thread list](https://spec.matrix.org/latest/client-server-api/#get_matrixclientv1roomsroomidthreads) request and sees the selected filter. Previews depend on the history and keys available to the current device.
 
-Viewing the end of the panel can advance its thread receipt. The main conversation still uses an unthreaded receipt when its latest message is visible, including replies visible in that timeline. Both follow the public read setting.
+Viewing the end of the panel can advance its thread receipt. The main conversation still uses an unthreaded receipt when its latest message is visible, including replies visible in that timeline. Only direct chats use the public read setting.
 
 ## Personal notes
 
@@ -139,13 +141,43 @@ A profile QR code is generated on your device. It contains a public [matrix.to l
 
 In a joined group or channel, choose **Room settings → My nickname**. Saving changes your [room membership](https://spec.matrix.org/latest/client-server-api/#mroommember). Other members and the provider can see that name, even when the room encrypts messages. The user ID stays the same. Changing the account's public profile later can overwrite a nickname. **Use profile name** copies the current name into the draft. Save to publish it. Salve appends the Matrix ID to a name when the SDK reports a [name collision](https://spec.matrix.org/latest/client-server-api/#calculating-the-display-name-for-a-user).
 
-Treat your display name, photo, bio and profile cover as public. On supporting providers, Salve stores a short plain-text `bio` and a built-in `cover` identifier in `io.github.ctrespoo.salve.profile`. The selectable artwork ships inside the app. Other clients may ignore these fields. See the [Matrix profile fields capability](https://spec.matrix.org/latest/client-server-api/#mprofile_fields-capability).
+Treat the Matrix display name and avatar as public. On supporting providers, saving the public style writes `io.github.ctrespoo.salve.profile`. It includes a bio, built-in cover, palette, gradient, personal decoration and up to two extra plain-text details. Clients can ignore this field. Public profile data can be copied and cached. Salve keeps recent public styles in memory for quick reopening. Saving your public profile replaces that preview. Device drafts and styles received from contacts stay separate. See the [Matrix profile fields capability](https://spec.matrix.org/latest/client-server-api/#mprofile_fields-capability).
 
-In **My profile → Availability**, you can request Online, Away or Appear offline. Salve restores this device’s selection before starting sync. Your Matrix server and other devices can report a different state. **Appear offline** requests offline presence and clears the status message. It does not hide activity such as sending messages, joining calls, typing or sending receipts.
+The **device copy** is a separate style in this Matrix account's local SDK store. Salve protects the copy with Windows DPAPI before writing it to SQLite. The Web client uses the SDK's encrypted IndexedDB storage. Scripts on the same origin can also access the session record. Salve opens that editor if the server explicitly lacks support. A capability error leaves the public save unavailable. Changing capabilities never publishes a local draft. A new device or fresh sign-in does not automatically recover a device copy. Restoring defaults and saving removes Salve's known style settings. Salve keeps unknown extensions when editing.
+
+**Share local style with contacts** starts off separately from availability. Turn it on in **Settings → Privacy** or in the device copy editor to request and answer requests from eligible contacts. Both people need to opt in and meet the same contact, direct chat, device and block checks described below. If Salve can no longer read the contact list, the last readable copy can still appear on screen but cannot authorize either extension. Opening a card with no public style can reveal that you are using Salve. One encrypted request can reach several signed devices. The newest valid reply stays in memory for at most two minutes. Salve does not subscribe to future changes. Blocking someone, losing the direct chat, signing out or turning sharing off discards that cache. A contact can keep a copy outside Salve. Appear offline stops both requests and replies on this device.
+
+Selecting a photo, GIF or banner uploads the file immediately to the Matrix media repository, even before saving an edited style. The provider receives the file and any embedded metadata. A public style publishes the media references. A contact-only copy limits who gets the references from Salve. People can pass on those references and files. Cancelling an edit or removing a link leaves the uploaded file on the provider. Use the built-in art if you want to avoid uploading media. Viewing a card can request its files from your provider, which can fetch remote media through federation.
+
+In **My profile → Availability**, choose Online, Away, Busy or Appear offline. Busy requests Online on Matrix and has no effect on notifications or Do Not Disturb. Salve restores this device’s selection before starting sync. Your Matrix server and other devices can report a different state. **Appear offline** requests offline presence and clears the status message. It does not hide activity such as sending messages, joining calls, typing or sending receipts.
 
 Treat a [Matrix presence message](https://spec.matrix.org/latest/client-server-api/#presence) as visible to people who share rooms with you. It is separate from the bio. Salve asks your provider for it while connected and does not save its text with the login. The app refreshes presence for up to 50 recent direct contacts and up to 50 members per open member list on supporting providers. A profile lookup can also request presence.
 
+### Optional contact availability
+
+**Settings → Privacy** offers contact availability, off by default on each device. Both people must save the other contact, opt in and have a joined invite-only direct chat with each other. Saving someone alone does not confirm a friendship. An ignored user is ineligible. Opening a focused chat or card can send a request even with native presence, so compatible contacts can show Busy. A request reveals use of Salve. It can reach an account that has not opted in. Ineligible recipients send no reply or reason.
+
+Requests and replies use encrypted [Matrix device messages](https://spec.matrix.org/latest/client-server-api/#send-to-device-messaging). The server sees routing, device IDs, timing and volume. A request names the existing direct room inside the encrypted payload. Availability replies carry the manual selection without the Matrix status text. The receiving client requires an Olm device authenticated by the SDK, signed by its owner's identity and currently eligible. Owner signing does not establish that you personally verified the identity. Verify contacts separately.
+
+Interest lasts at most two minutes. Closing the view stops renewals. The app does not poll the contact list or publish availability in a room. A focused device can reply while open, then send changes to the requesting device within its window. Appear offline suppresses supplementary requests and replies, without a final update. A previous signal can remain until expiry. One invisible device does not clear other devices' signals. Silence can mean a closed app, unavailable keys, a privacy choice or an incompatible client. It never establishes offline status. Delivery receipts, messages, typing and voice work independently.
+
+### Polls
+
 Polls use the [MSC3381 event family](https://github.com/matrix-org/matrix-spec-proposals/pull/3381) supported by the Matrix SDK. A ballot identifies its sender. Hiding results until closure is a display choice. Other clients or participants with access to the events can count votes earlier. Changing or withdrawing a vote changes the current count and does not erase previously transmitted events.
+
+## Community tags and badges
+
+Open a member's card from a community to see the community name, its tag and that person's verified badges. Select the community row to check its exact Matrix ID or learn what a badge means. Names and tags can repeat. Badges describe contributions and grant no permissions. Global profile links and direct chats omit these affiliations.
+
+Administrators can open a card from **Members**, edit the tag shared by everyone or choose **Badges** for that member. Review the proposed changes before confirming. If the Space permits ordinary members to publish these events, enabling tags and badges requires a separate confirmation to raise the two event thresholds to 100. The client preserves stricter thresholds and unrelated settings. Check who can edit the Space's power levels first.
+
+After publishing a tag, administrators can select **Badges → Create badge**. Each Space can have 24 custom badges alongside the three built-in ones. Give each a name (up to 24 characters), a description (up to 96 characters) and one of six colors. Without an image the badge shows its initial. The editor accepts PNG or JPEG files up to 4 MiB and 4096 pixels per side. It crops the center square locally and sends a static 192 × 192 PNG without the original filename or metadata only after confirmation. This image is unencrypted Matrix media. Anyone with access can copy it and servers can retain it after deletion.
+
+Creating a badge does not give it to anyone. Select one or more badges on a member's card and review the changes. Editing a design updates it for everyone who has it. Deleting it removes it from current profiles. Reusing its name creates a new badge with no recipients. If permissions change, Salve can no longer verify the previous catalog. After republishing the tag, an administrator can explicitly reset that catalog. This discards all custom designs.
+
+The tag, catalog and assignments are [Matrix state events](https://spec.matrix.org/latest/client-server-api/#put_matrixclientv3roomsroomidstateeventtypestatekey). They are visible to the provider and to anyone with access to that state, including through federation, even if chat messages are encrypted. An assignment identifies the recipient and its sender. Removing the tag, revoking a badge or leaving does not erase earlier events or copies. Avoid issuing a badge if it could expose a sensitive affiliation.
+
+Salve hides unverified recognition, including after loss of access or an issuer leaving. Changing the power levels requires publishing the tag again. Publishing a new tag invalidates earlier badges. A new membership event, including a rejoin or a name or photo update in that Space, requires issuing that member's badges again. Offline or incompatible clients can still display ordinary profiles.
 
 ## Voice notes
 

@@ -1,4 +1,4 @@
-use crate::{CallOutcome, EventId, MediaId, RoomId, UserId};
+use crate::{CallOutcome, EventId, MediaId, ProfileMediaId, RoomId, UserId};
 use std::sync::Arc;
 
 /// Control characters and bidirectional overrides, which can disguise displayed text.
@@ -44,6 +44,7 @@ pub struct Person {
 pub enum Presence {
     Online,
     Away,
+    Busy,
     Offline,
     /// The homeserver does not report presence.
     Unknown,
@@ -56,6 +57,7 @@ pub enum Availability {
     #[default]
     Online,
     Away,
+    Busy,
     Invisible,
 }
 
@@ -72,11 +74,35 @@ impl Availability {
 
     pub fn requested(self) -> Presence {
         match self {
-            Self::Online => Presence::Online,
+            Self::Online | Self::Busy => Presence::Online,
             Self::Away => Presence::Away,
             Self::Invisible => Presence::Offline,
         }
     }
+}
+
+/// Independent opt-ins scoped to one account and device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct SocialSharing {
+    pub presence: bool,
+    pub profile: bool,
+}
+
+/// A visible direct chat or card with its existing direct room.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SocialTarget {
+    pub user: UserId,
+    pub room: RoomId,
+    pub card: bool,
+}
+
+/// Ephemeral observations for a focused peer. Never persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContactSignal {
+    pub user: UserId,
+    pub presence: Option<Presence>,
+    pub style: Option<ProfileStyle>,
 }
 
 /// Local setting and the latest observation from the provider.
@@ -184,6 +210,11 @@ impl Room {
 }
 
 impl RoomKind {
+    /// Only individual conversations exchange public read receipts.
+    pub fn is_direct(&self) -> bool {
+        matches!(self, Self::Direct { .. })
+    }
+
     /// Standalone conversations share the inbox and bubble layout.
     pub fn is_chat(&self) -> bool {
         matches!(self, Self::Notes { .. } | Self::Direct { .. } | Self::Group)
@@ -288,15 +319,90 @@ pub enum HistoryAccess {
     Anyone,
 }
 
-/// Public text and built-in art. No remote images, markup or arbitrary colors.
+/// Only catalog colors can be displayed. User text stays on a theme surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfilePalette {
+    #[default]
+    Sun,
+    Lagoon,
+    Plum,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileDecoration {
+    #[default]
+    None,
+    Flower,
+    Wave,
+    Spark,
+}
+
+/// Profile-specific limits apply to both upload and download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProfileSlot {
+    AvatarGif,
+    Banner,
+}
+
+impl ProfileSlot {
+    /// Enforce before loading the selected file and again at the network boundary.
+    pub const MAX_BYTES: usize = 1024 * 1024;
+}
+
+/// Bounded, decoded BGRA data. Only the card may animate it.
+#[derive(Clone, PartialEq)]
+pub struct ProfileFrame {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub delay_ms: u32,
+}
+
+impl std::fmt::Debug for ProfileFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProfileFrame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Plain text and catalog selections. A decoration never confers a role.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfileStyle {
     pub bio: Arc<str>,
     pub cover: ProfileCover,
+    pub palette: ProfilePalette,
+    pub gradient: bool,
+    pub decoration: ProfileDecoration,
+    pub fields: Arc<[Arc<str>]>,
+    pub avatar_gif: Option<ProfileMediaId>,
+    pub banner: Option<ProfileMediaId>,
 }
 
 impl ProfileStyle {
     pub const BIO_LIMIT: usize = 160;
+    pub const FIELD_LIMIT: usize = 48;
+    pub const MAX_FIELDS: usize = 2;
+
+    pub fn valid(&self) -> bool {
+        Self::valid_text(&self.bio)
+            && self.fields.len() <= Self::MAX_FIELDS
+            && self.fields.iter().all(|s| Self::valid_field(s))
+    }
+
+    pub fn valid_field(value: &str) -> bool {
+        !value.trim().is_empty()
+            && value.chars().take(Self::FIELD_LIMIT + 1).count() <= Self::FIELD_LIMIT
+            && Self::valid_text(value)
+    }
+
+    /// Profile text is displayed literally, with no markup or style interpretation.
+    pub fn valid_text(value: &str) -> bool {
+        Self::valid_bio(value) && !value.contains(['<', '>'])
+    }
 
     /// Count Unicode scalars. Exclude control and bidirectional override characters.
     pub fn valid_bio(bio: &str) -> bool {

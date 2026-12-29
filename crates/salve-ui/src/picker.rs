@@ -268,7 +268,7 @@ impl Salve {
             }
             let weak = self.weak.clone();
             tabs = tabs.child(
-                self.hit(format!("tab-{i}"), title, move |s, w, cx| {
+                self.selectable(format!("tab-{i}"), title, active, move |s, w, cx| {
                     s.desk.group = i;
                     s.set(Field::PaletteQuery, "", w, cx);
                     s.focus_palette(w, cx)
@@ -277,7 +277,6 @@ impl Salve {
                 .size(px(if self.width < 380. { 29. } else { 33. }))
                 .text_size(px(19.))
                 .child(key)
-                .when(active, |d| selected_button(d, p))
                 .on_hover(emoji_hover(weak, key, title)),
             )
         }
@@ -320,7 +319,7 @@ impl Salve {
         if self.desk.tone_open {
             d = d.child(row().justify_center().gap_2().p_1().bg(rgb(p.soft)).rounded(px(10.)).children(
                 tones.into_iter().enumerate().map(|(i, key)| {
-                    self.hit(format!("tone-{i}"), t.tone, move |s, w, cx| {
+                    self.selectable(format!("tone-{i}"), t.tone, i == self.desk.tone, move |s, w, cx| {
                         s.desk.tone = i;
                         s.desk.tone_open = false;
                         s.focus_palette(w, cx);
@@ -330,7 +329,6 @@ impl Salve {
                     .text_size(px(20.))
                     .justify_center()
                     .child(key)
-                    .when(i == self.desk.tone, |d| selected_button(d, p))
                 }),
             ))
         } else {
@@ -525,14 +523,13 @@ impl Salve {
                     _ => None,
                 };
                 let shortcut = matches!(item.choice, Choice::Shortcut(_));
-                self.hit(format!("suggest-{i}"), name.clone(), move |s, w, cx| {
+                self.selectable(format!("suggest-{i}"), name.clone(), i == selected, move |s, w, cx| {
                     s.insert_suggestion(start, &item, w, cx)
                 })
                 .px_3()
                 .h(px(39.))
                 .flex_none()
                 .gap_2()
-                .when(i == selected, |d| selected_button(d, p))
                 .children(face)
                 .child(
                     bold(value, 16., if shortcut { p.accent } else { p.fg })

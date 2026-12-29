@@ -52,6 +52,7 @@ pub enum FailureKind {
     },
     NotFound,
     InvalidSticker,
+    InvalidProfileImage,
     PresenceUnconfirmed,
     /// The selected files would exceed the memory or count budget for one draft.
     AttachmentLimit {

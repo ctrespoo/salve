@@ -165,7 +165,9 @@ async fn content_of(session: &Session, room: &SdkRoom, kind: &MessageType) -> Pr
 
 fn message_like(event: &TimelineEvent) -> Option<AnySyncMessageLikeEvent> {
     match event.raw().deserialize().ok()? {
-        AnySyncTimelineEvent::MessageLike(event) => Some(event),
+        AnySyncTimelineEvent::MessageLike(event) => {
+            (!timeline::verification_request(&event)).then_some(event)
+        }
         AnySyncTimelineEvent::State(_) => None,
     }
 }

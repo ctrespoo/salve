@@ -41,6 +41,7 @@ mod people;
 mod photos;
 mod qr;
 mod quiet;
+mod recognition;
 mod selection;
 mod settings;
 mod shared;
@@ -157,6 +158,11 @@ enum Field {
     MemberQuery,
     DisplayName,
     Bio,
+    ProfileLine1,
+    ProfileLine2,
+    CommunityTag,
+    BadgeName,
+    BadgeDescription,
     PollQuestion,
     PollOption(usize),
 }
@@ -206,7 +212,10 @@ enum Dialog {
     AddToChat,
     ChooseContact(RoomId),
     ShareContact(Person),
-    ConfirmContact { person: Person, room: RoomId },
+    ConfirmContact {
+        person: Person,
+        room: RoomId,
+    },
     Stickers(RoomId),
     Availability,
     Quiet,
@@ -216,7 +225,8 @@ enum Dialog {
     Stage,
     RoleFilter,
     Language,
-    Person(Person),
+    /// Only a real channel sender or member entry supplies a room for Space recognition.
+    Person(Person, Option<RoomId>),
     React(MessageId),
     Info(Arc<Message>, InfoKind),
     Forward(Arc<[EventId]>),
@@ -233,7 +243,10 @@ enum Dialog {
     Waiting,
     NewChat,
     ChatLists(Option<RoomId>),
-    EditList { list: Option<ChatList>, room: Option<RoomId> },
+    EditList {
+        list: Option<ChatList>,
+        room: Option<RoomId>,
+    },
     Directory,
     Finder,
     Calendar(calendar::Picker),
@@ -247,7 +260,11 @@ enum Dialog {
     Room(RoomId),
     Settings(RoomId),
     Moderate(RoomId, UserId),
-    Confirm { title: String, detail: String, action: Command },
+    Confirm {
+        title: String,
+        detail: String,
+        action: Command,
+    },
     Message(Arc<Message>),
     Emoji,
     Search,
@@ -290,6 +307,7 @@ struct Form {
     pending: Vec<RequestId>,
     settings: manage::Section,
     profile_tab: profile::Section,
+    recognition: Option<recognition::Panel>,
     discard: bool,
     history: Option<HistoryAccess>,
     notify: Option<NotifyMode>,
@@ -363,6 +381,7 @@ enum Pending {
     Live(RoomId),
     Pin(RoomId),
     Profile(UserId),
+    ProfileImage(ProfileSlot, ProfileMediaId),
     SaveStyle,
     CopyLink,
     Voice(RoomId, Recording, Option<EventId>),
@@ -444,6 +463,7 @@ impl Requests {
             !matches!(
                 op,
                 Pending::People
+                    | Pending::Profile(_)
                     | Pending::Date
                     | Pending::Find
                     | Pending::Directory(_)
@@ -632,6 +652,11 @@ impl Salve {
             MemberQuery,
             DisplayName,
             Bio,
+            ProfileLine1,
+            ProfileLine2,
+            CommunityTag,
+            BadgeName,
+            BadgeDescription,
             PollQuestion,
         ]
         .into_iter()
@@ -701,6 +726,9 @@ impl Salve {
                         Password if this.dialog.is_none() => this.login(w, cx),
                         DevicePassword => this.submit_device_sign_out(w, cx),
                         Status => this.save_presence(w, cx),
+                        CommunityTag => this.preview_tag(w, cx),
+                        BadgeName => this.focus_field(BadgeDescription, w, cx),
+                        BadgeDescription => this.preview_badge(w, cx),
                         StickerDescription => this.post_sticker_image(w, cx),
                         Coordinates if matches!(this.dialog, Some(Dialog::Location(_))) => {
                             this.focus_field(PlaceLabel, w, cx)
@@ -846,9 +874,10 @@ impl Salve {
             provider: None,
             // Isolated desktop tests must not contact public homeservers on startup.
             server: if cfg!(feature = "driver")
-                && std::env::var("SALVE_E2E").as_deref() == Ok("localhost:18008")
+                && let Ok(host @ ("localhost:18008" | "127.0.0.1:18018")) =
+                    std::env::var("SALVE_E2E").as_deref()
             {
-                "localhost:18008".into()
+                host.into()
             } else {
                 entry::DEFAULT_PROVIDER.into()
             },
@@ -912,6 +941,9 @@ impl Salve {
                 // Permission prompts can briefly take focus. Pause only an existing capture.
                 s.pause_recording();
             }
+            let foreground = events::active(w);
+            s.social_focus(foreground);
+            s.sync_recognition(foreground);
             s.read_visible(w);
             cx.notify()
         })
@@ -929,6 +961,8 @@ impl Salve {
         paste::listen(w, cx);
         #[cfg(target_arch = "wasm32")]
         talk::listen(cx);
+        #[cfg(target_arch = "wasm32")]
+        profile::listen(cx);
         s.send(Command::RefreshMediaDevices);
         s.apply_theme(cx);
         s.localize(w, cx);
@@ -1007,6 +1041,9 @@ impl Salve {
     fn room(&self, id: &RoomId) -> Option<&Room> {
         self.rooms.iter().find(|r| r.id == *id).map(AsRef::as_ref)
     }
+    fn direct_chat(&self) -> bool {
+        self.current().is_some_and(|r| r.kind.is_direct() && r.membership == Membership::Joined)
+    }
     fn current(&self) -> Option<&Room> {
         self.room(self.chat.as_ref()?)
     }
@@ -1057,7 +1094,7 @@ impl Salve {
         let op = match &cmd {
             Command::KeywordAlerts(KeywordChange::Add(_)) => Pending::AddedKeyword,
             Command::KeywordAlerts(_) => Pending::Keywords,
-            Command::SetProfileStyle(_) => Pending::SaveStyle,
+            Command::SetProfileStyle(_) | Command::SetDeviceStyle(_) => Pending::SaveStyle,
             Command::SendText { room, .. } if matches!(self.dialog, Some(Dialog::ConfirmContact { .. })) => {
                 Pending::SendContact(room.clone())
             }
@@ -1100,6 +1137,9 @@ impl Salve {
             cx.notify();
         }
         self.update_feedback(cx);
+        let now = self.platform.now_ms();
+        self.desk.appearances.prune(now);
+        self.desk.art.expire(now, cx);
         self.refresh_quiet(cx);
         self.refresh_badge(w);
         self.handle_alert_click(w, cx);
@@ -1291,6 +1331,10 @@ impl Render for Salve {
                 self.drawer = true;
             }
         }
+        let foreground = events::active(w);
+        self.social_focus(foreground);
+        self.sync_profile_media(foreground, cx);
+        self.sync_recognition(foreground);
         self.platform.set_back_steps(self.back_steps());
         self.suspend_recording();
         self.desk.maximized = w.is_maximized();
@@ -1461,7 +1505,20 @@ impl Render for Salve {
                     .bg(rgb(p.tint)),
                 )
             }
-            root = root.children(self.playback_bar()).child(self.workspace(cx));
+            let playback = self.playback_bar();
+            // Round the inside corner only where the title bar meets the rail.
+            let corner = self.platform.kind() == PlatformKind::Windows
+                && !self.expanded
+                && (!self.small() || self.drawer)
+                && self.error.is_none()
+                && self.desk.partial.is_none()
+                && self.desk.failure.is_none()
+                && self.desk.recording.is_none()
+                && playback.is_none();
+            root = root.children(playback).child(self.workspace(cx)).when(corner, |d| {
+                // The same inside curve meets the sidebar or the chat at narrow widths.
+                d.child(icon("rail-corner", 18., p.rail).absolute().top_0().left(px(self.rail_width())))
+            });
             if let Some((action, reason, _)) = self.desk.rejected {
                 let detail = match reason {
                     FailureKind::PermissionDenied => self.t.request_refused.to_owned(),
@@ -1500,7 +1557,7 @@ impl Render for Salve {
         if let Some(dialog) = &self.dialog {
             use gpui_kit::{Animation, AnimationExt as _};
             let modal = self.modal(dialog, cx);
-            root = if self.reduced || matches!(dialog, Dialog::Language) {
+            root = if self.reduced || cx.reduce_motion() || matches!(dialog, Dialog::Language) {
                 root.child(modal)
             } else {
                 root.child(modal.with_animation(
@@ -1532,7 +1589,7 @@ impl Render for Salve {
             && self.desk.text_menu.is_none()
         {
             let rail = self.dialog.is_none() && *x < 80.;
-            let y = y - if self.platform.kind() == PlatformKind::Windows { 34. } else { 0. };
+            let y = y - self.caption_height();
             let top = if rail {
                 y - 17.
             } else if y < 100. {

@@ -80,7 +80,10 @@ struct Dirty {
 
 impl Dirty {
     fn sync(&mut self, session: &Session, updates: matrix_sdk::sync::RoomUpdates) {
-        session.timelines.receipt_changes(&updates);
+        // Release expired passive Space cursors as sync advances. No timer
+        // or extra network activity when the client is idle.
+        session.recent_recognition.borrow_mut().expire();
+        session.receipt_changes(&updates);
         self.rooms.extend(updates.iter_all_room_ids().cloned());
     }
 
@@ -249,6 +252,9 @@ async fn run(
 
         let new_communities = published_communities.as_ref() != Some(&communities);
         if new_communities {
+            crate::recognition::clear_if(&session, |member| {
+                !communities.iter().any(|s| s.id == member.space && s.membership == Membership::Joined)
+            });
             published_communities = Some(Arc::clone(&communities));
             session.emit(Event::Communities(communities));
         }
@@ -258,6 +264,7 @@ async fn run(
         if !unchanged {
             let rooms: Arc<[Arc<Room>]> = rooms.into();
             session.presence.track_chats(&rooms);
+            session.social.revalidate(&session);
             published_rooms = Some(Arc::clone(&rooms));
             session.emit(Event::Rooms(rooms));
         }
@@ -269,10 +276,20 @@ async fn run(
 
 /// Notify callers waiting for a joined room only after the UI events have been queued.
 fn publish_listed(session: &Session, rooms: Option<&[Arc<Room>]>, communities: Option<&[Arc<Community>]>) {
-    let rooms = rooms.into_iter().flatten().map(|room| (&room.id, &room.membership));
-    let communities = communities.into_iter().flatten().map(|space| (&space.id, &space.membership));
-    let joined = rooms.chain(communities).filter(|(_, membership)| **membership == Membership::Joined);
-    session.listed.send_replace(joined.map(|(id, _)| id.clone()).collect());
+    let rooms = rooms.into_iter().flatten().filter(|r| r.membership == Membership::Joined).map(|room| {
+        let peer = match &room.kind {
+            RoomKind::Direct { with, .. } => Some(with.clone()),
+            _ => None,
+        };
+        (room.id.clone(), peer)
+    });
+    let spaces = communities
+        .into_iter()
+        .flatten()
+        .filter(|s| s.membership == Membership::Joined)
+        .map(|space| (space.id.clone(), None));
+    let previous = session.listed.send_replace(rooms.chain(spaces).collect());
+    session.refresh_receipt_peers(&previous);
 }
 
 /// Read the current membership once for the last active time and the local nickname.
@@ -656,7 +673,9 @@ async fn unsent(session: &Session, room: &SdkRoom, me: &UserId) -> Option<(Previ
     let echo = echoes.iter().rev().find(|echo| queue::is_message(echo))?;
     let LocalEchoContent::Event { serialized_event, .. } = &echo.content else { return None };
     let content = match serialized_event.deserialize().ok()? {
-        AnyMessageLikeEventContent::RoomMessage(message) => {
+        AnyMessageLikeEventContent::RoomMessage(message)
+            if !matches!(message.msgtype, MessageType::VerificationRequest(_)) =>
+        {
             let names = link_names(session, room, &message.msgtype).await;
             timeline::message_preview(&message.msgtype, &names)
         }
@@ -685,6 +704,9 @@ async fn last_message(room: &SdkRoom) -> Option<(OwnedUserId, MilliSecondsSinceU
     let mut edits = HashMap::new();
     for event in cache.events().await.ok()?.iter().rev() {
         let Ok(AnySyncTimelineEvent::MessageLike(like)) = event.raw().deserialize() else { continue };
+        if timeline::verification_request(&like) {
+            continue;
+        }
         let last = match &like {
             Like::RoomMessage(SyncMessageLikeEvent::Original(message)) => {
                 if let Some(Relation::Replacement(edit)) = &message.content.relates_to {

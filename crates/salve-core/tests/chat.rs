@@ -48,6 +48,44 @@ fn has_divider(device: &Device, room: &RoomId) -> bool {
 
 #[test]
 #[ignore = "requires infra/dev"]
+fn verifying_a_person_uses_the_security_dialog_without_a_chat_message() {
+    let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let (mut lia, owner) = register("verify-lia", &format!("lia{tag}"));
+    let (mut bia, guest) = register("verify-bia", &format!("bia{tag}"));
+    let room = lia.room(Command::StartDirect(guest.user_id.clone()));
+    support::join_and_open(&mut lia, &mut bia, &room);
+    support::say(&mut lia, &room, "before verification");
+    let previous = support::see(&mut bia, &room, "before verification").event;
+    lia.ok(Command::StartVerification { with: VerificationTarget::User(guest.user_id) });
+    let request = bia.wait("verification dialog", |s| {
+        s.verification.clone().filter(|v| v.step == VerificationStep::Requested && v.user == owner.user_id)
+    });
+    bia.ok(Command::AcceptVerification(request.id));
+    let compare = |state: &support::State| match &state.verification.as_ref()?.step {
+        VerificationStep::Compare(code) => Some(code.clone()),
+        _ => None,
+    };
+    let here = lia.wait("compare on requester", compare);
+    let there = bia.wait("compare on recipient", compare);
+    assert_eq!(here, there);
+    for device in [&mut lia, &mut bia] {
+        let verification = device.state.verification.as_ref().unwrap();
+        assert!(device.state.notifications.iter().all(|n| n.event.as_str() != verification.id.as_str()));
+        assert!(device.state.messages(&room).all(|m| m.body != Body::Unsupported));
+        assert_eq!(device.state.room(&room).unwrap().latest.as_ref().unwrap().event, previous);
+        device.ok(Command::ConfirmVerification { id: verification.id.clone(), matches: true });
+    }
+    for device in [&mut lia, &mut bia] {
+        device.wait("verified", |s| (s.verification.as_ref()?.step == VerificationStep::Done).then_some(()));
+        device.ok(Command::CloseTimeline(room.clone()));
+        device.ok(Command::OpenTimeline(room.clone()));
+        support::see(device, &room, "before verification");
+        assert!(device.state.messages(&room).all(|m| m.body != Body::Unsupported));
+    }
+}
+
+#[test]
+#[ignore = "requires infra/dev"]
 fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     let tag = std::time::UNIX_EPOCH.elapsed().expect("clock").as_secs() % 1_000_000;
     let (ana_name, rui_name, bia_name) = (format!("ana{tag}c"), format!("rui{tag}c"), format!("bia{tag}c"));
@@ -156,10 +194,8 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     say(&mut ana, &open, "who read this?");
     see(&mut rui, &open, "who read this?");
     rui.ok(Command::MarkRead(open.clone()));
-    ana.wait("read by", |state| {
-        let message = state.text(&open, "who read this?")?;
-        message.read_by.iter().any(|receipt| receipt.person.id == rui_id).then_some(())
-    });
+    rui.wait("channel badge cleared", |state| (state.room(&open)?.unread == 0).then_some(()));
+    assert!(ana.state.text(&open, "who read this?").unwrap().read_by.is_empty());
 
     step("unread divider and m.fully_read");
     rui.ok(Command::CloseTimeline(open.clone()));
@@ -327,8 +363,7 @@ fn search_focus_pins_mentions_presence_settings_forward_and_ignore() {
     assert_eq!(rui.room(Command::JoinByAddress(link)), open);
 
     step("forward from an encrypted room to an open one");
-    let group =
-        ana.room(Command::CreateGroup { name: "Secret".into(), avatar: None, invite: vec![rui_id.clone()] });
+    let group = ana.room(Command::CreateGroup { name: "Secret".into(), avatar: None, invite: vec![rui_id] });
     rui.wait("invitation", |state| state.room(&group).map(|_| ()));
     rui.ok(Command::Join(group.clone()));
     ana.wait("Rui joined", |state| state.room(&group).filter(|r| r.member_count == 2).map(|_| ()));

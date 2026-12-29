@@ -67,6 +67,13 @@ fn status_in_direct_profile_and_hidden_mode_after_restart() {
     let visible = profile(&mut bia);
     assert_eq!(visible.presence, Presence::Online);
     assert_eq!(visible.status, None);
+    next.ok(set(Availability::Busy, "Working"));
+    let ordinary = profile(&mut bia);
+    assert_eq!(ordinary.presence, Presence::Online);
+    assert_eq!(ordinary.status.as_deref(), Some("Working"));
+    let own = next.state.own_presence.as_ref().unwrap();
+    assert_eq!((own.mode, own.observed), (Availability::Busy, Presence::Online));
+    assert!(next.state.signals.is_empty() && bia.state.signals.is_empty());
     next.assert_one_reply_each();
     let path = dir.path().to_owned();
     drop(dir);

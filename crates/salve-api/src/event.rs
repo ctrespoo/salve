@@ -7,6 +7,13 @@ pub enum Event {
     Session(SessionState),
     Connection(Connection),
     OwnPresence(OwnPresence),
+    SocialSharing(SocialSharing),
+    ContactSignals(Arc<[ContactSignal]>),
+    /// Clear unverified claims immediately when access or the authority changes.
+    Recognition {
+        member: CommunityMember,
+        value: Option<Arc<Recognition>>,
+    },
     Security(Security),
     /// `None` closes the verification UI.
     Verification(Option<Verification>),
@@ -85,6 +92,12 @@ pub enum Outcome {
     Profile(Profile),
     /// `None` if the homeserver does not support this profile field.
     ProfileStyle(Option<ProfileStyle>),
+    DeviceStyle(ProfileStyle),
+    ProfileUpload {
+        slot: ProfileSlot,
+        id: ProfileMediaId,
+    },
+    ProfileFrames(Arc<Vec<ProfileFrame>>),
     KeywordAlerts(Arc<[crate::AlertWord]>),
 }
 

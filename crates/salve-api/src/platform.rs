@@ -7,7 +7,7 @@ pub type LocalFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 /// Device-local choices applied before the first sync, including a restored session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChatPrivacy {
-    /// Use m.read instead of m.read.private when acknowledging a visible message.
+    /// Use m.read for direct conversations. All other rooms use m.read.private.
     pub public_read: bool,
     /// Send private delivery acknowledgements to a direct chat partner's devices.
     pub acknowledge_delivery: bool,
@@ -236,8 +236,21 @@ pub enum FileFilter {
     Any,
     Images,
     ImagesAndVideos,
+    Profile(crate::ProfileSlot),
+    Badge,
     /// Request one photo from the outward-facing camera or system image picker.
     Camera,
+}
+
+impl FileFilter {
+    /// Apply before reading the file into memory, including in the browser.
+    pub fn image_limit(self) -> Option<usize> {
+        match self {
+            Self::Profile(_) => Some(crate::ProfileSlot::MAX_BYTES),
+            Self::Badge => Some(crate::BadgeDesign::MAX_IMAGE_BYTES),
+            Self::Any | Self::Images | Self::ImagesAndVideos | Self::Camera => None,
+        }
+    }
 }
 
 /// A single selection or draft must fit in memory before upload starts.

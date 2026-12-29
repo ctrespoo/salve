@@ -550,22 +550,53 @@ impl Salve {
         }
         area.child(main)
     }
+    pub(super) fn rail_width(&self) -> f32 {
+        if self.small() { 64. } else { 80. }
+    }
+    fn chats_button(&self) -> Div {
+        let p = self.p;
+        let home = self.community.is_none() && !matches!(self.page, Page::Settings(_));
+        let unread = self.alerts.direct_unread;
+        let logo = img(if self.dense { "brand/symbol@2x.png" } else { "brand/symbol.png" })
+            .size(px(38.))
+            .flex_none();
+        let slot = center().relative().w(px(self.rail_width())).flex_none();
+        let button = if self.dialog.is_some() {
+            center().id("home-chats")
+        } else {
+            self.with_tip(self.hit("home-chats", self.t.chats, |s, w, cx| s.home(w, cx)), self.t.chats.into())
+        };
+        let button =
+            button.justify_center().w(px(48.)).h(px(42.)).relative().child(logo).when(unread > 0, |d| {
+                d.child(
+                    center()
+                        .absolute()
+                        .bottom_0()
+                        .right(px(-6.))
+                        .min_w(px(20.))
+                        .h(px(20.))
+                        .px(px(4.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(rgb(p.rail))
+                        .bg(rgb(RED))
+                        .child(bold(if unread > 99 { "99+".into() } else { unread.to_string() }, 11., WHITE)),
+                )
+            });
+        slot.when(home, |d| {
+            d.child(div().absolute().left_0().h(px(24.)).w(px(4.)).rounded_full().bg(rgb(SUN)))
+        })
+        .child(button)
+    }
+
     fn rail(&self) -> Div {
         let t = self.t;
         let p = self.p;
-        let home = self.community.is_none() && !matches!(self.page, Page::Settings(_));
-        let rail_width = if self.small() { 64. } else { 80. };
         let marker = |active| {
             center().relative().w_full().flex_none().when(active, |d| {
                 d.child(div().absolute().left_0().h(px(26.)).w(px(4.)).rounded_full().bg(rgb(SUN)))
             })
         };
-        let unread = self
-            .rooms
-            .iter()
-            .filter(|r| self.list_chat(r) && r.notify != NotifyMode::Muted)
-            .map(|r| r.unread.max(r.mentions).max(u32::from(r.marked_unread)))
-            .fold(0u32, u32::saturating_add);
         let mut items = fill()
             .w_full()
             .id("spaces")
@@ -573,25 +604,6 @@ impl Salve {
             .items_center()
             .gap(px(14.))
             .overflow_y_scroll()
-            .child(
-                marker(home).child(
-                    self.tinted_tool(
-                        "message-circle-more",
-                        t.chats,
-                        if home { INK } else { p.sub },
-                        |s, w, cx| s.home(w, cx),
-                    )
-                    .size(px(46.))
-                    .rounded(px(16.))
-                    .bg(rgb(if home { SUN } else { p.panel }))
-                    .relative()
-                    .when(!home && unread > 0, |d| {
-                        d.child(
-                            pill(unread.to_string(), WHITE, RED).absolute().bottom(px(-4.)).right(px(-5.)),
-                        )
-                    }),
-                ),
-            )
             .child(line(p.line).w(px(32.)));
         for c in self.communities.iter() {
             let id = c.id.clone();
@@ -636,19 +648,13 @@ impl Salve {
                 .rounded(px(16.)),
         );
         col()
-            .w(px(rail_width))
+            .w(px(self.rail_width()))
             .flex_none()
             .items_center()
-            .py_5()
+            .pb_5()
             .gap_4()
             .bg(rgb(p.rail))
-            .border_r_1()
-            .border_color(rgb(p.line))
-            .child(
-                img(if self.dense { "brand/symbol@2x.png" } else { "brand/symbol.png" })
-                    .size(px(44.))
-                    .flex_none(),
-            )
+            .child(self.chats_button().mt_3())
             .child(items)
             .when(self.incoming.is_some() && self.alerts_paused(), |d| {
                 d.child(self.tinted_tool("phone-incoming", t.incoming, p.ok, show(Dialog::Incoming)))
@@ -772,7 +778,9 @@ impl Salve {
                     Some(Delivery::Failed(_)) => ("circle-alert", p.bad),
                     _ => ("check", tone),
                 };
-                preview_row = preview_row.child(icon(ic, 15., color));
+                if room.kind.is_direct() || matches!(ic, "clock" | "circle-alert") {
+                    preview_row = preview_row.child(icon(ic, 15., color));
+                }
             }
             let ic = match v.content {
                 PreviewContent::Voice { duration_ms } => {
@@ -1461,12 +1469,12 @@ impl Salve {
                                 self.interactive(
                                     format!("voice-{}-{}", channel.id, m.person.id),
                                     m.person.name.to_string(),
-                                    show(Dialog::Person(m.person.clone())),
+                                    show(Dialog::Person(m.person.clone(), None)),
                                 )
                                 .context_actions(
                                     self,
                                     participant.map_or_else(
-                                        || Dialog::Person(m.person.clone()),
+                                        || Dialog::Person(m.person.clone(), None),
                                         |v| Dialog::Volume(v.person.id.clone(), v.device.clone()),
                                     ),
                                 )

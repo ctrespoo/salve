@@ -310,7 +310,7 @@ impl Salve {
                     .truncate(),
             )
             .child(label(self.time(m.timestamp_ms), 12., p.sub).flex_none());
-        if m.mine && messages::sent(m) {
+        if self.direct_chat() && m.mine && messages::sent(m) {
             let (name, color) = match m.delivery {
                 Delivery::Read { .. } => ("check-check", p.accent),
                 Delivery::Delivered => ("check-check", p.sub),

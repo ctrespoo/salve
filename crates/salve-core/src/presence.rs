@@ -29,7 +29,7 @@ use std::{
 use tokio::sync::broadcast;
 
 const INTERVAL: Duration = Duration::from_secs(25);
-pub(crate) const MAX_MEMBERS: usize = 50;
+const MAX_MEMBERS: usize = 50;
 const RECENT_CHATS: usize = 50;
 const PARALLEL: usize = 4;
 type Snapshot = (Presence, Option<Arc<str>>);
@@ -49,6 +49,7 @@ pub(crate) struct Presences {
     known: RefCell<HashMap<OwnedUserId, Snapshot>>,
     own: RefCell<OwnPresence>,
     supported: Cell<bool>,
+    requested: Cell<Availability>,
     direct: RefCell<HashSet<OwnedUserId>>,
     members: RefCell<HashMap<OwnedRoomId, Vec<OwnedUserId>>>,
     poke: UnboundedSender<()>,
@@ -64,6 +65,7 @@ impl Presences {
             known: RefCell::default(),
             own: RefCell::new(OwnPresence { mode, observed: Presence::Unknown, status: None }),
             supported: Cell::new(false),
+            requested: Cell::new(mode),
             direct: RefCell::default(),
             members: RefCell::default(),
             poke,
@@ -73,7 +75,12 @@ impl Presences {
         (presences, Receivers { pokes, changes })
     }
 
-    pub(crate) async fn set(&self, mode: Availability, status: Option<Arc<str>>) -> Result<Outcome> {
+    pub(crate) async fn set(
+        &self,
+        social: &crate::social::Social,
+        mode: Availability,
+        status: Option<Arc<str>>,
+    ) -> Result<Outcome> {
         if !mode.valid_status(status.as_deref().unwrap_or_default()) {
             return Err(Failure::new(FailureKind::PermissionDenied, "Invalid presence message"));
         }
@@ -81,6 +88,12 @@ impl Presences {
         let (reply, response) = oneshot::channel();
         let cancelled = || Failure::new(FailureKind::Cancelled, "Presence session closed");
         self.change.unbounded_send(Change { mode, status, reply }).map_err(|_| cancelled())?;
+        // Stop the extension immediately, even if a native heartbeat is in flight.
+        // A prior queued change must not re-enable sharing in the meantime.
+        self.requested.set(mode);
+        if mode == Availability::Invisible {
+            social.set_mode(mode);
+        }
         response.await.map_err(|_| cancelled())?
     }
 
@@ -129,7 +142,8 @@ impl Presences {
         }
     }
 
-    pub(crate) fn watch(&self, room: OwnedRoomId, users: Vec<OwnedUserId>) {
+    pub(crate) fn watch<'a>(&self, room: OwnedRoomId, users: impl Iterator<Item = &'a salve_api::UserId>) {
+        let users = users.take(MAX_MEMBERS).filter_map(|id| UserId::parse(id.as_str()).ok()).collect();
         let previous = self.members.borrow_mut().insert(room.clone(), users);
         if previous.as_ref() != self.members.borrow().get(&room) {
             let _ = self.poke.unbounded_send(());
@@ -151,7 +165,7 @@ impl Presences {
 
 fn state(mode: Availability) -> PresenceState {
     match mode {
-        Availability::Online => PresenceState::Online,
+        Availability::Online | Availability::Busy => PresenceState::Online,
         Availability::Away => PresenceState::Unavailable,
         Availability::Invisible => PresenceState::Offline,
     }
@@ -237,6 +251,9 @@ async fn change(ctx: &Ctx, session: &Session, mode: Availability, status: Option
         return Err(Failure::new(FailureKind::Offline, "A connection is required for a status message"));
     }
     session.save_availability(ctx, mode)?;
+    if session.presence.requested.get() == mode {
+        session.social.set_mode(mode);
+    }
     prepare(&session.client, mode).await?;
     report(session, mode, (Presence::Unknown, None));
     if session.online.get() {
@@ -324,6 +341,7 @@ async fn run(session: Rc<Session>, mut pokes: UnboundedReceiver<()>) {
             }
             let own = session.presence.own.borrow();
             found.insert(me.to_owned(), session.presence.confirmed((own.observed, own.status.clone())));
+            session.social.observe_focused(|user| found.get(user).map(|(state, _)| *state));
             if *session.presence.known.borrow() != found {
                 session.presence.known.replace(found);
                 let _ = session.presence.changed.send(());
@@ -348,6 +366,22 @@ async fn run(session: Rc<Session>, mut pokes: UnboundedReceiver<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_large_member_list_only_observes_the_first_fifty_natively() {
+        let members: Vec<_> =
+            (0..10_000).map(|n| salve_api::UserId::new(format!("@user{n}:example.org"))).collect();
+        let space = matrix_sdk::ruma::room_id!("!test:example.org");
+        let (presence, _rx) = Presences::new(Availability::Online);
+        let mut visited = 0;
+        presence.watch(space.into(), members.iter().inspect(|_| visited += 1));
+        assert_eq!(visited, MAX_MEMBERS);
+        let targets = presence.targets();
+        assert_eq!(targets.len(), MAX_MEMBERS);
+        assert!(!targets.contains(matrix_sdk::ruma::user_id!("@user50:example.org")));
+        presence.unwatch(space);
+        assert!(presence.targets().is_empty());
+    }
 
     #[test]
     fn an_online_peer_can_confirm_support_even_without_our_heartbeat() {

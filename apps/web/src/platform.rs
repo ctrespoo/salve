@@ -305,16 +305,30 @@ impl Platform for Web {
             FileFilter::Any => "",
             FileFilter::Images | FileFilter::Camera => "image/*",
             FileFilter::ImagesAndVideos => "image/*,video/*",
+            FileFilter::Badge => "image/png,image/jpeg",
+            FileFilter::Profile(salve_api::ProfileSlot::AvatarGif) => "image/gif",
+            FileFilter::Profile(salve_api::ProfileSlot::Banner) => "image/png,image/jpeg,image/gif",
         };
+        let image_limit = filter.image_limit();
         let picking = js::pick_files(
             accept,
             multiple,
             filter == FileFilter::Camera,
             AttachmentBudget::MAX_FILES as u32,
-            AttachmentBudget::new(PlatformKind::Web).remaining() as f64,
+            if let Some(bytes) = image_limit {
+                bytes as f64
+            } else {
+                AttachmentBudget::new(PlatformKind::Web).remaining() as f64
+            },
         );
         Box::pin(async move {
-            let files = JsFuture::from(picking.map_err(unexpected)?).await.map_err(pick_failure)?;
+            let files = JsFuture::from(picking.map_err(unexpected)?).await.map_err(|e| {
+                let mut failure = pick_failure(e);
+                if image_limit.is_some() && matches!(failure.kind, FailureKind::AttachmentLimit { .. }) {
+                    failure.kind = FailureKind::InvalidProfileImage;
+                }
+                failure
+            })?;
             Ok(files.unchecked_into::<js_sys::Array>().iter().map(|entry| upload(&entry)).collect())
         })
     }

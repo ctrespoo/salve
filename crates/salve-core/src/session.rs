@@ -57,6 +57,8 @@ pub(crate) struct Record {
     pub(crate) display_name: Option<String>,
     #[serde(default)]
     pub(crate) availability: salve_api::Availability,
+    #[serde(default)]
+    pub(crate) sharing: salve_api::SocialSharing,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -330,7 +332,10 @@ pub(crate) struct Session {
     pub(crate) acknowledgements: RefCell<crate::delivery::Outgoing>,
     pub(crate) privacy: Rc<Cell<salve_api::ChatPrivacy>>,
     pub(crate) members: RefCell<HashMap<OwnedRoomId, AbortHandle>>,
+    pub(crate) recognition: RefCell<Option<(salve_api::CommunityMember, AbortHandle)>>,
+    pub(crate) recent_recognition: RefCell<crate::recognition::Recent>,
     pub(crate) media: MediaRegistry,
+    pub(crate) profile_downloads: tokio::sync::Semaphore,
     pub(crate) image_spaces: tokio::sync::OnceCell<matrix_sdk_ui::spaces::SpaceService>,
     /// Wake the room and community snapshot loop.
     pub(crate) rooms_dirty: UnboundedSender<Option<OwnedRoomId>>,
@@ -358,11 +363,12 @@ pub(crate) struct Session {
     pub(crate) stopped: RefCell<HashSet<OwnedRoomId>>,
     /// Keep accepted community invites visible until there is something to show.
     pub(crate) joining: RefCell<HashMap<OwnedRoomId, Membership>>,
-    /// Rooms and communities already presented to the UI as joined.
-    pub(crate) listed: watch::Sender<HashSet<RoomId>>,
+    /// Joined rooms published to the UI. Only a confirmed DM has a receipt peer.
+    pub(crate) listed: watch::Sender<HashMap<RoomId, Option<salve_api::Person>>>,
     /// Only messages received after this point trigger alerts.
     pub(crate) started: MilliSecondsSinceUnixEpoch,
     pub(crate) presence: Presences,
+    pub(crate) social: crate::social::Social,
     pub(crate) ignored: RefCell<BTreeSet<OwnedUserId>>,
     /// Serialize updates to the ignored user list.
     pub(crate) ignoring: futures_util::lock::Mutex<()>,
@@ -402,6 +408,9 @@ impl Session {
         for task in self.tasks.borrow_mut().drain(..) {
             task.abort();
         }
+        if let Some((_, task)) = self.recognition.take() {
+            task.abort();
+        }
         for (_, task) in self.members.borrow_mut().drain() {
             task.abort();
         }
@@ -429,6 +438,22 @@ impl Session {
             return Err(failure);
         }
         Ok(())
+    }
+
+    pub(crate) fn save_sharing(
+        &self,
+        ctx: &Ctx,
+        next: salve_api::SocialSharing,
+    ) -> Result<salve_api::Outcome> {
+        let mut record = self.record.borrow_mut();
+        let previous = std::mem::replace(&mut record.sharing, next);
+        if let Err(error) = write_record(ctx, &record) {
+            record.sharing = previous;
+            return Err(error);
+        }
+        self.social.configure(next);
+        self.emit(Event::SocialSharing(next));
+        Ok(salve_api::Outcome::Done)
     }
 
     pub(crate) fn is_ignored(&self, user: &matrix_sdk::ruma::UserId) -> bool {
@@ -540,6 +565,7 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
         client,
         sync,
         events: ctx.event_sender(),
+        social: crate::social::Social::new(record.sharing, mode),
         record: RefCell::new(record),
         tasks: RefCell::default(),
         timelines: Timelines::default(),
@@ -547,7 +573,10 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
         acknowledgements: Default::default(),
         privacy: Rc::clone(&ctx.privacy),
         members: RefCell::default(),
+        recognition: RefCell::default(),
+        recent_recognition: RefCell::default(),
         media: MediaRegistry::default(),
+        profile_downloads: tokio::sync::Semaphore::new(2),
         image_spaces: Default::default(),
         rooms_dirty,
         security_dirty,
@@ -589,6 +618,7 @@ pub(crate) async fn activate(ctx: &Rc<Ctx>, client: Client, record: Record, fres
     crate::contacts::watch(ctx, &session).await;
     crate::typing::listen(ctx, &session);
     presence::watch(ctx, &session, receivers);
+    crate::social::watch(ctx, &session);
     session.spawn(ctx, watch_session_changes(Rc::clone(ctx), Rc::clone(&session), session_changes));
     let updates = session.client.send_queue().subscribe();
     session.spawn(ctx, queue::watch(Rc::clone(&session), updates));
@@ -630,6 +660,11 @@ async fn watch_connection(ctx: Rc<Ctx>, session: Rc<Session>, fresh: bool) {
         };
         session.online.set(connection == Connection::Online);
         if connection != published {
+            if connection != Connection::Online {
+                session.social.invalidate();
+                crate::recognition::clear_if(&session, |_| true);
+            }
+            session.social.wake();
             published = connection;
             session.emit(Event::Connection(connection));
             if connection == Connection::Online {

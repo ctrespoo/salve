@@ -91,7 +91,7 @@ type Mine = Option<HashSet<MessageId>>;
 pub(crate) struct Open {
     timeline: Rc<Timeline>,
     view: View,
-    receipt_changes: RefCell<receipts::Changes>,
+    receipt_dirty: Cell<bool>,
     history: RefCell<History>,
     newer: RefCell<History>,
     refresh: UnboundedSender<()>,
@@ -241,6 +241,12 @@ impl Session {
         room.timeline_builder()
             .with_internal_id_prefix(format!("{number}-"))
             .with_focus(focus)
+            // Keep protocol traffic in the SDK's verification flow. Filtering
+            // before layout also avoids date dividers for invisible requests.
+            .event_filter(|event, rules| {
+                !matches!(event, AnySyncTimelineEvent::MessageLike(e) if verification_request(e))
+                    && matrix_sdk_ui::timeline::default_event_filter(event, rules)
+            })
             .build()
             .await
             .map_err(error::unexpected)
@@ -261,7 +267,7 @@ impl Session {
         let open = Rc::new(Open {
             timeline: Rc::new(timeline),
             view,
-            receipt_changes: RefCell::default(),
+            receipt_dirty: Cell::new(true),
             history: RefCell::new(History::Idle),
             newer: RefCell::new(History::Idle),
             refresh,
@@ -498,7 +504,7 @@ impl Session {
             return Err(error::not_found("The message has left the current timeline"));
         }
         let receipts = matrix_sdk::room::Receipts::new().fully_read_marker(event.clone());
-        let receipts = if self.privacy.get().public_read {
+        let receipts = if self.share_read(&room) {
             receipts.public_read_receipt(event)
         } else {
             receipts.private_read_receipt(event)
@@ -516,7 +522,7 @@ impl Session {
             None => Rc::new(self.build_timeline(&room, &View::Live).await?),
         };
         // The receipt resets unread counts. `m.fully_read` moves the new message divider.
-        let read = if self.privacy.get().public_read { ReceiptType::Read } else { ReceiptType::ReadPrivate };
+        let read = self.read_receipt(&room);
         for receipt in [read, ReceiptType::FullyRead] {
             timeline.mark_as_read(receipt).await.map_err(error::sdk)?;
         }
@@ -581,6 +587,7 @@ async fn publish(
     let named = Cell::new(false);
     let members = async {
         open.timeline.fetch_members().await;
+        session.social.members_loaded(&session, room.room_id());
         named.set(true);
         let _ = open.refresh.unbounded_send(());
     };
@@ -655,8 +662,7 @@ async fn snapshot(
         View::Thread(root) => thread_order.restore(room, root, items, online).await,
         View::Live | View::Context(_) => items,
     };
-    let receipts::Readers { counts: readers, mut anchors } =
-        positions.resolve(session, room, open, &items).await;
+    let receipt = positions.resolve(session, room, open, &items).await;
 
     let mut translated = Vec::with_capacity(items.len());
     let mut next_cache = HashMap::with_capacity(items.len());
@@ -713,6 +719,7 @@ async fn snapshot(
             .filter(|e| e.is_own())
             .and_then(EventTimelineItem::event_id)
             .is_some_and(|id| session.delivered.contains(room.room_id(), id));
+        let readers = u32::from(receipt.as_ref().is_some_and(|(last, _)| index <= *last));
         let previous = cache.remove(&key);
         // The SDK optimistically hides content while the provider can still reject the redaction.
         let before = previous.as_ref().and_then(|cached| match &cached.item {
@@ -726,7 +733,7 @@ async fn snapshot(
                 && cached.leaving == leaving
                 && Arc::ptr_eq(&cached.source, item)
                 && cached.online == online
-                && cached.readers == readers[index]
+                && cached.readers == readers
                 && cached.delivered == delivered
                 && cached.can_redact == can_redact
                 && cached.pinned == is_pinned
@@ -744,8 +751,7 @@ async fn snapshot(
                     stopped,
                     leaving: &leaving,
                 };
-                let Some(mut translation) = context.item(item, &key, readers[index], is_pinned, before).await
-                else {
+                let Some(mut translation) = context.item(item, &key, readers, is_pinned, before).await else {
                     continue;
                 };
                 if delivered
@@ -758,7 +764,7 @@ async fn snapshot(
                     delivered,
                     source: Arc::clone(item),
                     online,
-                    readers: readers[index],
+                    readers,
                     can_redact,
                     pinned: is_pinned,
                     blocked,
@@ -769,7 +775,7 @@ async fn snapshot(
             }
         };
         if let TimelineItem::Message(message) = &mut cached.item {
-            let anchor = anchors.remove(&index);
+            let anchor = receipt.as_ref().filter(|(last, _)| *last == index).map(|(_, r)| Arc::clone(r));
             if message.read_by.as_ref() != anchor.as_deref().unwrap_or_default() {
                 Arc::make_mut(message).read_by = anchor.unwrap_or_default();
             }
@@ -843,6 +849,10 @@ impl Context<'_> {
             }
             TimelineItemKind::Virtual(VirtualTimelineItem::TimelineStart) => return None,
         };
+        // Locally queued and newly decrypted items can bypass the remote filter.
+        if verification_content(event.content()) {
+            return None;
+        }
         let sender = self.sender(event.sender(), event.sender_profile());
         let timestamp_ms = i64::from(event.timestamp().0);
         let notice = match event.content() {
@@ -1311,7 +1321,22 @@ pub(crate) fn message_preview(kind: &MessageType, names: &Names) -> PreviewConte
     }
 }
 
+pub(crate) fn verification_request(event: &AnySyncMessageLikeEvent) -> bool {
+    matches!(event, AnySyncMessageLikeEvent::RoomMessage(
+        matrix_sdk::ruma::events::SyncMessageLikeEvent::Original(message)
+    ) if matches!(message.content.msgtype, MessageType::VerificationRequest(_)))
+}
+
+fn verification_content(content: &TimelineItemContent) -> bool {
+    content
+        .as_message()
+        .is_some_and(|message| matches!(message.msgtype(), MessageType::VerificationRequest(_)))
+}
+
 pub(crate) fn preview_content(content: &TimelineItemContent, names: &Names) -> Option<PreviewContent> {
+    if verification_content(content) {
+        return None;
+    }
     // Membership and other state changes leave the conversation preview empty.
     let like = match content {
         TimelineItemContent::MsgLike(like) => like,

@@ -453,7 +453,10 @@ impl Salve {
                 .gap_3()
                 .py_1()
                 .px_3()
-                .child(self.person_button(who, format!("notice-{id}-{i}")).child(self.face(who, 28.)))
+                .child(
+                    self.member_button(who, format!("notice-{id}-{i}"), self.chat.as_ref())
+                        .child(self.face(who, 28.)),
+                )
                 .child(div().flex_1().text_size(px(14.)).text_color(rgb(p.sub)).child(
                     gpui_kit::StyledText::new(text).with_highlights(start.map(|start| {
                         (
@@ -831,7 +834,7 @@ impl Salve {
                         }));
                     if layout == Layout::Group && !m.mine && !grouped {
                         let name = self
-                            .person_button(&m.sender, format!("group-sender-{index}"))
+                            .member_button(&m.sender, format!("group-sender-{index}"), self.chat.as_ref())
                             .self_start()
                             .max_w_full()
                             .min_w_0()
@@ -852,7 +855,7 @@ impl Salve {
                     }));
                     if !grouped {
                         let mut header = self
-                            .person_button(&m.sender, format!("name-{index}"))
+                            .member_button(&m.sender, format!("name-{index}"), self.chat.as_ref())
                             .gap_2()
                             .child(
                                 bold(m.sender.name.to_string(), if small { 14. } else { 16. }, color)
@@ -981,7 +984,7 @@ impl Salve {
                             div().w(px(avatar)).flex_none()
                         } else {
                             div().child(
-                                self.person_button(&m.sender, format!("sender-{index}"))
+                                self.member_button(&m.sender, format!("sender-{index}"), self.chat.as_ref())
                                     .child(self.face(&m.sender, avatar)),
                             )
                         })
@@ -1143,7 +1146,8 @@ impl Salve {
             status = status.child(label(t.edited, 12., p.sub))
         }
         let time = || label(self.time(m.timestamp_ms), 12., if overlay { WHITE } else { p.sub });
-        if bubbles && !(m.mine && matches!(m.delivery, Delivery::Read { .. })) {
+        let direct = self.direct_chat();
+        if bubbles && !(direct && m.mine && matches!(m.delivery, Delivery::Read { .. })) {
             status = status.child(time())
         }
         if m.mine {
@@ -1151,6 +1155,7 @@ impl Salve {
                 Delivery::Sent | Delivery::Delivered | Delivery::Read { .. } if m.event.is_none() => {
                     status.child(icon("clock", 14., p.sub)).child(label(t.sending, 12., p.fg))
                 }
+                Delivery::Sent | Delivery::Delivered | Delivery::Read { .. } if !direct => status,
                 Delivery::Sent | Delivery::Delivered => {
                     let (name, tip) = if m.delivery == Delivery::Delivered {
                         ("check-check", t.delivered)
@@ -1673,7 +1678,7 @@ impl Salve {
                 show(Dialog::Info(Arc::clone(m), InfoKind::Reactions)),
             ))
         }
-        if sent(m) && (m.mine || self.readers(m).next().is_some()) {
+        if self.direct_chat() && sent(m) && (m.mine || self.readers(m).next().is_some()) {
             d = d.child(self.menu(
                 "info",
                 t.message_info,

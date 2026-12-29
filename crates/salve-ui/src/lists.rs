@@ -93,7 +93,7 @@ impl Salve {
             let list = name.clone();
             let target = room.cloned();
             let choice = self
-                .hit(format!("chat-list-{index}"), label.clone(), move |s, w, cx| {
+                .selectable(format!("chat-list-{index}"), label.clone(), selected, move |s, w, cx| {
                     if let Some(id) = &target {
                         let Some(chat) = s.room(id) else { return };
                         if chat.lists.contains(&list) != selected {
@@ -113,7 +113,6 @@ impl Salve {
                 .px_2()
                 .h(px(46.))
                 .gap_3()
-                .when(selected, |d| selected_button(d, p))
                 .child(icon(
                     if selected {
                         "circle-check"
@@ -218,25 +217,26 @@ impl Salve {
         let chosen = self.form.list.selected.contains(&room.id);
         let name = self.chat_title(room);
         let id = room.id.clone();
-        self.hit(format!("list-room-{id}"), name.clone(), move |s, _, _| s.form.list.toggle(&id))
-            .w_full()
-            .px_2()
-            .h(px(52.))
-            .gap_3()
-            .when(chosen, |d| selected_button(d, p))
-            .child(self.room_avatar(room, 34.))
-            .child(
-                col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.title(name, 15.).truncate())
-                    .when(room.archived, |d| d.child(label(t.archived_chats, 12., p.sub))),
-            )
-            .child(icon(
-                if chosen { "circle-check" } else { "circle" },
-                20.,
-                if chosen { p.accent } else { p.sub },
-            ))
+        self.selectable(format!("list-room-{id}"), name.clone(), chosen, move |s, _, _| {
+            s.form.list.toggle(&id)
+        })
+        .w_full()
+        .px_2()
+        .h(px(52.))
+        .gap_3()
+        .child(self.room_avatar(room, 34.))
+        .child(
+            col()
+                .flex_1()
+                .min_w_0()
+                .child(self.title(name, 15.).truncate())
+                .when(room.archived, |d| d.child(label(t.archived_chats, 12., p.sub))),
+        )
+        .child(icon(
+            if chosen { "circle-check" } else { "circle" },
+            20.,
+            if chosen { p.accent } else { p.sub },
+        ))
     }
 
     pub(super) fn chat_list_editor(&self, list: Option<&ChatList>, cx: &App) -> Div {

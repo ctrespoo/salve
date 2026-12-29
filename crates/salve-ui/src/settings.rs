@@ -233,10 +233,11 @@ impl Salve {
                             .rounded(px(16.))
                             .bg(rgb(p.panel))
                             .overflow_hidden()
-                            .child(profile::banner(
-                                self.editing_cover(),
+                            .child(profile::styled_banner(
+                                &self.editing_style(),
                                 a.user_id.as_str(),
                                 if self.small() { 88. } else { 148. },
+                                None,
                             ))
                             .child(
                                 row()
@@ -262,6 +263,7 @@ impl Salve {
                                                 .child(self.hint(a.user_id.to_string()).truncate())
                                                 .child(icon("copy", 14., p.sub)),
                                             )
+                                            .child(self.hint(t.profile_photo_public))
                                             .child(
                                                 row()
                                                     .gap_2()
@@ -468,6 +470,22 @@ impl Salve {
                     s.save_privacy("show_typing", s.privacy.show_typing);
                 }),
                 t.show_typing_hint,
+            ))
+            .child(row(
+                self.toggle(t.social_presence, self.desk.sharing.presence, |s, _, _| {
+                    let mut next = s.desk.sharing;
+                    next.presence = !next.presence;
+                    s.send(Command::SetSocialSharing(next));
+                }),
+                t.social_presence_hint,
+            ))
+            .child(row(
+                self.toggle(t.share_style, self.desk.sharing.profile, |s, _, _| {
+                    let mut next = s.desk.sharing;
+                    next.profile = !next.profile;
+                    s.send(Command::SetSocialSharing(next));
+                }),
+                t.share_style_hint,
             ))
             .child(self.hint(t.privacy_history))
             .child(row(

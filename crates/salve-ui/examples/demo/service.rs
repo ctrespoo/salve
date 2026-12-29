@@ -26,6 +26,7 @@ pub struct Demo {
     call: RefCell<Option<Call>>,
     account: RefCell<Account>,
     style: RefCell<ProfileStyle>,
+    device_style: RefCell<ProfileStyle>,
     keywords: RefCell<Vec<AlertWord>>,
     contacts: RefCell<Vec<UserId>>,
     directory: RefCell<HashMap<RoomId, RoomDirectory>>,
@@ -101,6 +102,7 @@ impl Demo {
             call: RefCell::default(),
             account: RefCell::new(account()),
             style: RefCell::default(),
+            device_style: RefCell::default(),
             keywords: RefCell::default(),
             contacts: RefCell::default(),
             directory: RefCell::default(),
@@ -584,10 +586,32 @@ impl Demo {
                 c.deafened = b;
                 Arc::make_mut(&mut c.participants)[0].microphone = Some(c.microphone);
             }),
+            SocialFocus { .. } => {}
+            SetSocialSharing(next) => self.emit(Event::SocialSharing(next)),
             SetPresence { mode, status } => {
                 self.emit(Event::OwnPresence(OwnPresence { mode, observed: mode.requested(), status }))
             }
+            UploadProfileImage { slot, .. } => {
+                return Ok(Outcome::ProfileUpload {
+                    slot,
+                    id: ProfileMediaId::new("mxc://demo.example/preview"),
+                });
+            }
+            LoadProfileImage { .. } => {
+                let frames = [[16, 88, 235, 255], [202, 90, 60, 255]].map(|pixel| ProfileFrame {
+                    width: 1,
+                    height: 1,
+                    bgra: pixel.to_vec(),
+                    delay_ms: 700,
+                });
+                return Ok(Outcome::ProfileFrames(Arc::new(frames.into())));
+            }
             LoadProfileStyle => return Ok(Outcome::ProfileStyle(Some(self.style.borrow().clone()))),
+            LoadDeviceStyle => return Ok(Outcome::DeviceStyle(self.device_style.borrow().clone())),
+            SetDeviceStyle(next) => {
+                self.device_style.replace(next.clone());
+                return Ok(Outcome::DeviceStyle(next));
+            }
             SetProfileStyle(next) => {
                 self.style.replace(next.clone());
                 return Ok(Outcome::ProfileStyle(Some(next)));
@@ -602,6 +626,10 @@ impl Demo {
                             ProfileStyle {
                                 cover: ProfileCover::Ocean,
                                 bio: sample("Café, praia e corrida de sábado. 🏁").into(),
+                                palette: ProfilePalette::Lagoon,
+                                gradient: true,
+                                decoration: ProfileDecoration::Wave,
+                                ..Default::default()
                             }
                         },
                         presence: m.presence,
@@ -1238,6 +1266,25 @@ impl Demo {
                     Arc::make_mut(r).notify = mode
                 }
                 self.refresh_rooms()
+            }
+            WatchRecognition(Some(member)) => {
+                let value = Recognition {
+                    access: RecognitionAccess::View,
+                    tag: CommunityTag::parse("RIO"),
+                    catalog: Arc::default(),
+                    catalog_event: None,
+                    catalog_unverified: false,
+                    badges: [CommunityBadge::Artist].into(),
+                    policy: EventId::new("$demo-policy"),
+                    identity: Some(EventId::new("$demo-tag")),
+                    assignment: Some(EventId::new("$demo-grant")),
+                    membership: Some(EventId::new("$demo-join")),
+                };
+                self.emit(Event::Recognition { member, value: Some(Arc::new(value)) });
+            }
+            WatchRecognition(None) => {}
+            UpdateRecognition { .. } => {
+                return Err(Failure::new(FailureKind::PermissionDenied, "Demo recognition is read only"));
             }
             WatchMembers(id) => self.members(id),
             SetRole { room, user, role } => {
@@ -2007,6 +2054,22 @@ fn search_lists_the_practice_message_once_after_older_history() {
         panic!("search returns messages");
     };
     assert_eq!(found.items.iter().filter(|m| m.event.as_str() == "old").count(), 1);
+}
+
+#[cfg(all(test, feature = "driver", not(target_arch = "wasm32")))]
+#[test]
+fn private_and_public_profile_drafts_never_cross() {
+    let (tx, _events) = unbounded();
+    let demo = Demo::new(tx);
+    let draft = ProfileStyle { bio: "only on this device".into(), ..Default::default() };
+    demo.handle(Command::SetDeviceStyle(draft.clone())).unwrap();
+    assert_eq!(
+        demo.handle(Command::LoadProfileStyle).unwrap(),
+        Outcome::ProfileStyle(Some(ProfileStyle::default()))
+    );
+    demo.handle(Command::SetProfileStyle(ProfileStyle { cover: ProfileCover::Ocean, ..Default::default() }))
+        .unwrap();
+    assert_eq!(demo.handle(Command::LoadDeviceStyle).unwrap(), Outcome::DeviceStyle(draft));
 }
 
 #[cfg(all(test, feature = "driver", not(target_arch = "wasm32")))]

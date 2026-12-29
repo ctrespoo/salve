@@ -56,7 +56,20 @@ impl AssetSource for Assets {
 
 #[test]
 fn kit_icons_are_embedded() {
-    for name in ["eye", "eye-off", "check", "close", "search", "loader", "loader-circle", "chevron-down"] {
+    for name in [
+        "eye",
+        "eye-off",
+        "check",
+        "close",
+        "search",
+        "loader",
+        "loader-circle",
+        "chevron-down",
+        "minus",
+        "square",
+        "copy",
+        "x",
+    ] {
         assert!(Assets.load(&format!("icons/{name}.svg")).unwrap().is_some(), "{name}");
     }
 }

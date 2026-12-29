@@ -7,6 +7,57 @@ use support::{Device, data_dir, join_and_open, register, register_at, say, see, 
 
 #[test]
 #[ignore = "requires infra/dev"]
+fn two_member_group_reads_are_private_and_ignore_external_readers() {
+    let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+    let name = format!("reading{tag}");
+    let (mut owner, _) = register("group-owner", &format!("owner{tag}"));
+    let (mut reader, account) = register("group-reader", &name);
+    let room = owner.room(Command::CreateGroup {
+        name: "Group".into(),
+        avatar: None,
+        invite: vec![account.user_id],
+    });
+    join_and_open(&mut owner, &mut reader, &room);
+    let raw = support::Raw::login(&name);
+    let mut sync = raw.get("/sync?timeout=0");
+    for (text, manual) in [("visible", false), ("manual", true)] {
+        say(&mut owner, &room, text);
+        let event = see(&mut reader, &room, text).event.unwrap();
+        reader.wait("group badge", |s| (s.room(&room)?.unread > 0).then_some(()));
+        if manual {
+            reader.ok(Command::MarkRead(room.clone()));
+        } else {
+            reader.ok(Command::ReadThrough { room: room.clone(), event: event.clone() });
+        }
+        reader.wait("group badge cleared", |s| (s.room(&room)?.unread == 0).then_some(()));
+        let since = sync["next_batch"].as_str().unwrap();
+        sync = raw.get(&format!("/sync?since={since}&timeout=1000"));
+        let events = sync["rooms"]["join"][room.as_str()]["ephemeral"]["events"].as_array().unwrap();
+        let mut markers =
+            events.iter().filter(|e| e["type"] == "m.receipt").map(|e| &e["content"][event.as_str()]);
+        assert!(markers.clone().any(|m| m["m.read.private"][&raw.user].is_object()));
+        assert!(markers.all(|m| m["m.read"][&raw.user].is_null()));
+
+        // Another Matrix client can still send a public receipt. Reload
+        // after it so the assertions cover persisted positions too.
+        support::request(
+            "POST",
+            &format!("/rooms/{room}/receipt/m.read/{event}"),
+            &raw.token,
+            &serde_json::json!({}),
+        );
+    }
+    say(&mut reader, &room, "after receipts");
+    see(&mut owner, &room, "after receipts");
+    owner.ok(Command::CloseTimeline(room.clone()));
+    owner.ok(Command::OpenTimeline(room.clone()));
+    let last = see(&mut owner, &room, "manual");
+    assert_eq!(last.delivery, Delivery::Sent);
+    assert!(last.read_by.is_empty());
+}
+
+#[test]
+#[ignore = "requires infra/dev"]
 fn direct_delivery_and_read_without_a_reply() {
     let tag = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis();
     let dir = data_dir("receipt-ana");

@@ -21,6 +21,39 @@ Omit `-Mas` to skip the OAuth provider. Starting the lab removes any existing `s
 
 Synapse publishes the SFU through RTC transport discovery and a compatible well-known entry. The host handles the media ports. The internal container with the same local test credentials serves the authorization service. No real signing key is needed.
 
+## Profile and presence lab
+
+Run `./infra/dev/social.ps1` for a separate Synapse with native presence disabled.
+Only use disposable local accounts. The counter on `127.0.0.1:18018` forwards to
+Synapse and overrides the profile field capability. Port 18019 bypasses that
+counter. Both ports are published on loopback. Run one experiment at a time.
+
+```powershell
+$env:SALVE_E2E = '127.0.0.1:18018'
+cargo test --locked -p salve-core --lib targeted_olm_round_trip -- --ignored --nocapture
+cargo test --locked -p salve-core --test social -- --ignored --test-threads=1
+cargo test --locked -p salve-core --test recognition -- --ignored --test-threads=1
+cargo test --locked -p salve-core --test social_traffic -- --ignored --test-threads=1 --nocapture
+./scripts/test-web.ps1 -Profile
+```
+
+The traffic test needs exclusive access to the fixture for about three minutes.
+For the cross-platform test, first build the [isolated Windows driver](#isolated-windows-ui).
+After the Web test above, run `./scripts/test-web.ps1 -Profile -Desktop -NoBuild` by itself.
+It pairs Edge and the Windows client on port 18018 and checks encrypted sends,
+the visible contact card and its removal when contact access changes.
+See the [measurements and manual checks](../../docs/profile-presence-validation.md).
+The transport experiment uses two accounts and a second session. It compares the same three
+sync calls with and without Olm traffic, then checks queued delivery, device
+selection and fan-out. GET /metrics returns aggregate HTTP body sizes in bytes
+and counters since the last reset. DELETE /metrics reads and resets them.
+Never log headers, paths, keys, IDs or bodies. Stop only this fixture with
+`./infra/dev/social.ps1 -Stop`.
+
+### Manual provider selection on Windows
+
+From the repository root run `./scripts/test-web.ps1 -SwitchProvider` with the Windows and Web prerequisites installed and ports 18008, 18018, 18019 and 18190 free. Run it separately from the other labs. The script builds the Web test and Windows driver, starts two independent loopback Synapse instances and removes them after the test. It uses **Advanced** on the sign-in screen, verifies login on the second server and opens an existing chat with lazy membership. Expect `WEB OK` after the encrypted exchange, card, cache and contact removal checks. Use `-NoBuild` only when both test builds are current. Run `cargo run --locked -p salve-desktop` for the normal client.
+
 ## Matrix and browser tests
 
 ```powershell
@@ -67,6 +100,8 @@ Run `node scripts/test-client.mjs --all` to include every scenario, including bo
 | `--calendar-only` | Browse dates, cancel locally and jump using midnight on the device in a narrow viewport. |
 | `--captions-only` | Upload a local test icon, send a spoiler caption and check that editing it preserves the original upload. |
 | `--spoilers-only` | Mark a spoiler with the keyboard, inspect the fallback and HTML, reveal it and hide it again. |
+| `--profile-only` | Edit a legacy profile, upload a banner, retry a rejected public save, preserve unknown fields and check that saving the separate device copy issues no public writes. |
+| `--recognition-only` | Compare a global link and the sender's card in the same channel, check the exact Space ID and revoke a badge on the open card. |
 | `--cards-only` | Check cancel, share a Matrix profile, preserve a draft and open a received card in a narrow window. |
 | `--contacts-only` | Open a profile, save a contact, check a QR link and distinguish local filtering from Matrix directory queries. |
 | `--identity-only` | Check a mismatched Matrix ID before sign-in, then select the correct provider with the full ID. |
@@ -126,6 +161,9 @@ To test the actual Windows client against the local Synapse instance, run these 
 ```powershell
 cargo build --locked -p salve-desktop --features driver
 node scripts/test-desktop.mjs
+node scripts/test-community.mjs
 ```
+
+Add `--profile` to check Busy from the other Matrix account and publish a cover with a gradient and decoration. The other account confirms that only saving the reset removes the style.
 
 This test starts the app on a separate desktop with a fresh `SALVE_HOME` under `target`, local Matrix accounts, notifications off and the message sound muted. The other account checks the public read receipt before the driver types or clicks. The test then sends a message, restarts the process and sends a restored draft. Set `SALVE_SCREENSHOTS=1` to save test windows in `target`. The harness removes its own profile when finished. Never use a personal profile with the driver or distribute this build.

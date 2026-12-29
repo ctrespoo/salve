@@ -169,10 +169,6 @@ pub(super) fn pill(text: impl Into<SharedString>, fg: u32, bg: u32) -> Div {
 }
 
 pub(super) type Button = Stateful<Div>;
-/// Preserve the selected background when the pointer enters a button.
-pub(super) fn selected_button(button: Button, p: Palette) -> Button {
-    button.bg(rgb(p.tint)).hover(move |d| d.bg(rgb(p.tint)).text_color(rgb(p.accent)))
-}
 
 pub(super) trait Click: Fn(&mut Salve, &mut Window, &mut Context<Salve>) + 'static {}
 impl<F: Fn(&mut Salve, &mut Window, &mut Context<Salve>) + 'static> Click for F {}
@@ -205,10 +201,22 @@ impl Salve {
         name: impl Into<SharedString>,
         action: impl Click,
     ) -> Button {
-        self.interactive(id, name, action).hover({
-            let p = self.p;
-            move |d| d.bg(rgb(p.hover)).text_color(rgb(p.fg))
-        })
+        self.selectable(id, name, false, action)
+    }
+
+    /// GPUI accepts a single hover style. Choose it together with the resting state.
+    pub(super) fn selectable(
+        &self,
+        id: impl Into<SharedString>,
+        name: impl Into<SharedString>,
+        selected: bool,
+        action: impl Click,
+    ) -> Button {
+        let p = self.p;
+        let (bg, fg) = if selected { (p.tint, p.accent) } else { (p.hover, p.fg) };
+        self.interactive(id, name, action)
+            .when(selected, |d| d.bg(rgb(bg)).text_color(rgb(fg)))
+            .hover(move |d| d.bg(rgb(bg)).text_color(rgb(fg)))
     }
     pub(super) fn interactive(
         &self,
@@ -299,10 +307,7 @@ impl Salve {
             let _ = weak.update(cx, |s, cx| {
                 let p = w.mouse_position();
                 s.desk.tip = None;
-                s.desk.text_anchor = (
-                    p.x.into(),
-                    f32::from(p.y) - if s.platform.kind() == PlatformKind::Windows { 34. } else { 0. },
-                );
+                s.desk.text_anchor = (p.x.into(), f32::from(p.y) - s.caption_height());
                 s.desk.text_menu = Some(field);
                 cx.notify()
             });

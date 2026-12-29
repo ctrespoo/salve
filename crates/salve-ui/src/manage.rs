@@ -229,7 +229,7 @@ impl Salve {
                                     .child(self.hint(peer.id.as_str().to_owned())),
                             ),
                     )
-                    .child(self.btn("user", t.person_profile, show(Dialog::Person(peer.clone()))))
+                    .child(self.btn("user", t.person_profile, show(Dialog::Person(peer.clone(), None))))
                     .child(line(p.line))
                     .child(self.hint(t.group_from_direct_hint))
                     .child(self.btn("users", t.group_from_direct, Self::group_with(peer.clone())));
@@ -447,6 +447,21 @@ impl Salve {
                 if dirty {
                     body = body.child(self.hint(t.switch_context))
                 } else {
+                    if c.is_some_and(|space| {
+                        space.membership == Membership::Joined && space.permissions.change_roles
+                    }) {
+                        let space = id.clone();
+                        body = body.child(self.menu(
+                            "shield-check",
+                            t.community_recognition,
+                            move |s, w, cx| {
+                                if let Some(account) = s.account() {
+                                    let person = s.contact_person(&account.user_id);
+                                    s.show(Dialog::Person(person, Some(space.clone())), w, cx);
+                                }
+                            },
+                        ));
+                    }
                     for (icon, text, role, banned) in [
                         ("users", t.members, None, false),
                         ("shield-check", t.admin, Some(Role::Admin), false),

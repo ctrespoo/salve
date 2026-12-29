@@ -385,7 +385,7 @@ impl Salve {
             )
             .when(direct, |d| {
                 d.child(
-                    self.tool("info", self.t.person_profile, show(Dialog::Person(person.clone())))
+                    self.tool("info", self.t.person_profile, show(Dialog::Person(person.clone(), None)))
                         .id(format!("contact-{}", person.id)),
                 )
             })
@@ -686,7 +686,7 @@ impl Salve {
             }
             if let RoomKind::Direct { with, .. } = &r.kind {
                 d = d
-                    .child(self.menu("user", t.person_profile, show(Dialog::Person(with.clone()))))
+                    .child(self.menu("user", t.person_profile, show(Dialog::Person(with.clone(), None))))
                     .child(self.menu("users", t.group_from_direct, Self::group_with(with.clone())))
             }
             d = d
@@ -925,17 +925,19 @@ impl Salve {
             .py_4()
             .border_b_1()
             .border_color(rgb(p.line))
-            .context_actions(self, Dialog::Person(v.person.clone()))
+            .context_actions(self, Dialog::Person(v.person.clone(), Some(id.clone())))
             .child(
-                self.person_button(&v.person, format!("member-{}", v.person.id))
+                self.member_button(&v.person, format!("member-{}", v.person.id), Some(id))
                     .child(self.face(&v.person, 44.)),
             )
             .child(
-                self.person_button(&v.person, format!("member-name-{}", v.person.id)).flex_1().child(
-                    fill()
-                        .child(bold(v.person.name.to_string(), 16., p.fg).truncate())
-                        .child(self.hint(v.person.id.to_string()).truncate()),
-                ),
+                self.member_button(&v.person, format!("member-name-{}", v.person.id), Some(id))
+                    .flex_1()
+                    .child(
+                        fill()
+                            .child(bold(v.person.name.to_string(), 16., p.fg).truncate())
+                            .child(self.hint(v.person.id.to_string()).truncate()),
+                    ),
             )
             .child(pill(name, fg, bg))
             .when(v.can_moderate, |d| {
