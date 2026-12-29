@@ -117,16 +117,17 @@ mod tests {
 
     #[test]
     fn presence_holds_under_a_slow_provider() {
-        const HOUR: i64 = 60 * 60 * 1000;
+        // Long enough for many restarts at every delay.
+        const UNTIL_MS: i64 = 5 * 60 * 1000;
         for delay in [0, 1_500, 4_000, 10_000] {
             // Delay outbound traffic, inbound traffic or both.
-            assert_eq!(simulate(HOUR, |_| (delay, 0)), (None, None), "outbound delay {delay}");
-            assert_eq!(simulate(HOUR, |_| (0, delay)), (None, None), "return delay {delay}");
-            assert_eq!(simulate(HOUR, |_| (delay / 2, delay / 2)), (None, None), "{delay}");
+            assert_eq!(simulate(UNTIL_MS, |_| (delay, 0)), (None, None), "outbound delay {delay}");
+            assert_eq!(simulate(UNTIL_MS, |_| (0, delay)), (None, None), "return delay {delay}");
+            assert_eq!(simulate(UNTIL_MS, |_| (delay / 2, delay / 2)), (None, None), "{delay}");
         }
         // Vary each request's total latency up to ten seconds.
-        assert_eq!(simulate(HOUR, |n| (noise(n, 10_000), 0)), (None, None));
-        assert_eq!(simulate(HOUR, |n| (noise(n, 5_000), noise(n + 7_919, 5_000))), (None, None));
+        assert_eq!(simulate(UNTIL_MS, |n| (noise(n, 10_000), 0)), (None, None));
+        assert_eq!(simulate(UNTIL_MS, |n| (noise(n, 5_000), noise(n + 7_919, 5_000))), (None, None));
     }
 
     #[test]

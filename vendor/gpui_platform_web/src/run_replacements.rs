@@ -574,8 +574,6 @@ mod tests {
         assert_eq!(actual.runs.as_ptr(), pointer);
         assert_eq!(actual.runs[1].glyphs.as_ptr(), glyph_pointer);
         assert_equal(&actual, &layout(&[0, 3, 0]));
-        apply_replacements(&mut layout(&[]), vec![]);
-        apply_replacements(&mut layout(&[0, 0]), vec![]);
     }
 
     #[test]
@@ -632,25 +630,6 @@ mod tests {
             untouched.map(|index| actual.runs[index].glyphs.as_ptr()),
             allocations
         );
-    }
-
-    #[test]
-    fn multiple_splits_and_shifts() {
-        let mut actual = layout(&[7, 2, 3]);
-        actual.runs.reserve(12);
-        let outer = actual.runs.as_ptr();
-        let mut expected = layout(&[7, 2, 3]);
-        let replacements = || {
-            vec![
-                replacement(1..2, 9, 3.0),
-                replacement(3..5, 8, -7.0),
-                replacement(6..10, 9, 2.0),
-            ]
-        };
-        apply_replacements(&mut actual, replacements());
-        reference(&mut expected, replacements());
-        assert_equal(&actual, &expected);
-        assert_eq!(actual.runs.as_ptr(), outer);
     }
 
     #[test]

@@ -733,17 +733,6 @@ mod tests {
         assert_eq!(capture_border(&AtomicBool::new(true)), DrawBorderSettings::Default);
     }
 
-    /// Captures a real display. Run manually with `--ignored --nocapture`. No frames are saved.
-    #[test]
-    #[ignore = "requires a desktop with open windows"]
-    fn every_source_has_a_thumbnail() {
-        for source in sources().expect("Capture source list") {
-            let started = Instant::now();
-            let size = thumbnail(&source.id).map(|frame| (frame.width, frame.height));
-            println!("{:?} {size:?} {:?}", source.kind, started.elapsed());
-        }
-    }
-
     /// Exercises the Windows capture API without a homeserver or a real desktop capture.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires Windows Graphics Capture and a desktop"]

@@ -11,7 +11,7 @@ use proxy::Proxy;
 use salve_api::*;
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
-use support::{Device, Raw, data_dir, now_ms, register_on, server, step};
+use support::{Device, Raw, data_dir, now_ms, register_on, say, see, server, step};
 
 const SLOW: Duration = Duration::from_millis(1500);
 
@@ -107,9 +107,14 @@ fn direct_conversations_never_look_like_groups() {
     proxy.delay("/join", SLOW);
     bia.ok(Command::Join(room.clone()));
     bia.wait("joined", |state| (state.room(&room)?.membership == Membership::Joined).then_some(()));
-    std::thread::sleep(Duration::from_secs(3));
-    ana.wait("events", |_| Some(()));
-    bia.wait("events", |_| Some(()));
+    // A message that reaches both sides arrives after every change to the room.
+    for device in [&mut ana, &mut bia] {
+        device.ok(Command::OpenTimeline(room.clone()));
+    }
+    say(&mut bia, &room, "Joined");
+    for device in [&mut ana, &mut bia] {
+        see(device, &room, "Joined");
+    }
     for device in [&ana, &bia] {
         for rooms in &device.state.room_history {
             for found in rooms.iter().filter(|found| found.id == room) {

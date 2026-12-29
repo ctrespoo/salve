@@ -45,7 +45,6 @@ fn messages_written_offline_are_sent_later() {
     // Reopen offline and verify the device retained the account and pending message.
     device.assert_one_reply_each();
     drop(device);
-    std::thread::sleep(std::time::Duration::from_secs(2));
     let mut device = Device::start("offline (reopened)", &dir);
     assert_eq!(device.signed_in().display_name.as_ref(), "Lia Alves");
     device.wait("room offline", |state| state.room(&room).map(|_| ()));

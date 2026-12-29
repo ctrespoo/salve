@@ -244,7 +244,7 @@ mod tests {
     #[test]
     fn sticker_reencodes_content_and_limits_display_size() {
         assert!(normalize(b"not an image").is_none());
-        let image = image::DynamicImage::new_rgba8(1200, 600);
+        let image = image::DynamicImage::new_rgba8(520, 260);
         let mut data = Cursor::new(Vec::new());
         image.write_to(&mut data, image::ImageFormat::Png).unwrap();
         let mut data = data.into_inner();

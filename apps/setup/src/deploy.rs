@@ -78,7 +78,8 @@ fn switch(current: &Path, staging: &Path, previous: &Path) -> Result<()> {
 /// Move the helper out of the package. A running executable can be renamed but not overwritten.
 fn adopt_helper(root: &Path) -> Result<()> {
     let [helper, old] = [HELPER, OLD_HELPER].map(|name| root.join(name));
-    remove(&old).context("remove the old helper")?;
+    // The previous helper keeps working and the next update tries again, so do not wait long.
+    remove_within(BRIEF, &old).context("remove the old helper")?;
     switch(&helper, &root.join(CURRENT).join(HELPER), &old).context("install the helper")?;
     // This fails while the old helper is the running program. The next update removes it.
     let _ = fs::remove_file(&old);
@@ -86,7 +87,11 @@ fn adopt_helper(root: &Path) -> Result<()> {
 }
 
 pub(crate) fn remove(path: &Path) -> io::Result<()> {
-    retry(|| match fs::symlink_metadata(path) {
+    remove_within(PATIENT, path)
+}
+
+fn remove_within(attempts: u32, path: &Path) -> io::Result<()> {
+    retry(attempts, || match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -95,13 +100,18 @@ pub(crate) fn remove(path: &Path) -> io::Result<()> {
 }
 
 fn rename(from: &Path, to: &Path) -> Result<()> {
-    retry(|| fs::rename(from, to)).with_context(|| format!("move {} to {}", from.display(), to.display()))
+    retry(PATIENT, || fs::rename(from, to))
+        .with_context(|| format!("move {} to {}", from.display(), to.display()))
 }
 
+/// Attempts spread over five seconds and one second.
+const PATIENT: u32 = 50;
+const BRIEF: u32 = 10;
+
 /// Antivirus scanners and closing processes hold new or recently used files for a moment.
-fn retry(mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+fn retry(attempts: u32, mut action: impl FnMut() -> io::Result<()>) -> io::Result<()> {
     const SHARING_VIOLATION: i32 = 32;
-    for _ in 0..50 {
+    for _ in 0..attempts {
         match action() {
             Err(error)
                 if error.kind() == io::ErrorKind::PermissionDenied

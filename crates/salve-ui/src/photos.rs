@@ -141,13 +141,13 @@ mod tests {
 
     #[test]
     fn transparent_copy_is_bounded_and_invalid_files_never_fall_back_to_the_original() {
-        let image = DynamicImage::new_rgba8(3200, 100);
+        let image = DynamicImage::new_rgba8(2880, 9);
         let mut data = Cursor::new(Vec::new());
         image.write_to(&mut data, ImageFormat::Png).unwrap();
         let file = still(data.get_ref()).unwrap();
         let copy = image::load_from_memory(&file.bytes).unwrap();
         assert!(copy.color().has_alpha());
-        assert_eq!((copy.width(), copy.height()), (MAX_SIDE, 80));
+        assert_eq!((copy.width(), copy.height()), (MAX_SIDE, 8));
         assert_eq!(file.mime.as_ref(), "image/png");
         assert!(still(b"not a picture").is_none());
     }
